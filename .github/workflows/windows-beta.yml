@@ -1,0 +1,118 @@
+name: Windows beta release
+
+on:
+  push:
+    tags:
+      - 'v*-beta.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-beta-${{ github.ref }}
+
+jobs:
+  build:
+    name: Build Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    env:
+      RUST_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify beta version and build executable
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v(?<base>[0-9]+\.[0-9]+\.[0-9]+)-beta\.[1-9][0-9]{7}\.[1-9][0-9]*$') {
+            throw 'Expected a tag in the form vMAJOR.MINOR.PATCH-beta.YYYYMMDD.N'
+          }
+          $tagBase = $Matches.base
+          $packageVersion = Select-String -LiteralPath Cargo.toml -Pattern '^version = "([^"]+)"$' | Select-Object -First 1
+          if (!$packageVersion -or $tagBase -cne $packageVersion.Matches[0].Groups[1].Value) {
+            throw 'Beta tag base version must match Cargo.toml'
+          }
+          $env:RSTERMINAL_RELEASE_VERSION = $env:GITHUB_REF_NAME.Substring(1)
+          $toolchain = "stable-$env:RUST_TARGET"
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo "+$toolchain" build --locked --release --target $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/rs-terminal.exe
+          if-no-files-found: error
+
+  release:
+    name: Package installers and draft prerelease
+    needs: build
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          path: target/installer-inputs
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          $compilerDir = Join-Path $env:RUNNER_TEMP 'InnoSetup'
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $sha256 = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $sha256) {
+            throw 'Inno Setup installer checksum mismatch'
+          }
+          $arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CURRENTUSER /DIR="' + $compilerDir + '"'
+          $process = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+          "ISCC=$compilerDir\ISCC.exe" >> $env:GITHUB_ENV
+      - name: Package both architectures
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $baseVersion = $version.Split('-')[0]
+          $output = Join-Path $env:GITHUB_WORKSPACE 'target\installers'
+          New-Item -ItemType Directory -Path $output -Force | Out-Null
+          foreach ($arch in 'x64', 'arm64') {
+            $filter = if ($arch -eq 'x64') { 'x64os' } else { 'arm64' }
+            $binary = (Resolve-Path -LiteralPath "target/installer-inputs/binary-$arch/rs-terminal.exe").Path
+            & $env:ISCC "/O$output" "/DReleaseVersion=$version" "/DBaseVersion=$baseVersion" `
+              "/DPackageArchitecture=$arch" "/DAppArchitecture=$filter" "/DAppBinary=$binary" 'installer/RsTerminal.iss'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Create or refresh beta draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          $assets = @(
+            (Resolve-Path -LiteralPath "target/installers/RsTerminal_${version}_x64-setup.exe").Path
+            (Resolve-Path -LiteralPath "target/installers/RsTerminal_${version}_arm64-setup.exe").Path
+          )
+          $draft = gh release view $tag --json isDraft --jq .isDraft 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag @assets --verify-tag --draft --prerelease --generate-notes --title "RsTerminal $version"
+          } elseif ($draft -ceq 'true') {
+            gh release upload $tag @assets --clobber
+          } else {
+            throw "Release $tag is already published"
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

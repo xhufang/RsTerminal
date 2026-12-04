@@ -1,0 +1,35 @@
+[Setup]
+AppId=RsTerminal.xhufang
+AppName=RsTerminal
+AppVersion={#ReleaseVersion}
+AppPublisher=xhufang
+AppPublisherURL=https://github.com/xhufang/RsTerminal
+VersionInfoVersion={#BaseVersion}
+DefaultDirName={localappdata}\Programs\RsTerminal
+PrivilegesRequired=lowest
+UsePreviousAppDir=yes
+DisableDirPage=auto
+DisableProgramGroupPage=yes
+ArchitecturesAllowed={#AppArchitecture}
+ArchitecturesInstallIn64BitMode={#AppArchitecture}
+MinVersion=10.0.17763
+UninstallDisplayIcon={app}\rs-terminal.exe
+CloseApplications=yes
+RestartApplications=no
+WizardStyle=modern
+OutputBaseFilename=RsTerminal_{#ReleaseVersion}_{#PackageArchitecture}-setup
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
+
+[Files]
+Source: "{#AppBinary}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\src\assets\JetBrainsMono-OFL.txt"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\RsTerminal"; Filename: "{app}\rs-terminal.exe"
+Name: "{autodesktop}\RsTerminal"; Filename: "{app}\rs-terminal.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\rs-terminal.exe"; Description: "{cm:LaunchProgram,RsTerminal}"; Flags: nowait postinstall skipifsilent

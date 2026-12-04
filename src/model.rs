@@ -390,6 +390,8 @@ pub(crate) struct Workspace {
     pub window_state: WindowState,
     pub appearance: Appearance,
     pub appearance_error: Option<String>,
+    #[cfg(windows)]
+    pub update_dialog: Option<crate::update::State>,
     pub window_state_request: u64,
     pub terminal_focused: bool,
     pub paste_dialog: Option<PasteDialog>,
@@ -456,6 +458,8 @@ impl Workspace {
             window_state: WindowState::default(),
             appearance: storage::load_appearance(),
             appearance_error: None,
+            #[cfg(windows)]
+            update_dialog: None,
             window_state_request: 0,
             terminal_focused: false,
             paste_dialog: None,

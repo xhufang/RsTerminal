@@ -143,6 +143,10 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             colors,
         ));
     }
+    #[cfg(windows)]
+    if let Some(update) = &state.update_dialog {
+        layers = layers.push(editor::update_dialog(update, colors));
+    }
     if let Some(prompt) = state.trust.front() {
         layers = layers.push(editor::host_verification(prompt, colors));
     }

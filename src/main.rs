@@ -13,6 +13,8 @@ mod ssh;
 mod storage;
 mod style;
 mod terminal;
+#[cfg(windows)]
+mod update;
 mod view;
 
 use alacritty_terminal::grid::Scroll;
@@ -125,6 +127,16 @@ pub(crate) enum Message {
     RunTabAction(TabAction),
     Window(WindowAction),
     ToggleAppearance,
+    #[cfg(windows)]
+    CheckUpdate,
+    #[cfg(windows)]
+    UpdateChecked(Result<Option<update::Installer>, String>),
+    #[cfg(windows)]
+    InstallUpdate,
+    #[cfg(windows)]
+    UpdateInstallerOpened(Result<(), String>),
+    #[cfg(windows)]
+    CloseUpdate,
     WorkspaceResized {
         width: f32,
         file_panel_height_limit: f32,
@@ -456,6 +468,43 @@ impl Workspace {
                 return window::oldest().and_then(move |id| action.perform(id));
             }
             Message::ToggleAppearance => self.toggle_appearance(),
+            #[cfg(windows)]
+            Message::CheckUpdate => {
+                if !self.update_dialog.as_ref().is_some_and(update::State::busy) {
+                    self.update_dialog = Some(update::State::Checking);
+                    return update::task(update::check, Message::UpdateChecked);
+                }
+            }
+            #[cfg(windows)]
+            Message::UpdateChecked(result) => {
+                self.update_dialog = Some(match result {
+                    Ok(Some(installer)) => update::State::Available(installer),
+                    Ok(None) => update::State::UpToDate,
+                    Err(error) => update::State::Failed(error),
+                });
+            }
+            #[cfg(windows)]
+            Message::InstallUpdate => {
+                if let Some(update::State::Available(installer)) = &self.update_dialog {
+                    let installer = installer.clone();
+                    self.update_dialog = Some(update::State::Installing);
+                    return update::task(
+                        move || update::install(installer),
+                        Message::UpdateInstallerOpened,
+                    );
+                }
+            }
+            #[cfg(windows)]
+            Message::UpdateInstallerOpened(result) => match result {
+                Ok(()) => return Task::done(Message::Window(WindowAction::Close)),
+                Err(error) => self.update_dialog = Some(update::State::Failed(error)),
+            },
+            #[cfg(windows)]
+            Message::CloseUpdate => {
+                if !self.update_dialog.as_ref().is_some_and(update::State::busy) {
+                    self.update_dialog = None;
+                }
+            }
             Message::WorkspaceResized {
                 width,
                 file_panel_height_limit,
@@ -878,6 +927,14 @@ impl Workspace {
                     id: prompt.id,
                     accept: false,
                 })
+            } else {
+                Task::none()
+            };
+        }
+        #[cfg(windows)]
+        if let Some(state) = &self.update_dialog {
+            return if key == Key::Named(Named::Escape) && modifiers.is_empty() && !state.busy() {
+                Task::done(Message::CloseUpdate)
             } else {
                 Task::none()
             };

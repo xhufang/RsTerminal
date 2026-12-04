@@ -746,6 +746,55 @@ pub(super) fn connection_editor<'a>(
     )
 }
 
+#[cfg(windows)]
+pub(super) fn update_dialog<'a>(
+    state: &'a crate::update::State,
+    colors: &'static Colors,
+) -> Element<'a, Message> {
+    use crate::update::{CURRENT_VERSION, State};
+
+    let detail = match state {
+        State::Checking => "Checking GitHub for updates…".into(),
+        State::Available(installer) => format!(
+            "RsTerminal {} is available. Opening setup will close this window and end any active sessions.",
+            installer.version()
+        ),
+        State::UpToDate => "No newer installer is available.".into(),
+        State::Installing => "Downloading and verifying the installer…".into(),
+        State::Failed(error) => format!("The update could not continue. {error}"),
+    };
+    let close = (!state.busy()).then_some(Message::CloseUpdate);
+    let mut content = column![
+        interface_text(format!("Installed version {CURRENT_VERSION}")).color(colors.secondary),
+        interface_text(detail).color(colors.ink),
+    ]
+    .spacing(12);
+    match state {
+        State::Available(_) => {
+            content = content.push(dialog_actions(
+                "Download and install",
+                Some(Message::InstallUpdate),
+                close.clone(),
+                accent,
+            ));
+        }
+        State::UpToDate | State::Failed(_) => {
+            content = content.push(
+                row![
+                    space().width(Length::Fill),
+                    button(interface_text("Close"))
+                        .padding([7, 10])
+                        .style(quiet)
+                        .on_press(Message::CloseUpdate),
+                ]
+                .spacing(8),
+            );
+        }
+        State::Checking | State::Installing => {}
+    }
+    dialog("RsTerminal update", content, 440, close, colors)
+}
+
 pub(super) fn host_verification<'a>(
     prompt: &'a TrustPrompt,
     colors: &'static Colors,

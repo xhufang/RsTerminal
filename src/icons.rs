@@ -75,6 +75,8 @@ pub(crate) enum Icon {
     CloseRight,
     CloseLeft,
     Upload,
+    #[cfg(windows)]
+    Update,
 }
 
 // Each glyph keeps its native view box.
@@ -159,6 +161,11 @@ const GLYPHS: &[(u8, &str)] = &[
         "<rect x='8.5' y='3' width='5.5' height='10' rx='1'/><path d='m2 6 4 4m0-4-4 4'/>",
     ),
     (16, "<path d='M8 10V2m-3 3 3-3 3 3M2 10v4h12v-4'/>"),
+    #[cfg(windows)]
+    (
+        16,
+        "<path d='M4.75 11.25h-.4a3.1 3.1 0 0 1-.15-6.2 4.3 4.3 0 0 1 8.15.95 2.63 2.63 0 0 1-.2 5.25h-.9M8 8.5V14m-1.8-1.8L8 14l1.8-1.8'/>",
+    ),
 ];
 
 impl Icon {
