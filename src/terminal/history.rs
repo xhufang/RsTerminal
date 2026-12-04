@@ -4,7 +4,11 @@ use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 
-use super::{GRID_HISTORY_LIMIT, ScrollPosition, paint::append_cell};
+use super::undo;
+use super::{
+    GRID_HISTORY_LIMIT, ScrollPosition, SelectionPoint,
+    paint::{append_cell, content_end},
+};
 
 const HISTORY_LINES: usize = 20_000;
 
@@ -333,6 +337,66 @@ impl History {
             })
     }
 
+    pub fn editable_input<'a>(
+        &'a self,
+        grid: &'a Grid<Cell>,
+        command_end: Option<SelectionPoint>,
+    ) -> Option<EditableInput<'a>> {
+        let prompt = self.prompt.as_ref()?;
+        let start = SelectionPoint {
+            line: prompt.line,
+            column: self.prompt_end(prompt.line)?,
+        };
+        let cursor = SelectionPoint {
+            line: self.origin + grid.cursor.point.line.0 as i64,
+            column: grid.cursor.point.column.0 + usize::from(grid.cursor.input_needs_wrap),
+        };
+        if self.top.is_some() || start.line < self.first(grid) || cursor < start {
+            return None;
+        }
+        let prompt_cells = self.cells(grid, start.line).get(..start.column)?;
+        let mut prompt_text = String::with_capacity(start.column);
+        for cell in prompt_cells {
+            append_cell(&mut prompt_text, cell);
+        }
+        if PromptStyle::read(&prompt_text).as_ref() != Some(&prompt.style) {
+            return None;
+        }
+        let last_grid_line = self.origin + grid.screen_lines() as i64 - 1;
+        let last = (start.line..last_grid_line)
+            .find(|&line| !wraps(self.cells(grid, line)))
+            .unwrap_or(last_grid_line);
+        if last < cursor.line {
+            return None;
+        }
+        let cells = self.cells(grid, last);
+        let cursor_end = if last == cursor.line {
+            cursor.column
+        } else {
+            0
+        };
+        // The cursor may have moved left across trailing spaces during selection.
+        let known_end = command_end
+            .filter(|point| point.line == last && point.column <= cells.len())
+            .map_or(0, |point| point.column);
+        let end = SelectionPoint {
+            line: last,
+            column: content_end(cells).max(cursor_end).max(known_end),
+        };
+        (start <= end).then_some(EditableInput {
+            history: self,
+            grid,
+            start,
+            end,
+            cursor,
+            native_undo: matches!(&prompt.style, PromptStyle::Windows(true)),
+        })
+    }
+
+    pub fn cancel_prompt(&mut self) {
+        self.prompt = None;
+    }
+
     pub fn stop_paste_wait(&mut self) {
         self.paste_prompt = None;
     }
@@ -554,6 +618,100 @@ fn wraps(cells: &[Cell]) -> bool {
     cells
         .last()
         .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE))
+}
+
+pub(super) struct EditableInput<'a> {
+    history: &'a History,
+    grid: &'a Grid<Cell>,
+    start: SelectionPoint,
+    pub end: SelectionPoint,
+    pub cursor: SelectionPoint,
+    pub native_undo: bool,
+}
+
+impl EditableInput<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.start == self.end
+    }
+
+    pub fn undo_line(&self) -> Option<undo::Line> {
+        let mut text = String::new();
+        for (_, cell) in self.cells(self.start, self.end) {
+            if cell.c.is_control()
+                || cell.flags.contains(Flags::HIDDEN)
+                || cell
+                    .zerowidth()
+                    .is_some_and(|characters| !characters.is_empty())
+            {
+                return None;
+            }
+            text.push(cell.c);
+            if text.len() > undo::MAX_TEXT_BYTES {
+                return None;
+            }
+        }
+        Some(undo::Line {
+            prompt: self.start,
+            text,
+            cursor: self.offset(self.cursor),
+        })
+    }
+
+    pub fn contains_line(&self, line: i64) -> bool {
+        (self.start.line..=self.end.line).contains(&line)
+    }
+
+    pub fn offset(&self, point: SelectionPoint) -> usize {
+        self.cells(self.start, point).count()
+    }
+
+    pub fn point(&self, offset: usize) -> Option<SelectionPoint> {
+        self.cells(self.start, self.end)
+            .map(|(point, _)| point)
+            .chain(std::iter::once(self.end))
+            .nth(offset)
+    }
+
+    pub fn text(&self, start: SelectionPoint, end: SelectionPoint) -> String {
+        let mut text = String::new();
+        for (_, cell) in self.cells(start, end) {
+            append_cell(&mut text, cell);
+        }
+        text
+    }
+
+    fn cells(
+        &self,
+        start: SelectionPoint,
+        end: SelectionPoint,
+    ) -> impl Iterator<Item = (SelectionPoint, &Cell)> {
+        let start = start.clamp(self.start, self.end);
+        let end = end.clamp(self.start, self.end);
+        (start.line..=end.line).flat_map(move |line| {
+            let cells = self.history.cells(self.grid, line);
+            let from = if line == start.line { start.column } else { 0 };
+            let to = if line == end.line {
+                end.column.min(cells.len())
+            } else {
+                cells.len()
+            };
+            cells[from..to]
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, cell)| {
+                    let spacer = cell
+                        .flags
+                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+                    (!spacer).then_some((
+                        SelectionPoint {
+                            line,
+                            column: from + index,
+                        },
+                        cell,
+                    ))
+                })
+        })
+    }
 }
 
 struct FoldedRange {

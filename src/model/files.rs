@@ -27,7 +27,6 @@ pub(crate) enum FileAction {
     ToggleFollow,
     Root,
     Parent,
-    ModifiersChanged(Modifiers),
     Select {
         listing: Uuid,
         entry: usize,
@@ -601,10 +600,6 @@ impl Workspace {
 
     pub fn file_action(&mut self, action: FileAction) {
         match action {
-            FileAction::ModifiersChanged(modifiers) => {
-                self.file_selection_modifiers = modifiers;
-                return;
-            }
             FileAction::TogglePanel => {
                 self.files_expanded = !self.files_expanded;
                 if let Some(session) = self.active.and_then(|id| self.sessions.get_mut(&id)) {
@@ -643,7 +638,7 @@ impl Workspace {
         let (Some(tab), Some(profile)) = (&session.tab, session.ssh_profile()) else {
             return;
         };
-        let modifiers = self.file_selection_modifiers;
+        let modifiers = self.keyboard_modifiers;
         let modifying_selection = modifiers.shift() || modifiers.control();
         let files = &mut session.files;
         let current = files.listing.as_ref();
@@ -710,8 +705,7 @@ impl Workspace {
                 }
                 None
             }
-            FileAction::ModifiersChanged(_)
-            | FileAction::TogglePanel
+            FileAction::TogglePanel
             | FileAction::Resize(_)
             | FileAction::ResizeColumn { .. }
             | FileAction::ToggleFollow => None,

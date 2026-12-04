@@ -47,6 +47,7 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             id,
             session,
             state.terminal_focused,
+            state.keyboard_modifiers.shift(),
             state.appearance,
         ));
     }
@@ -110,6 +111,9 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     }
     if let Some(menu) = state.tab_menu {
         layers = layers.push(tree_menu::tab_menu(menu, &state.tabs, colors));
+    }
+    if let Some(menu) = state.terminal_menu {
+        layers = layers.push(tree_menu::terminal_menu(menu, colors));
     }
     if let Some(menu) = &state.file_menu {
         layers = layers.push(files::context_menu(menu, colors));
@@ -587,6 +591,7 @@ fn terminal(
     id: usize,
     session: &Session,
     focused: bool,
+    shift: bool,
     appearance: Appearance,
 ) -> Element<'_, Message> {
     let colors = appearance.colors();
@@ -711,6 +716,7 @@ fn terminal(
             revision: screen.selection_revision,
             rows: screen.rows,
             columns: screen.columns,
+            shift,
         }));
     }
     let resized = move |size| Message::ResizeTerminal(id, Size::from_pixels(size));

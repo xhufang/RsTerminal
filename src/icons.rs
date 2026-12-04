@@ -75,6 +75,9 @@ pub(crate) enum Icon {
     CloseRight,
     CloseLeft,
     Upload,
+    Cut,
+    Paste,
+    SelectAll,
     #[cfg(windows)]
     Update,
 }
@@ -161,6 +164,18 @@ const GLYPHS: &[(u8, &str)] = &[
         "<rect x='8.5' y='3' width='5.5' height='10' rx='1'/><path d='m2 6 4 4m0-4-4 4'/>",
     ),
     (16, "<path d='M8 10V2m-3 3 3-3 3 3M2 10v4h12v-4'/>"),
+    (
+        16,
+        "<circle cx='4' cy='4' r='2'/><circle cx='4' cy='12' r='2'/><path d='m5.5 5.5 8 8m-8-3 8-8'/>",
+    ),
+    (
+        16,
+        "<path d='M5 3H3.5A1.5 1.5 0 0 0 2 4.5v9A1.5 1.5 0 0 0 3.5 15h9a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 12.5 3H11M5 8h6m-6 3h6'/><rect x='5' y='1' width='6' height='4' rx='1'/>",
+    ),
+    (
+        16,
+        "<path d='M5 2H2v3m9-3h3v3m0 6v3h-3m-6 0H2v-3m3-6h6m-6 3h6m-6 3h6'/>",
+    ),
     #[cfg(windows)]
     (
         16,

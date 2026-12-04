@@ -13,16 +13,47 @@ pub(crate) struct SelectionPoint {
     pub column: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MouseSelection {
+    Word(SelectionPoint),
+    Line(i64),
+}
+
 #[derive(Default)]
 pub(super) struct Selection {
     pub revision: u64,
+    pub command_input_end: Option<SelectionPoint>,
     endpoints: Option<(SelectionPoint, SelectionPoint)>,
 }
 
 impl Selection {
     pub fn reset(&mut self) {
         self.endpoints = None;
+        self.command_input_end = None;
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn endpoints(&self) -> Option<(SelectionPoint, SelectionPoint)> {
+        self.endpoints
+    }
+
+    pub fn select_command(
+        &mut self,
+        anchor: SelectionPoint,
+        end: SelectionPoint,
+        input_end: SelectionPoint,
+    ) {
+        self.reset();
+        self.command_input_end = Some(input_end);
+        self.endpoints = Some((anchor, end));
+    }
+
+    pub fn select_mouse(&mut self, selection: MouseSelection, rows: Rows<'_>) {
+        self.command_input_end = None;
+        self.endpoints = match selection {
+            MouseSelection::Word(point) => rows.word(point),
+            MouseSelection::Line(line) => rows.logical_line(line),
+        };
     }
 
     pub fn update(&mut self, mut point: SelectionPoint, rows: Rows<'_>, extend: bool) {
@@ -42,6 +73,7 @@ impl Selection {
                 *end = point;
             }
         } else {
+            self.command_input_end = None;
             self.endpoints = Some((point, point));
         }
     }
@@ -57,23 +89,26 @@ impl Selection {
     pub fn text(&self, rows: Rows<'_>) -> Option<String> {
         let selected = self.cells(&rows)?;
         let mut text = String::new();
+        let mut last_content_end = 0;
         let mut line = selected.start.line;
         while line <= selected.end.line {
             let cells = rows.cells(line);
-            if let Some(range) = selected.columns(line, cells.len()) {
-                let end = content_end(cells).min(range.end);
-                if let Some(cells) = cells.get(range.start..end) {
-                    for cell in cells {
-                        if !cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
-                            append_cell(&mut text, cell);
-                        }
+            if let Some(range) = selected.columns(line, content_end(cells)) {
+                let before = text.len();
+                for cell in &cells[range] {
+                    if !cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                        append_cell(&mut text, cell);
                     }
+                }
+                if text.len() > before {
+                    last_content_end = text.len();
                 }
             }
             let next = rows
                 .history
                 .map_or(line + 1, |history| history.next_visible(line + 1));
-            if next <= selected.end.line
+            if !text.is_empty()
+                && next <= selected.end.line
                 && (next != line + 1
                     || !cells
                         .last()
@@ -83,13 +118,15 @@ impl Selection {
             }
             line = next;
         }
-        Some(text)
+        // Preserve line breaks between copied cells, and discard trailing grid rows.
+        text.truncate(last_content_end);
+        (!text.is_empty()).then_some(text)
     }
 }
 
 pub(super) struct SelectedCells {
-    start: SelectionPoint,
-    end: SelectionPoint,
+    pub start: SelectionPoint,
+    pub end: SelectionPoint,
 }
 
 impl SelectedCells {
@@ -103,7 +140,7 @@ impl SelectedCells {
             0
         };
         let end = if line == self.end.line {
-            self.end.column
+            self.end.column.min(columns)
         } else {
             columns
         };
@@ -137,4 +174,121 @@ impl<'a> Rows<'a> {
             &self.grid[Line((line - self.origin) as i32)][..]
         }
     }
+
+    fn word(&self, mut point: SelectionPoint) -> Option<(SelectionPoint, SelectionPoint)> {
+        if !self.lines.contains(&point.line) {
+            return None;
+        }
+        let cells = self.cells(point.line);
+        if point.column >= content_end(cells) {
+            return None;
+        }
+        if cells[point.column].flags.contains(Flags::WIDE_CHAR_SPACER) {
+            point.column = point.column.checked_sub(1)?;
+        }
+        let cell = &cells[point.column];
+        if cell.c.is_whitespace() || cell.flags.contains(Flags::HIDDEN) {
+            return None;
+        }
+        let mut start = point;
+        let mut last = point;
+        if word_cell(cell) {
+            while let Some(previous) = self.previous_cell(start)
+                && word_cell(&self.cells(previous.line)[previous.column])
+            {
+                start = previous;
+            }
+            while let Some(next) = self.next_cell(last)
+                && word_cell(&self.cells(next.line)[next.column])
+            {
+                last = next;
+            }
+        }
+        Some((
+            start,
+            SelectionPoint {
+                line: last.line,
+                column: last.column + 1,
+            },
+        ))
+    }
+
+    fn logical_line(&self, line: i64) -> Option<(SelectionPoint, SelectionPoint)> {
+        if !self.lines.contains(&line) {
+            return None;
+        }
+        let mut start = SelectionPoint { line, column: 0 };
+        while let Some(previous) = self.previous_cell(start) {
+            start.line = previous.line;
+        }
+        let mut last = line;
+        loop {
+            let column = self.cells(last).len().saturating_sub(1);
+            let Some(next) = self.next_cell(SelectionPoint { line: last, column }) else {
+                break;
+            };
+            last = next.line;
+        }
+        let end = SelectionPoint {
+            line: last,
+            column: content_end(self.cells(last)),
+        };
+        (start < end).then_some((start, end))
+    }
+
+    fn previous_cell(&self, point: SelectionPoint) -> Option<SelectionPoint> {
+        if let Some(column) = point.column.checked_sub(1) {
+            return Some(SelectionPoint {
+                line: point.line,
+                column,
+            });
+        }
+        let line = point.line - 1;
+        if !self.lines.contains(&line)
+            || self
+                .history
+                .is_some_and(|history| history.next_visible(line) != line)
+        {
+            return None;
+        }
+        let cells = self.cells(line);
+        cells
+            .last()
+            .filter(|cell| cell.flags.contains(Flags::WRAPLINE))
+            .map(|_| SelectionPoint {
+                line,
+                column: cells.len() - 1,
+            })
+    }
+
+    fn next_cell(&self, point: SelectionPoint) -> Option<SelectionPoint> {
+        let cells = self.cells(point.line);
+        let column = point.column + 1;
+        if column < cells.len() {
+            return Some(SelectionPoint {
+                line: point.line,
+                column,
+            });
+        }
+        let line = point.line + 1;
+        (cells
+            .last()
+            .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE))
+            && self.lines.contains(&line)
+            && self
+                .history
+                .is_none_or(|history| history.next_visible(line) == line)
+            && !self.cells(line).is_empty())
+        .then_some(SelectionPoint { line, column: 0 })
+    }
+}
+
+fn word_cell(cell: &Cell) -> bool {
+    cell.flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        || (!cell.c.is_whitespace()
+            && !matches!(
+                cell.c,
+                '\'' | '"' | '`' | '|' | '&' | ';' | '(' | ')' | '<' | '>'
+            ))
 }
