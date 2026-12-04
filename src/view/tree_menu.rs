@@ -7,7 +7,10 @@ use iced::{
 
 use crate::Message;
 use crate::icons::Icon;
-use crate::model::{FileAction, TabAction, TabMenu, TreeAction, TreeMenu, TreeTarget};
+use crate::model::{
+    FileAction, TabAction, TabMenu, TerminalMenu, TerminalMenuAction, TreeAction, TreeMenu,
+    TreeTarget,
+};
 use crate::style::{Colors, interface_text, quiet, surface};
 
 const WIDTH: u32 = 184;
@@ -104,6 +107,43 @@ pub(super) fn tab_menu(
             .collect(),
         Message::CloseTabMenu,
         218,
+        colors,
+    )
+}
+
+pub(super) fn terminal_menu(
+    menu: TerminalMenu,
+    colors: &'static Colors,
+) -> Element<'static, Message> {
+    let actions = [
+        (Icon::Copy, "Copy", TerminalMenuAction::Copy, menu.can_copy),
+        (Icon::Cut, "Cut", TerminalMenuAction::Cut, menu.can_cut),
+        (
+            Icon::Paste,
+            "Paste",
+            TerminalMenuAction::Paste,
+            menu.can_paste,
+        ),
+        (
+            Icon::SelectAll,
+            "Select Command",
+            TerminalMenuAction::SelectCommand,
+            menu.can_select_command,
+        ),
+    ];
+    context_menu(
+        menu.position,
+        actions
+            .into_iter()
+            .map(|(icon, label, action, enabled)| MenuItem {
+                icon,
+                label,
+                action: enabled.then_some(Message::RunTerminalMenuAction(action)),
+                danger: false,
+            })
+            .collect(),
+        Message::CloseTerminalMenu,
+        WIDTH,
         colors,
     )
 }
@@ -218,7 +258,7 @@ impl Widget<Message, Theme, Renderer> for ClickPosition {
         }
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
-                shell.publish(Message::Files(FileAction::ModifiersChanged(*modifiers)));
+                shell.publish(Message::ModifiersChanged(*modifiers));
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             | Event::Touch(iced::touch::Event::FingerPressed { .. }) => {
@@ -226,10 +266,9 @@ impl Widget<Message, Theme, Renderer> for ClickPosition {
                 shell.publish(Message::Files(FileAction::ClearSelection));
             }
             Event::Window(iced::window::Event::Unfocused) => {
-                shell.publish(Message::Files(FileAction::ModifiersChanged(
-                    keyboard::Modifiers::empty(),
-                )));
+                shell.publish(Message::ModifiersChanged(keyboard::Modifiers::empty()));
                 shell.publish(Message::Files(FileAction::EndSelection));
+                shell.publish(Message::CloseTerminalMenu);
             }
             Event::Mouse(
                 mouse::Event::ButtonReleased(mouse::Button::Left) | mouse::Event::CursorLeft,

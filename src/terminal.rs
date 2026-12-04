@@ -5,7 +5,7 @@ use std::time::Instant;
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::Line;
+use alacritty_terminal::index::{Direction, Line};
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::{ClearMode, CursorShape, Handler, NamedPrivateMode, Processor};
@@ -18,11 +18,12 @@ mod highlight;
 mod history;
 mod paint;
 mod selection;
+mod undo;
 
 use directory::Directory;
-use history::{History, LogicalRows};
-use paint::{Painter, Palette};
-pub(crate) use selection::SelectionPoint;
+use history::{EditableInput, History, LogicalRows};
+use paint::{Painter, Palette, content_end};
+pub(crate) use selection::{MouseSelection, SelectionPoint};
 use selection::{Rows, Selection};
 
 use crate::style::{Appearance, TERMINAL_FONT_SIZE};
@@ -35,11 +36,49 @@ pub(crate) const CELL_HEIGHT: f32 = 22.0;
 const GRID_HISTORY_LIMIT: usize = i32::MAX as usize / 2;
 const OUTPUT_CHUNK_BYTES: usize = 1_024;
 const CLEAR_COMMAND: &[u8] = b"clear";
+pub(crate) const DELETE_KEY: [u8; 4] = *b"\x1b[3~";
 
 pub(crate) enum Input<'a> {
     Bytes(Vec<u8>),
-    Paste(&'a str),
-    Command { text: &'a str, has_next: bool },
+    Key(Vec<u8>),
+    Cut(&'a mut Option<String>),
+    Undo,
+    Redo,
+    FlushCommandHistory,
+    SelectCommand(CommandSelectionTarget),
+    FinishSelection {
+        revision: u64,
+    },
+    CollapseSelection(Direction),
+    Paste {
+        text: &'a str,
+        selection: Option<CommandSelection>,
+    },
+    Command {
+        text: &'a str,
+        has_next: bool,
+    },
+    MoveCursor {
+        revision: u64,
+        point: SelectionPoint,
+        extend: bool,
+    },
+}
+
+pub(crate) enum CommandSelectionTarget {
+    Step(Direction),
+    Edge(Direction),
+    Point(SelectionPoint),
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommandSelection {
+    revision: u64,
+    start: SelectionPoint,
+    end: SelectionPoint,
+    offset: usize,
+    len: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -151,6 +190,7 @@ struct Emulator {
     replies: Replies,
     history: History,
     selection: Selection,
+    undo: undo::History,
     directory: Option<Directory>,
     awaiting_prompt: bool,
     clear_input: ClearInput,
@@ -191,6 +231,7 @@ impl Terminal {
                 replies,
                 history: History::default(),
                 selection: Selection::default(),
+                undo: undo::History::default(),
                 directory: None,
                 awaiting_prompt: false,
                 clear_input: ClearInput::default(),
@@ -298,13 +339,70 @@ impl Terminal {
         }
     }
 
+    pub fn select_mouse(&self, revision: u64, target: MouseSelection) -> bool {
+        let mut terminal = self.emulator.lock().unwrap();
+        let Emulator {
+            grid,
+            history,
+            selection,
+            ..
+        } = &mut *terminal;
+        if revision != selection.revision {
+            return false;
+        }
+        let history = (!grid.mode().contains(TermMode::ALT_SCREEN)).then_some(&*history);
+        selection.select_mouse(target, Rows::new(grid.grid(), history));
+        true
+    }
+
+    pub fn clear_selection(&self) -> bool {
+        let mut terminal = self.emulator.lock().unwrap();
+        let history =
+            (!terminal.grid.mode().contains(TermMode::ALT_SCREEN)).then_some(&terminal.history);
+        if terminal.editable_selection().is_none()
+            && terminal
+                .selection
+                .text(Rows::new(terminal.grid.grid(), history))
+                .is_none()
+        {
+            return false;
+        }
+        terminal.selection.reset();
+        true
+    }
+
     pub fn selected_text(&self) -> Option<String> {
         let terminal = self.emulator.lock().unwrap();
+        if terminal.selection.command_input_end.is_some()
+            && let Some((input, selection)) = terminal.editable_selection()
+        {
+            return Some(input.text(selection.start, selection.end));
+        }
         let history =
             (!terminal.grid.mode().contains(TermMode::ALT_SCREEN)).then_some(&terminal.history);
         terminal
             .selection
             .text(Rows::new(terminal.grid.grid(), history))
+    }
+
+    pub fn command_selection(&self) -> Option<CommandSelection> {
+        self.emulator
+            .lock()
+            .unwrap()
+            .editable_selection()
+            .map(|(_, selection)| selection)
+    }
+
+    pub fn has_editable_command(&self) -> bool {
+        self.emulator.lock().unwrap().editable_input().is_some()
+    }
+
+    pub fn command_history_pending(&self) -> bool {
+        self.emulator.lock().unwrap().undo.pending()
+    }
+
+    pub fn clear_command_undo(&self) {
+        self.emulator.lock().unwrap().undo = undo::History::default();
     }
 
     pub fn set_paste_waiting(&self, waiting: bool) {
@@ -323,9 +421,124 @@ impl Terminal {
         let mut terminal = self.emulator.lock().unwrap();
         let mode = *terminal.grid.mode();
         let alternate = mode.contains(TermMode::ALT_SCREEN);
+        let mut cut = None;
+        let mut undo_update = undo::Update::Invalidate;
+        let mut grouped_edit = false;
+        let mut pasted_command = false;
         let (bytes, command) = match input {
             Input::Bytes(bytes) => (bytes, None),
-            Input::Paste(value) => (paste_bytes(value, mode), None),
+            Input::Key(bytes) => {
+                let delete = bytes.as_slice() == b"\x7f" || bytes.as_slice() == DELETE_KEY;
+                let text = std::str::from_utf8(&bytes)
+                    .ok()
+                    .filter(|text| text.chars().all(|character| !character.is_control()));
+                let bytes = if (delete || text.is_some())
+                    && let Some((_, selection)) = terminal.editable_selection()
+                {
+                    let text = text.unwrap_or_default();
+                    undo_update = terminal.prepare_undo_edit(undo::Change::Replace {
+                        offset: selection.offset,
+                        len: selection.len,
+                        text,
+                    });
+                    grouped_edit = true;
+                    replace_command_selection(selection, text.as_bytes(), mode)
+                } else {
+                    undo_update = match bytes.as_slice() {
+                        b"\x7f" => terminal.prepare_undo_edit(undo::Change::Backspace),
+                        key if key == DELETE_KEY => {
+                            terminal.prepare_undo_edit(undo::Change::Delete)
+                        }
+                        b"\x1b[D" | b"\x1bOD" => terminal.prepare_undo_motion(undo::Motion::Left),
+                        b"\x1b[C" | b"\x1bOC" => terminal.prepare_undo_motion(undo::Motion::Right),
+                        b"\x1b[H" | b"\x1bOH" => terminal.prepare_undo_motion(undo::Motion::Start),
+                        b"\x1b[F" | b"\x1bOF" => terminal.prepare_undo_motion(undo::Motion::End),
+                        _ => text.map_or(undo::Update::Invalidate, |text| {
+                            terminal.prepare_undo_edit(undo::Change::Type(text))
+                        }),
+                    };
+                    bytes
+                };
+                (bytes, None)
+            }
+            Input::Cut(clipboard) => {
+                let Some((input, selection)) = terminal.editable_selection() else {
+                    return Ok(false);
+                };
+                cut = Some((clipboard, input.text(selection.start, selection.end)));
+                undo_update = terminal.prepare_undo_edit(undo::Change::Replace {
+                    offset: selection.offset,
+                    len: selection.len,
+                    text: "",
+                });
+                grouped_edit = true;
+                (replace_command_selection(selection, &[], mode), None)
+            }
+            Input::Undo => {
+                return terminal.apply_command_history(Some(undo::Direction::Undo), send);
+            }
+            Input::Redo => {
+                return terminal.apply_command_history(Some(undo::Direction::Redo), send);
+            }
+            Input::FlushCommandHistory => return terminal.apply_command_history(None, send),
+            Input::SelectCommand(target) => return terminal.select_in_command(target, send),
+            Input::FinishSelection { revision } => {
+                if revision != terminal.selection.revision
+                    || self.paste_waiting.load(Ordering::Acquire)
+                {
+                    return Ok(false);
+                }
+                return terminal.position_selection(Direction::Right, false, send);
+            }
+            Input::CollapseSelection(direction) => {
+                return terminal.position_selection(direction, true, send);
+            }
+            Input::Paste { text, selection } => {
+                pasted_command = !mode.contains(TermMode::BRACKETED_PASTE) && text.contains('\n');
+                let bytes = paste_bytes(text, mode);
+                let bytes = if let Some(selection) = selection {
+                    if !terminal
+                        .editable_selection()
+                        .is_some_and(|(_, current)| current == selection)
+                    {
+                        return Err("The command selection changed. Paste again.");
+                    }
+                    undo_update = terminal.prepare_undo_edit(undo::Change::Replace {
+                        offset: selection.offset,
+                        len: selection.len,
+                        text,
+                    });
+                    grouped_edit = true;
+                    replace_command_selection(selection, &bytes, mode)
+                } else {
+                    undo_update = terminal.prepare_undo_edit(undo::Change::Paste(text));
+                    bytes
+                };
+                (bytes, None)
+            }
+            Input::MoveCursor {
+                revision,
+                point,
+                extend,
+            } => {
+                if revision != terminal.selection.revision
+                    || self.paste_waiting.load(Ordering::Acquire)
+                {
+                    return Ok(false);
+                }
+                if extend {
+                    return terminal.select_in_command(CommandSelectionTarget::Point(point), send);
+                }
+                let Some(input) = terminal
+                    .editable_input()
+                    .filter(|input| input.contains_line(point.line))
+                else {
+                    return Ok(false);
+                };
+                let offset = input.offset(point);
+                undo_update = terminal.prepare_undo_motion(undo::Motion::To(offset));
+                (command_position_keys(offset, mode), None)
+            }
             Input::Command { text, has_next } => {
                 if !terminal.at_prompt() {
                     return Ok(false);
@@ -335,8 +548,10 @@ impl Terminal {
                 (bytes, Some((text, has_next)))
             }
         };
-        let submit = command.is_some() || matches!(bytes.as_slice(), b"\r" | b"\n");
-        let cancel_clear = matches!(bytes.as_slice(), b"\x03" | b"\x0c");
+        let submit =
+            command.is_some() || pasted_command || matches!(bytes.as_slice(), b"\r" | b"\n");
+        let cancel = bytes.as_slice() == b"\x03";
+        let cancel_clear = cancel || bytes.as_slice() == b"\x0c";
         let mut clear_input = terminal.clear_input;
         if let Some((text, _)) = command {
             clear_input = ClearInput::default();
@@ -345,13 +560,23 @@ impl Terminal {
             clear_input.advance(&bytes);
         }
         send(bytes)?;
+        if let Some((clipboard, text)) = cut {
+            *clipboard = Some(text);
+        }
+        if submit || cancel {
+            terminal.undo = undo::History::default();
+        } else {
+            terminal.undo.local_required |= grouped_edit;
+            terminal.undo.apply(undo_update);
+        }
         terminal.selection.reset();
         if alternate {
             terminal.clear_input = ClearInput::default();
             terminal.clear_requested_at = None;
         } else if submit {
             let line = terminal.history.origin + terminal.grid.grid().cursor.point.line.0 as i64;
-            terminal.clear_requested_at = clear_input.is_clear().then_some(line);
+            terminal.clear_requested_at =
+                (!pasted_command && clear_input.is_clear()).then_some(line);
             terminal.clear_input = ClearInput::default();
             terminal.awaiting_prompt = true;
             let Emulator { grid, history, .. } = &mut *terminal;
@@ -360,6 +585,9 @@ impl Terminal {
             terminal.clear_input = clear_input;
             if cancel_clear {
                 terminal.clear_requested_at = None;
+            }
+            if cancel {
+                terminal.history.cancel_prompt();
             }
         }
         Ok(true)
@@ -385,10 +613,12 @@ impl Terminal {
     }
 
     pub fn queue_redraw(&self) -> bool {
-        // An inactive tab still wakes the paste queue when a Shell prompt returns.
-        let notify = self.visible.load(Ordering::Relaxed)
-            || (self.paste_waiting.load(Ordering::Acquire)
-                && self.emulator.lock().unwrap().at_prompt());
+        // Echo can finish a pending undo or allow the next pasted command in an inactive tab.
+        let notify = self.visible.load(Ordering::Relaxed) || {
+            let terminal = self.emulator.lock().unwrap();
+            terminal.undo.pending()
+                || (self.paste_waiting.load(Ordering::Acquire) && terminal.at_prompt())
+        };
         notify && !self.redraw_pending.swap(true, Ordering::AcqRel)
     }
 
@@ -444,14 +674,18 @@ impl Terminal {
             } else {
                 terminal.history.prompt_end(line)
             };
+            let cells = rows.cells(line);
+            let content_end = content_end(cells);
+            let command_end = terminal
+                .selection
+                .command_input_end
+                .filter(|point| point.line == line)
+                .map_or(0, |point| point.column.min(cells.len()));
             let selected = selection
                 .as_ref()
-                .and_then(|selection| selection.columns(line, grid.columns()));
-            let cells = rows.cells(line);
-            let pad_to = prompt_end
-                .unwrap_or_default()
-                .max(selected.as_ref().map_or(0, |range| range.end))
-                .min(grid.columns());
+                .and_then(|selection| selection.columns(line, content_end.max(command_end)));
+            let content_end = content_end.max(selected.as_ref().map_or(0, |range| range.end));
+            let pad_to = prompt_end.unwrap_or_default().min(grid.columns());
             let cells = if pad_to > cells.len() {
                 padded.clear();
                 padded.extend_from_slice(cells);
@@ -462,6 +696,7 @@ impl Terminal {
             };
             let has_text = painter.row(
                 cells,
+                content_end,
                 prompt_end,
                 !alternate,
                 previous == Some(line - 1),
@@ -501,6 +736,30 @@ impl Terminal {
     }
 }
 
+pub(crate) fn cursor_key(direction: u8, application_cursor: bool) -> [u8; 3] {
+    let prefix = if application_cursor { b'O' } else { b'[' };
+    [0x1b, prefix, direction]
+}
+
+fn command_position_keys(offset: usize, mode: TermMode) -> Vec<u8> {
+    let application_cursor = mode.contains(TermMode::APP_CURSOR);
+    // Position relative to the prompt even if a previous cursor move has not echoed yet.
+    let mut bytes = cursor_key(b'H', application_cursor).to_vec();
+    bytes.extend(std::iter::repeat_n(cursor_key(b'C', application_cursor), offset).flatten());
+    bytes
+}
+
+fn replace_command_selection(
+    selection: CommandSelection,
+    replacement: &[u8],
+    mode: TermMode,
+) -> Vec<u8> {
+    let mut bytes = command_position_keys(selection.offset, mode);
+    bytes.extend(std::iter::repeat_n(DELETE_KEY, selection.len).flatten());
+    bytes.extend_from_slice(replacement);
+    bytes
+}
+
 fn paste_bytes(value: &str, mode: TermMode) -> Vec<u8> {
     if mode.contains(TermMode::BRACKETED_PASTE) {
         format!("\x1b[200~{}\x1b[201~", value.replace('\x1b', "")).into_bytes()
@@ -514,6 +773,203 @@ fn paste_bytes(value: &str, mode: TermMode) -> Vec<u8> {
 impl Emulator {
     fn at_prompt(&self) -> bool {
         !self.grid.mode().contains(TermMode::ALT_SCREEN) && self.history.at_prompt(self.grid.grid())
+    }
+
+    fn editable_input(&self) -> Option<EditableInput<'_>> {
+        self.command_input().filter(|input| !input.is_empty())
+    }
+
+    fn command_input(&self) -> Option<EditableInput<'_>> {
+        let mode = *self.grid.mode();
+        if self.awaiting_prompt
+            || mode.intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
+            || !mode.contains(TermMode::SHOW_CURSOR)
+        {
+            return None;
+        }
+        self.history
+            .editable_input(self.grid.grid(), self.selection.command_input_end)
+    }
+
+    fn prepare_undo_edit(&mut self, change: undo::Change<'_>) -> undo::Update {
+        match self.command_input().and_then(|input| input.undo_line()) {
+            Some(line) => self.undo.prepare_edit(line, change),
+            None => undo::Update::Invalidate,
+        }
+    }
+
+    fn prepare_undo_motion(&mut self, motion: undo::Motion) -> undo::Update {
+        match self.command_input().and_then(|input| input.undo_line()) {
+            Some(line) => self.undo.prepare_motion(line, motion),
+            None => undo::Update::Invalidate,
+        }
+    }
+
+    fn apply_command_history(
+        &mut self,
+        request: Option<undo::Direction>,
+        send: impl FnOnce(Vec<u8>) -> Result<(), &'static str>,
+    ) -> Result<bool, &'static str> {
+        if request.is_none() && !self.undo.pending() {
+            return Ok(false);
+        }
+        let Some(input) = self.command_input() else {
+            return Ok(false);
+        };
+        let native_undo = input.native_undo;
+        let allow_native = native_undo
+            && !self.undo.local_required
+            && matches!(request, Some(undo::Direction::Undo));
+        let Some(observed) = input.undo_line() else {
+            self.undo.invalidate();
+            return Ok(!allow_native);
+        };
+        self.undo.observe(&observed);
+        if allow_native && !self.undo.has_edits() {
+            return Ok(false);
+        }
+        if let Some(direction) = request {
+            self.undo.request(direction);
+        }
+        let Some(undo::Step {
+            offset,
+            delete,
+            insert,
+            line,
+            position,
+        }) = self.undo.next(&observed)
+        else {
+            return Ok(true);
+        };
+        let mode = *self.grid.mode();
+        let mut bytes = command_position_keys(offset, mode);
+        bytes.extend(std::iter::repeat_n(DELETE_KEY, delete).flatten());
+        if !insert.is_empty() {
+            bytes.extend(paste_bytes(insert, mode));
+        }
+        if line.cursor != offset + insert.chars().count() {
+            bytes.extend(command_position_keys(line.cursor, mode));
+        }
+        if let Err(error) = send(bytes) {
+            self.undo.cancel();
+            return Err(error);
+        }
+        self.clear_input = ClearInput::default();
+        self.clear_input.advance(line.text.as_bytes());
+        self.selection.reset();
+        self.undo.local_required |= native_undo;
+        self.undo.applied(position, line);
+        Ok(true)
+    }
+
+    fn editable_selection(&self) -> Option<(EditableInput<'_>, CommandSelection)> {
+        let rows = Rows::new(self.grid.grid(), Some(&self.history));
+        let selected = self.selection.cells(&rows)?;
+        let input = self.editable_input()?;
+        let start = input.offset(selected.start);
+        let end = input.offset(selected.end);
+        (start < end).then(|| {
+            (
+                input,
+                CommandSelection {
+                    revision: self.selection.revision,
+                    start: selected.start,
+                    end: selected.end,
+                    offset: start,
+                    len: end - start,
+                },
+            )
+        })
+    }
+
+    fn position_selection(
+        &mut self,
+        direction: Direction,
+        collapse: bool,
+        send: impl FnOnce(Vec<u8>) -> Result<(), &'static str>,
+    ) -> Result<bool, &'static str> {
+        let Some((_, selection)) = self.editable_selection() else {
+            return Ok(false);
+        };
+        let offset = match direction {
+            Direction::Left => selection.offset,
+            Direction::Right => selection.offset + selection.len,
+        };
+        let update = self.prepare_undo_motion(undo::Motion::To(offset));
+        send(command_position_keys(offset, *self.grid.mode()))?;
+        self.undo.apply(update);
+        if collapse {
+            self.selection.reset();
+        }
+        Ok(true)
+    }
+
+    fn select_in_command(
+        &mut self,
+        target: CommandSelectionTarget,
+        send: impl FnOnce(Vec<u8>) -> Result<(), &'static str>,
+    ) -> Result<bool, &'static str> {
+        let Some(input) = self.command_input() else {
+            return Ok(false);
+        };
+        if input.is_empty() {
+            if matches!(target, CommandSelectionTarget::All) {
+                self.selection.reset();
+            }
+            return Ok(true);
+        }
+        let cursor = input.offset(input.cursor);
+        let command_selection = self.selection.command_input_end.is_some();
+        let (anchor, active) = self
+            .selection
+            .endpoints()
+            .map(|(anchor, end)| (input.offset(anchor), input.offset(end)))
+            .filter(|(anchor, end)| command_selection || anchor != end)
+            .unwrap_or((cursor, cursor));
+        let previous_caret = command_selection.then_some(anchor.max(active));
+        let (anchor, next) = match target {
+            CommandSelectionTarget::Step(Direction::Left) => (anchor, active.checked_sub(1)),
+            CommandSelectionTarget::Step(Direction::Right) => (anchor, active.checked_add(1)),
+            CommandSelectionTarget::Edge(Direction::Left) => (anchor, Some(0)),
+            CommandSelectionTarget::Edge(Direction::Right) => {
+                (anchor, Some(input.offset(input.end)))
+            }
+            CommandSelectionTarget::All => (0, Some(input.offset(input.end))),
+            CommandSelectionTarget::Point(point) if input.contains_line(point.line) => {
+                (anchor, Some(input.offset(point)))
+            }
+            CommandSelectionTarget::Point(_) => return Ok(false),
+        };
+        let Some(next) = next else {
+            return Ok(true);
+        };
+        let Some(end) = input.point(next) else {
+            return Ok(true);
+        };
+        let caret = anchor.max(next);
+        let Some(anchor) = input.point(anchor) else {
+            return Ok(false);
+        };
+        let mode = *self.grid.mode();
+        let input_end = input.end;
+        if previous_caret != Some(caret) {
+            let bytes = match previous_caret {
+                Some(previous) if previous + 1 == caret => {
+                    cursor_key(b'C', mode.contains(TermMode::APP_CURSOR)).to_vec()
+                }
+                Some(previous) if caret + 1 == previous => {
+                    cursor_key(b'D', mode.contains(TermMode::APP_CURSOR)).to_vec()
+                }
+                _ => command_position_keys(caret, mode),
+            };
+            let update = self.prepare_undo_motion(undo::Motion::To(caret));
+            send(bytes)?;
+            self.undo.apply(update);
+        } else {
+            self.undo.apply(undo::Update::Keep);
+        }
+        self.selection.select_command(anchor, end, input_end);
+        Ok(true)
     }
 
     fn advance(&mut self, mut bytes: &[u8]) {
@@ -575,6 +1031,7 @@ impl Emulator {
         {
             self.history.clear_screen();
             self.selection.reset();
+            self.undo = undo::History::default();
             if clear_scrollback {
                 self.clear_requested_at = None;
                 self.parse(|_, grid| grid.clear_screen(ClearMode::Saved));
@@ -595,6 +1052,9 @@ impl Emulator {
         let pinned = self.grid.grid().display_offset();
         self.grid.grid_mut().scroll_display(Scroll::Bottom);
         let now_alternate = self.grid.mode().contains(TermMode::ALT_SCREEN);
+        if alternate != now_alternate {
+            self.undo = undo::History::default();
+        }
         if alternate != now_alternate
             || after < before
             || pinned == GRID_HISTORY_LIMIT
@@ -622,6 +1082,7 @@ impl Emulator {
         let Some(prompt) = self.history.observe_prompt(self.grid.grid()) else {
             return;
         };
+        self.undo = undo::History::default();
         let line = self.history.origin + self.grid.grid().cursor.point.line.0 as i64;
         if self
             .clear_requested_at

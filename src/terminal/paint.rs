@@ -304,6 +304,7 @@ impl<'a> Painter<'a> {
     pub fn row(
         &mut self,
         cells: &[Cell],
+        content_end: usize,
         prompt_end: Option<usize>,
         highlight: bool,
         adjacent: bool,
@@ -312,9 +313,7 @@ impl<'a> Painter<'a> {
         let wrap = cells
             .last()
             .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE));
-        let end = content_end(cells)
-            .max(prompt_end.unwrap_or_default().min(cells.len()))
-            .max(selected.as_ref().map_or(0, |range| range.end));
+        let end = content_end.max(prompt_end.unwrap_or_default().min(cells.len()));
         let cells = &cells[..end];
         self.row.clear();
         self.offsets.clear();
@@ -383,7 +382,15 @@ impl<'a> Painter<'a> {
 }
 
 pub(super) fn content_end(cells: &[Cell]) -> usize {
-    cells.iter().rposition(visible).map_or(0, |index| index + 1)
+    let Some(index) = cells.iter().rposition(visible) else {
+        return 0;
+    };
+    let end = index + 1;
+    end + usize::from(
+        cells
+            .get(end)
+            .is_some_and(|cell| cell.flags.contains(Flags::WIDE_CHAR_SPACER)),
+    )
 }
 
 fn visible(cell: &Cell) -> bool {

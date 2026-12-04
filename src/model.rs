@@ -20,7 +20,7 @@ use crate::terminal::{Input, Size, Terminal};
 pub(crate) use file_menu::{FileCommand, FileMenu, FileMenuAction, FileTask};
 use files::{Browser, FilePanelHeight};
 pub(crate) use files::{DirectoryDraft, FileAction, FileColumns, FileSelection};
-pub(crate) use terminal_input::{PasteAction, PasteDialog};
+pub(crate) use terminal_input::{PasteAction, PasteDialog, TerminalMenu, TerminalMenuAction};
 use tree::GroupTree;
 pub(crate) use tree::{
     DeleteDraft, Management, MoveDraft, TreeAction, TreeIndex, TreeMenu, TreeTarget,
@@ -394,13 +394,14 @@ pub(crate) struct Workspace {
     pub update_dialog: Option<crate::update::State>,
     pub window_state_request: u64,
     pub terminal_focused: bool,
+    pub terminal_menu: Option<TerminalMenu>,
     pub paste_dialog: Option<PasteDialog>,
     preferred_sidebar_width: f32,
     sidebar_width_limit: f32,
     pub files_expanded: bool,
     pub files_height: FilePanelHeight,
     pub file_columns: FileColumns,
-    file_selection_modifiers: iced::keyboard::Modifiers,
+    pub keyboard_modifiers: iced::keyboard::Modifiers,
     pub directory_draft: Option<DirectoryDraft>,
     pub file_menu: Option<FileMenu>,
     pub file_task: Option<FileTask>,
@@ -462,13 +463,14 @@ impl Workspace {
             update_dialog: None,
             window_state_request: 0,
             terminal_focused: false,
+            terminal_menu: None,
             paste_dialog: None,
             preferred_sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_width_limit: f32::INFINITY,
             files_expanded: true,
             files_height: FilePanelHeight::default(),
             file_columns: FileColumns::default(),
-            file_selection_modifiers: iced::keyboard::Modifiers::empty(),
+            keyboard_modifiers: iced::keyboard::Modifiers::empty(),
             directory_draft: None,
             file_menu: None,
             file_task: None,
@@ -572,6 +574,7 @@ impl Workspace {
     fn activate(&mut self, active: Option<usize>) {
         if self.active != active {
             self.paste_dialog = None;
+            self.terminal_menu = None;
         }
         if let Some(screen) = self
             .active
@@ -816,6 +819,7 @@ impl Workspace {
                     {
                         session.tab = None;
                         session.cancel_terminal_paste();
+                        session.clear_terminal_undo();
                         session.files = Browser::default();
                         session.status = result.clone().map_or_else(SessionStatus::Failed, |_| {
                             SessionStatus::Offline("SSH connection closed".into())
@@ -836,6 +840,7 @@ impl Workspace {
                     if let Some(screen) = &session.screen {
                         screen.redraw();
                     }
+                    session.advance_command_history();
                     session.advance_terminal_paste();
                 }
                 self.refresh_active_files();
@@ -858,6 +863,7 @@ impl Workspace {
                 if let Some(session) = self.live_session(id) {
                     session.tab = None;
                     session.cancel_terminal_paste();
+                    session.clear_terminal_undo();
                     #[cfg(windows)]
                     {
                         session.local_tab = None;

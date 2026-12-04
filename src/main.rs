@@ -18,6 +18,7 @@ mod update;
 mod view;
 
 use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::index::Direction;
 use alacritty_terminal::term::TermMode;
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::operation;
@@ -26,7 +27,8 @@ use iced::window::settings::platform::CornerPreference;
 use iced::{Event, Point, Size, Task, event, window};
 use model::{
     AuthChoice, ConnectionFilter, Field, FileAction, FileMenuAction, GroupChoice, Password,
-    PasteAction, TabAction, TreeAction, TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
+    PasteAction, TabAction, TerminalMenuAction, TreeAction, TreeIndex, TreeMenu, TreeTarget,
+    WindowState, Workspace,
 };
 use uuid::Uuid;
 
@@ -215,9 +217,29 @@ pub(crate) enum Message {
         accept: bool,
     },
     FocusTerminal,
+    OpenTerminalMenu {
+        session: usize,
+        tab: Option<Uuid>,
+        position: Point,
+    },
+    CloseTerminalMenu,
+    RunTerminalMenuAction(TerminalMenuAction),
     SelectTerminalText {
         session: usize,
         tab: Option<Uuid>,
+        revision: u64,
+        point: terminal::SelectionPoint,
+        extend: bool,
+    },
+    FinishTerminalSelection {
+        session: usize,
+        tab: Option<Uuid>,
+        revision: u64,
+        selection: Option<terminal::MouseSelection>,
+    },
+    MoveTerminalCursor {
+        session: usize,
+        tab: Uuid,
         revision: u64,
         point: terminal::SelectionPoint,
         extend: bool,
@@ -238,11 +260,13 @@ pub(crate) enum Message {
         modifiers: keyboard::Modifiers,
         text: Option<String>,
     },
+    ModifiersChanged(keyboard::Modifiers),
     PasteTerminal {
         session: usize,
         tab: Uuid,
         value: Option<String>,
         fallback: bool,
+        selection: Option<terminal::CommandSelection>,
     },
     TerminalPasteAction(PasteAction),
     CancelTerminalPaste(usize),
@@ -766,6 +790,7 @@ impl Workspace {
                 let file_dialog_open = self.directory_draft.is_some() || self.file_task.is_some();
                 self.ssh_event(event);
                 self.check_terminal_paste();
+                self.check_terminal_menu();
                 if file_dialog_open
                     && self.directory_draft.is_none()
                     && self.file_task.is_none()
@@ -783,6 +808,17 @@ impl Workspace {
                 self.terminal_focused = self.active.is_some();
                 return operation::focus(TERMINAL_FOCUS);
             }
+            Message::OpenTerminalMenu {
+                session,
+                tab,
+                position,
+            } => {
+                if self.open_terminal_menu(session, tab, position) {
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            Message::CloseTerminalMenu => self.terminal_menu = None,
+            Message::RunTerminalMenuAction(action) => return self.run_terminal_menu_action(action),
             Message::SelectTerminalText {
                 session,
                 tab,
@@ -791,6 +827,7 @@ impl Workspace {
                 extend,
             } => {
                 if self.paste_dialog.is_none()
+                    && self.terminal_menu.is_none()
                     && self.active == Some(session)
                     && let Some(session) = self.sessions.get(&session)
                     && session.terminal_id() == tab
@@ -802,6 +839,21 @@ impl Workspace {
                         return operation::focus(TERMINAL_FOCUS);
                     }
                 }
+            }
+            Message::MoveTerminalCursor {
+                session,
+                tab,
+                revision,
+                point,
+                extend,
+            } => self.move_terminal_cursor(session, tab, revision, point, extend),
+            Message::FinishTerminalSelection {
+                session,
+                tab,
+                revision,
+                selection,
+            } => {
+                self.finish_terminal_selection(session, tab, revision, selection);
             }
             Message::ResizeTerminal(id, size) => self.resize_terminal(id, size),
             Message::ScrollTerminal(id, lines) => {
@@ -847,13 +899,15 @@ impl Workspace {
             } => {
                 return self.key_pressed(key.as_ref(), modifiers, text.as_deref());
             }
+            Message::ModifiersChanged(modifiers) => self.keyboard_modifiers = modifiers,
             Message::PasteTerminal {
                 session,
                 tab,
                 value,
                 fallback,
+                selection,
             } => {
-                self.terminal_clipboard(session, tab, value, fallback);
+                self.terminal_clipboard(session, tab, value, fallback, selection);
             }
             Message::TerminalPasteAction(action) => {
                 self.terminal_paste_action(action);
@@ -953,6 +1007,13 @@ impl Workspace {
                 Task::none()
             };
         }
+        if self.terminal_menu.is_some() {
+            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
+                Task::done(Message::CloseTerminalMenu)
+            } else {
+                Task::none()
+            };
+        }
         if let Some(draft) = &self.directory_draft {
             return match key {
                 Key::Named(Named::Escape) if modifiers.is_empty() && !draft.saving() => {
@@ -1024,33 +1085,97 @@ impl Workspace {
         let Some(session) = self.sessions.get_mut(&id) else {
             return Task::none();
         };
+        if key == Key::Named(Named::Escape)
+            && modifiers.is_empty()
+            && session
+                .screen
+                .as_ref()
+                .is_some_and(|screen| screen.clear_selection())
+        {
+            return Task::none();
+        }
         let clipboard_shortcut = modifiers.control() && !modifiers.alt() && !modifiers.logo();
         if clipboard_shortcut
             && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("c"))
-            && let Some(value) = session
-                .screen
-                .as_ref()
-                .and_then(|screen| screen.selected_text())
+            && let Some(copy) = session.copy_terminal_selection()
         {
-            return iced::clipboard::write(value);
+            return copy;
         }
         let Some(tab) = session.terminal_id().filter(|_| session.is_connected()) else {
             return Task::none();
         };
+        if clipboard_shortcut
+            && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("z"))
+        {
+            let redo = modifiers.shift();
+            let handled = session.handle_command_input(if redo {
+                terminal::Input::Redo
+            } else {
+                terminal::Input::Undo
+            });
+            if handled || redo {
+                return Task::none();
+            }
+        }
+        if clipboard_shortcut
+            && !modifiers.shift()
+            && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("x"))
+            && let Some(cut) = session.cut_terminal_selection()
+        {
+            return cut;
+        }
+        if clipboard_shortcut
+            && modifiers.shift()
+            && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("a"))
+            && session.handle_command_input(terminal::Input::SelectCommand(
+                terminal::CommandSelectionTarget::All,
+            ))
+        {
+            return Task::none();
+        }
+        let selection_input = match (&key, modifiers) {
+            (Key::Named(key @ (Named::ArrowLeft | Named::ArrowRight)), modifiers) => {
+                let direction = if *key == Named::ArrowLeft {
+                    Direction::Left
+                } else {
+                    Direction::Right
+                };
+                if modifiers.is_empty() {
+                    Some(terminal::Input::CollapseSelection(direction))
+                } else if modifiers == keyboard::Modifiers::SHIFT {
+                    Some(terminal::Input::SelectCommand(
+                        terminal::CommandSelectionTarget::Step(direction),
+                    ))
+                } else {
+                    None
+                }
+            }
+            (Key::Named(key @ (Named::Home | Named::End)), modifiers)
+                if modifiers == keyboard::Modifiers::SHIFT =>
+            {
+                let direction = if *key == Named::Home {
+                    Direction::Left
+                } else {
+                    Direction::Right
+                };
+                Some(terminal::Input::SelectCommand(
+                    terminal::CommandSelectionTarget::Edge(direction),
+                ))
+            }
+            _ => None,
+        };
+        if let Some(input) = selection_input
+            && session.handle_command_input(input)
+        {
+            return Task::none();
+        }
         let Some(screen) = &session.screen else {
             return Task::none();
         };
         if clipboard_shortcut
             && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("v"))
         {
-            session.cancel_terminal_paste();
-            let fallback = !modifiers.shift();
-            return iced::clipboard::read().map(move |value| Message::PasteTerminal {
-                session: id,
-                tab,
-                value,
-                fallback,
-            });
+            return session.paste_from_clipboard(id, tab, !modifiers.shift());
         }
         if modifiers.shift() {
             match key {
@@ -1067,7 +1192,7 @@ impl Workspace {
         }
         let application_cursor = screen.modes().contains(TermMode::APP_CURSOR);
         if let Some(bytes) = terminal_key(key, modifiers, text, application_cursor) {
-            session.send_user_input(terminal::Input::Bytes(bytes));
+            session.send_user_input(terminal::Input::Key(bytes));
         }
         Task::none()
     }
@@ -1102,10 +1227,9 @@ fn terminal_key(
                     End => b'F',
                     _ => unreachable!(),
                 };
-                let prefix = if application_cursor { b'O' } else { b'[' };
-                vec![0x1b, prefix, direction]
+                terminal::cursor_key(direction, application_cursor).to_vec()
             }
-            Delete => b"\x1b[3~".to_vec(),
+            Delete => terminal::DELETE_KEY.to_vec(),
             Insert => b"\x1b[2~".to_vec(),
             PageUp => b"\x1b[5~".to_vec(),
             PageDown => b"\x1b[6~".to_vec(),
