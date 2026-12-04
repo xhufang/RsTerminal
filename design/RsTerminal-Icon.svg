@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="23 23 210 210" role="img" aria-labelledby="title desc">
+  <title id="title">RsTerminal</title>
+  <desc id="desc">A letter R folded from one blue ribbon; the bowl of the R is a teal terminal prompt chevron, and the counter is a chevron-shaped notch.</desc>
+  <defs>
+    <linearGradient id="stem-fill" gradientUnits="userSpaceOnUse" x1="0" y1="28" x2="0" y2="228"><stop offset="0" stop-color="#0A6FB8"/><stop offset="1" stop-color="#005A99"/></linearGradient>
+    <linearGradient id="top-fill" gradientUnits="userSpaceOnUse" x1="63" y1="0" x2="135.43" y2="0"><stop offset="0" stop-color="#3AA8F8"/><stop offset="1" stop-color="#1F9CF0"/></linearGradient>
+    <linearGradient id="chevron-upper-fill" gradientUnits="userSpaceOnUse" x1="135.43" y1="28" x2="164.43" y2="86"><stop offset="0" stop-color="#2AD4C2"/><stop offset="1" stop-color="#12B3A2"/></linearGradient>
+    <linearGradient id="chevron-lower-fill" gradientUnits="userSpaceOnUse" x1="164.43" y1="86" x2="135.43" y2="144"><stop offset="0" stop-color="#0FA898"/><stop offset="1" stop-color="#00897C"/></linearGradient>
+    <linearGradient id="bottom-fill" gradientUnits="userSpaceOnUse" x1="135.43" y1="0" x2="93" y2="0"><stop offset="0" stop-color="#0072BD"/><stop offset="1" stop-color="#0062A8"/></linearGradient>
+    <linearGradient id="leg-fill" gradientUnits="userSpaceOnUse" x1="0" y1="144" x2="0" y2="192"><stop offset="0" stop-color="#0B77C2"/><stop offset="0.55" stop-color="#1F9CF0"/><stop offset="1" stop-color="#1F9CF0"/></linearGradient>
+  </defs>
+  <!-- Each facet grown by 0.5 units, so anti-aliased edges between facets never show the background. -->
+  <g id="underlay">
+    <polygon points="62.5,26.79 93.5,57.79 93.5,198.21 62.5,229.21" fill="url(#stem-fill)"/>
+    <polygon points="92.5,56.79 121.71,86 92.5,115.21" fill="url(#stem-fill)"/>
+    <polygon points="61.79,27.5 136.18,27.5 123.33,58.5 92.79,58.5" fill="url(#top-fill)"/>
+    <polygon points="135.25,27.12 194.64,86.5 150.79,86.5 122.41,58.12" fill="url(#chevron-upper-fill)"/>
+    <polygon points="194.64,85.5 135.25,144.88 122.41,113.88 150.79,85.5" fill="url(#chevron-lower-fill)"/>
+    <polygon points="92.5,113.5 123.33,113.5 136.18,144.5 92.5,144.5" fill="url(#bottom-fill)"/>
+    <polygon points="91.79,143.5 135.64,143.5 177.5,185.36 177.5,229.21" fill="url(#leg-fill)"/>
+  </g>
+  <g id="facets">
+    <polygon id="stem" points="63,28 93,58 93,198 63,228" fill="url(#stem-fill)"/>
+    <polygon id="wedge" points="93,58 121,86 93,114" fill="url(#stem-fill)"/>
+    <polygon id="top" points="63,28 135.43,28 123,58 93,58" fill="url(#top-fill)"/>
+    <polygon id="chevron-upper" points="135.43,28 193.43,86 151,86 123,58" fill="url(#chevron-upper-fill)"/>
+    <polygon id="chevron-lower" points="193.43,86 135.43,144 123,114 151,86" fill="url(#chevron-lower-fill)"/>
+    <polygon id="bottom" points="93,114 123,114 135.43,144 93,144" fill="url(#bottom-fill)"/>
+    <polygon id="leg" points="93,144 135.43,144 177,185.57 177,228" fill="url(#leg-fill)"/>
+  </g>
+</svg>

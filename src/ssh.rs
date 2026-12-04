@@ -1,0 +1,925 @@
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use iced::futures::channel::mpsc as ui;
+use russh::client::{self, Handler};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
+use russh::{Channel, ChannelMsg, Disconnect};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::AbortHandle;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+use crate::files::{self, FileItem, FileOperation, Listing, Sftp, TransferProgress};
+use crate::model::Password;
+use crate::storage::{self, Auth, authority};
+use crate::terminal::{Input, Size, Terminal};
+
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(12);
+const TRUST_TIMEOUT: Duration = Duration::from_secs(90);
+const TERM: &str = "xterm-256color";
+pub(crate) const MAX_INPUT_BYTES: usize = 64 * 1024;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Session = client::Handle<VerifyHost>;
+type Shell = Channel<client::Msg>;
+type ChannelReply = oneshot::Sender<Result<Shell, Error>>;
+pub(crate) type Events = ui::UnboundedSender<Event>;
+
+#[derive(Debug, Clone)]
+pub(crate) enum Event {
+    Verify(TrustPrompt),
+    TestFinished(Uuid, Result<(), String>),
+    TransportClosed(Uuid, Result<(), String>),
+    Ready(Uuid),
+    Redraw(Uuid),
+    Directory(Uuid, Uuid, Result<Arc<Listing>, String>),
+    DirectoryCreated(Uuid, Uuid, Result<(), String>),
+    TransferProgress(Uuid, Uuid, TransferProgress),
+    FileOperationFinished(Uuid, Uuid, Result<String, String>),
+    Closed(Uuid, Result<(), String>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TrustPrompt {
+    pub id: Uuid,
+    pub address: String,
+    pub fingerprint: String,
+    response: mpsc::UnboundedSender<bool>,
+}
+
+impl TrustPrompt {
+    pub fn respond(self, trust: bool) {
+        let _ = self.response.send(trust);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Endpoint {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub auth: Auth,
+    pub secret: Password,
+}
+
+pub(crate) struct Runtime {
+    handle: tokio::runtime::Handle,
+    _shutdown: oneshot::Sender<()>,
+    transports: Vec<Weak<Transport>>,
+}
+
+impl Runtime {
+    pub fn new() -> io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("rs-terminal-ssh-worker")
+            .enable_all()
+            .build()?;
+        let handle = runtime.handle().clone();
+        let (shutdown, stopped) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("rs-terminal-ssh".into())
+            .spawn(move || {
+                runtime.block_on(stopped).ok();
+            })?;
+        Ok(Self {
+            handle,
+            _shutdown: shutdown,
+            transports: Vec::new(),
+        })
+    }
+
+    pub fn test(&self, id: Uuid, endpoint: Endpoint, root: PathBuf, events: Events) -> AbortHandle {
+        self.handle
+            .spawn(async move {
+                let result: Result<(), Error> = async {
+                    let session = connect(id, &endpoint, root, events.clone()).await?;
+                    let mut channel = channel(&session).await?;
+                    let result = start_shell(&mut channel, Size::default(), None).await;
+                    let _ = timeout(NETWORK_TIMEOUT, channel.close()).await;
+                    let _ = timeout(
+                        NETWORK_TIMEOUT,
+                        session.disconnect(Disconnect::ByApplication, "Test complete", ""),
+                    )
+                    .await;
+                    result?;
+                    Ok(())
+                }
+                .await;
+                let _ = events
+                    .unbounded_send(Event::TestFinished(id, result.map_err(|e| e.to_string())));
+            })
+            .abort_handle()
+    }
+
+    pub fn open(
+        &mut self,
+        endpoint: Endpoint,
+        root: PathBuf,
+        events: Events,
+        size: Size,
+    ) -> Result<Tab, String> {
+        self.transports
+            .retain(|transport| transport.strong_count() > 0);
+        let existing = self
+            .transports
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|transport| transport.endpoint == endpoint && !transport.open.is_closed());
+        let transport = existing.unwrap_or_else(|| {
+            let (open, requests) = mpsc::unbounded_channel();
+            let (list, listings) = mpsc::unbounded_channel();
+            let (shutdown, stopped) = oneshot::channel();
+            let id = Uuid::new_v4();
+            let connection = endpoint.clone();
+            self.handle.spawn(async move {
+                tokio::select! {
+                    _ = stopped => {}
+                    result = transport_loop(id, connection, root, events.clone(), requests, listings) => {
+                        let _ = events.unbounded_send(Event::TransportClosed(
+                            id, result.map_err(|error| error.to_string()),
+                        ));
+                    }
+                }
+            });
+            let transport = Arc::new(Transport {
+                id,
+                endpoint,
+                open,
+                list,
+                _shutdown: shutdown,
+            });
+            self.transports.push(Arc::downgrade(&transport));
+            transport
+        });
+        transport.open_tab(size)
+    }
+}
+
+struct Transport {
+    id: Uuid,
+    endpoint: Endpoint,
+    open: mpsc::UnboundedSender<Request>,
+    list: mpsc::UnboundedSender<ListRequest>,
+    _shutdown: oneshot::Sender<()>,
+}
+
+pub(crate) struct Tab {
+    pub id: Uuid,
+    pub screen: Arc<Terminal>,
+    transport: Arc<Transport>,
+    input: mpsc::Sender<Vec<u8>>,
+    size: watch::Sender<Size>,
+    _cancel: oneshot::Sender<()>,
+}
+
+impl Tab {
+    pub fn transport_id(&self) -> Uuid {
+        self.transport.id
+    }
+
+    pub fn list_directory(&self, id: Uuid, path: Vec<u8>) -> Result<oneshot::Sender<()>, String> {
+        let (cancel, cancelled) = oneshot::channel();
+        self.transport
+            .list
+            .send(ListRequest {
+                tab: self.id,
+                id,
+                path,
+                cancelled,
+            })
+            .map_err(|_| "SSH connection closed".to_owned())?;
+        Ok(cancel)
+    }
+
+    pub fn create_directory(
+        &self,
+        id: Uuid,
+        path: Vec<u8>,
+        mode: u32,
+    ) -> Result<oneshot::Sender<()>, String> {
+        self.directory_request(id, path, DirectoryOperation::Create { mode })
+    }
+
+    pub fn operate_on_files(
+        &self,
+        id: Uuid,
+        parent: Vec<u8>,
+        items: Vec<FileItem>,
+        operation: FileOperation,
+    ) -> Result<oneshot::Sender<()>, String> {
+        self.directory_request(id, parent, DirectoryOperation::Items { items, operation })
+    }
+
+    fn directory_request(
+        &self,
+        id: Uuid,
+        path: Vec<u8>,
+        operation: DirectoryOperation,
+    ) -> Result<oneshot::Sender<()>, String> {
+        let (cancel, cancelled) = oneshot::channel();
+        self.transport
+            .open
+            .send(Request::Directory(DirectoryRequest {
+                tab: self.id,
+                id,
+                path,
+                operation,
+                cancelled,
+            }))
+            .map_err(|_| "SSH connection closed".to_owned())?;
+        Ok(cancel)
+    }
+
+    pub fn resize(&self, size: Size) {
+        self.size.send_if_modified(|current| {
+            if *current == size {
+                return false;
+            }
+            *current = size;
+            true
+        });
+    }
+
+    pub fn send(&self, input: Input<'_>) -> Result<bool, &'static str> {
+        self.screen.send_input(input, |bytes| {
+            if bytes.len() > MAX_INPUT_BYTES {
+                return Err("Paste is too large (64 KiB maximum)");
+            }
+            self.input.try_send(bytes).map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => "SSH input buffer is full. Try again.",
+                mpsc::error::TrySendError::Closed(_) => "SSH session closed",
+            })
+        })
+    }
+}
+
+enum Request {
+    Shell(Open),
+    Directory(DirectoryRequest),
+}
+
+struct ListRequest {
+    tab: Uuid,
+    id: Uuid,
+    path: Vec<u8>,
+    cancelled: oneshot::Receiver<()>,
+}
+
+impl ListRequest {
+    fn finish(mut self, events: &Events, result: Result<Option<Listing>, Error>) {
+        if is_cancelled(&mut self.cancelled) {
+            return;
+        }
+        let result = match result {
+            Ok(Some(listing)) => Ok(Arc::new(listing)),
+            Ok(None) => return,
+            Err(error) => Err(error.to_string()),
+        };
+        let _ = events.unbounded_send(Event::Directory(self.tab, self.id, result));
+    }
+}
+
+fn is_cancelled(cancelled: &mut oneshot::Receiver<()>) -> bool {
+    !matches!(
+        cancelled.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    )
+}
+
+struct DirectoryRequest {
+    tab: Uuid,
+    id: Uuid,
+    path: Vec<u8>,
+    operation: DirectoryOperation,
+    cancelled: oneshot::Receiver<()>,
+}
+
+enum DirectoryOperation {
+    Create {
+        mode: u32,
+    },
+    Items {
+        items: Vec<FileItem>,
+        operation: FileOperation,
+    },
+}
+
+impl DirectoryOperation {
+    fn is_upload(&self) -> bool {
+        matches!(
+            self,
+            Self::Items {
+                operation: FileOperation::Upload(_),
+                ..
+            }
+        )
+    }
+}
+
+struct Open {
+    id: Uuid,
+    screen: Arc<Terminal>,
+    input: mpsc::Receiver<Vec<u8>>,
+    size: watch::Receiver<Size>,
+    cancel: oneshot::Receiver<()>,
+}
+
+impl Transport {
+    fn open_tab(self: Arc<Self>, size: Size) -> Result<Tab, String> {
+        let id = Uuid::new_v4();
+        let screen = Arc::new(Terminal::new(size));
+        let (input, received) = mpsc::channel(16);
+        let (size, resized) = watch::channel(size);
+        let (cancel, cancelled) = oneshot::channel();
+        self.open
+            .send(Request::Shell(Open {
+                id,
+                screen: screen.clone(),
+                input: received,
+                size: resized,
+                cancel: cancelled,
+            }))
+            .map_err(|_| "SSH connection closed. Try again.".to_owned())?;
+        Ok(Tab {
+            id,
+            screen,
+            transport: self,
+            input,
+            size,
+            _cancel: cancel,
+        })
+    }
+}
+
+async fn transport_loop(
+    id: Uuid,
+    endpoint: Endpoint,
+    root: PathBuf,
+    events: Events,
+    mut requests: mpsc::UnboundedReceiver<Request>,
+    listings: mpsc::UnboundedReceiver<ListRequest>,
+) -> Result<(), Error> {
+    let mut session = connect(id, &endpoint, root, events.clone()).await?;
+    drop(endpoint);
+    let (open_browser, mut browser_requests) = mpsc::channel::<ChannelReply>(1);
+    let browser_channel = Mutex::new(None);
+    let dispatch = async {
+        loop {
+            tokio::select! {
+                result = &mut session => return result,
+                Some(reply) = browser_requests.recv() => {
+                    let _ = reply.send(channel(&session).await);
+                }
+                request = requests.recv() => {
+                    let Some(request) = request else {
+                        let _ = session.disconnect(Disconnect::ByApplication, "Session closed", "").await;
+                        return Ok(());
+                    };
+                    let events = events.clone();
+                    match request {
+                        Request::Shell(mut request) => {
+                            let channel = tokio::select! {
+                                _ = &mut request.cancel => continue,
+                                result = channel_for_request(&session, &browser_channel) => result,
+                            };
+                            tokio::spawn(async move {
+                                let id = request.id;
+                                let result = match channel {
+                                    Ok(channel) => receive_shell(request, channel, &events).await,
+                                    Err(error) => Err(error),
+                                };
+                                let _ = events.unbounded_send(Event::Closed(
+                                    id, result.map_err(|error| error.to_string()),
+                                ));
+                            });
+                        }
+                        Request::Directory(mut request) => {
+                            if is_cancelled(&mut request.cancelled) {
+                                if request.operation.is_upload() {
+                                    let _ = events.unbounded_send(Event::FileOperationFinished(
+                                        request.tab, request.id, Err("Upload canceled".into()),
+                                    ));
+                                }
+                                continue;
+                            }
+                            let channel = channel_for_request(&session, &browser_channel).await;
+                            tokio::spawn(receive_directory(request, channel, events));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        result = dispatch => result,
+        () = browse_directories(listings, open_browser, &browser_channel, &events) => Ok(()),
+    }
+}
+
+struct BrowserChannel {
+    close: oneshot::Sender<()>,
+    closed: oneshot::Receiver<()>,
+}
+
+async fn channel_for_request(
+    session: &Session,
+    browser: &Mutex<Option<BrowserChannel>>,
+) -> Result<Shell, Error> {
+    let error = match timeout(NETWORK_TIMEOUT, session.channel_open_session()).await {
+        Ok(Ok(channel)) => return Ok(channel),
+        Ok(Err(error)) => error,
+        Err(_) => return Err("Opening SSH channel timed out".into()),
+    };
+    if matches!(error, russh::Error::ChannelOpenFailure(_)) {
+        let cached = browser.lock().unwrap().take();
+        if let Some(cached) = cached {
+            // A server can limit the session channels on one SSH connection.
+            let _ = cached.close.send(());
+            let _ = cached.closed.await;
+            return channel(session).await;
+        }
+    }
+    Err(format!("Opening SSH channel: {error}").into())
+}
+
+async fn browse_directories(
+    mut requests: mpsc::UnboundedReceiver<ListRequest>,
+    open: mpsc::Sender<ChannelReply>,
+    browser: &Mutex<Option<BrowserChannel>>,
+    events: &Events,
+) {
+    let mut current = None;
+    loop {
+        if current.is_none() {
+            current = requests.recv().await;
+        }
+        let Some(request) = &mut current else { return };
+        if is_cancelled(&mut request.cancelled) {
+            current = None;
+            continue;
+        }
+        let mut channel = match open_browser_channel(&open).await {
+            Ok(channel) => channel,
+            Err(error) => {
+                current.take().unwrap().finish(events, Err(error));
+                continue;
+            }
+        };
+        let (close, closing) = oneshot::channel();
+        let (closed, wait_closed) = oneshot::channel();
+        *browser.lock().unwrap() = Some(BrowserChannel {
+            close,
+            closed: wait_closed,
+        });
+        tokio::select! {
+            biased;
+            _ = closing => {}
+            () = async {
+                let result: Result<(), Error> = async {
+                    start_sftp(&mut channel).await?;
+                    let writer = channel.make_writer();
+                    let sftp = Sftp::connect(channel.make_reader(), writer).await?;
+                    browse_on_channel(sftp, &mut requests, &mut current, events).await;
+                    Ok(())
+                }.await;
+                if let Err(error) = result {
+                    current.take().unwrap().finish(events, Err(error));
+                }
+            } => {}
+        }
+        let _ = timeout(NETWORK_TIMEOUT, channel.close()).await;
+        browser.lock().unwrap().take();
+        let _ = closed.send(());
+    }
+}
+
+async fn open_browser_channel(open: &mpsc::Sender<ChannelReply>) -> Result<Shell, Error> {
+    let (reply, channel) = oneshot::channel();
+    open.send(reply)
+        .await
+        .map_err(|_| "SSH connection closed")?;
+    channel.await.map_err(|_| "SSH connection closed")?
+}
+
+async fn browse_on_channel(
+    mut sftp: Sftp<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
+    requests: &mut mpsc::UnboundedReceiver<ListRequest>,
+    current: &mut Option<ListRequest>,
+    events: &Events,
+) {
+    let mut reused = false;
+    loop {
+        if current.is_none() {
+            *current = requests.recv().await;
+        }
+        let Some(request) = current.as_mut() else {
+            return;
+        };
+        let result = within(
+            "Listing remote directory",
+            sftp.list(&request.path, || is_cancelled(&mut request.cancelled)),
+        )
+        .await;
+        let needs_new_channel = !sftp.is_synchronized();
+        if needs_new_channel && reused && !is_cancelled(&mut request.cancelled) {
+            // Retain the request for one retry on a newly opened channel.
+            return;
+        }
+        current.take().unwrap().finish(events, result);
+        if needs_new_channel {
+            return;
+        }
+        reused = true;
+    }
+}
+
+async fn start_sftp(channel: &mut Shell) -> Result<(), Error> {
+    within("Opening SFTP", async {
+        channel.request_subsystem(true, "sftp").await?;
+        wait_reply(channel, None, "Server rejected the SFTP subsystem").await
+    })
+    .await
+}
+
+async fn receive_directory(
+    request: DirectoryRequest,
+    channel: Result<Shell, Error>,
+    events: Events,
+) {
+    let tab = request.tab;
+    let id = request.id;
+    let (result, channel) = match channel {
+        Ok(mut channel) => {
+            let (cancelled, upload_cancelled) = if request.operation.is_upload() {
+                (None, Some(request.cancelled))
+            } else {
+                (Some(request.cancelled), None)
+            };
+            let operation = async {
+                start_sftp(&mut channel).await?;
+                let writer = channel.make_writer();
+                let reader = channel.make_reader();
+                let event = match &request.operation {
+                    DirectoryOperation::Create { mode } => {
+                        within(
+                            "Creating remote directory",
+                            files::create_directory(reader, writer, &request.path, *mode),
+                        )
+                        .await?;
+                        Event::DirectoryCreated(tab, id, Ok(()))
+                    }
+                    DirectoryOperation::Items { items, operation } => {
+                        let result = files::perform(
+                            reader,
+                            writer,
+                            &request.path,
+                            items,
+                            operation,
+                            upload_cancelled,
+                            |progress| {
+                                let _ = events
+                                    .unbounded_send(Event::TransferProgress(tab, id, progress));
+                            },
+                        )
+                        .await?;
+                        Event::FileOperationFinished(tab, id, Ok(result))
+                    }
+                };
+                Ok::<Event, Error>(event)
+            };
+            let result = if let Some(cancelled) = cancelled {
+                tokio::select! {
+                    biased;
+                    _ = cancelled => None,
+                    result = operation => Some(result),
+                }
+            } else {
+                Some(operation.await)
+            };
+            (result, Some(channel))
+        }
+        Err(error) => (Some(Err(error)), None),
+    };
+    if let Some(channel) = channel {
+        let _ = timeout(NETWORK_TIMEOUT, channel.close()).await;
+    }
+    if let Some(result) = result {
+        let event = result.unwrap_or_else(|error| {
+            let error = error.to_string();
+            match request.operation {
+                DirectoryOperation::Create { .. } => Event::DirectoryCreated(tab, id, Err(error)),
+                DirectoryOperation::Items { .. } => {
+                    Event::FileOperationFinished(tab, id, Err(error))
+                }
+            }
+        });
+        let _ = events.unbounded_send(event);
+    }
+}
+
+async fn receive_shell(open: Open, mut channel: Shell, events: &Events) -> Result<(), Error> {
+    let Open {
+        id,
+        screen,
+        mut input,
+        mut size,
+        mut cancel,
+    } = open;
+    let initial_size = *size.borrow_and_update();
+    screen.resize(initial_size);
+    let startup = tokio::select! {
+        _ = &mut cancel => {
+            let _ = timeout(NETWORK_TIMEOUT, channel.close()).await;
+            return Ok(());
+        }
+        result = start_shell(&mut channel, initial_size, Some(&screen)) => result,
+    };
+    if startup.is_err() {
+        let _ = timeout(NETWORK_TIMEOUT, channel.close()).await;
+        return startup;
+    }
+    let _ = events.unbounded_send(Event::Ready(id));
+    let (mut reader, writer) = channel.split();
+    let (reply_tx, mut replies) = mpsc::channel(4);
+    let read = async {
+        loop {
+            let reply = tokio::select! {
+                message = reader.wait() => match message {
+                    Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                        screen.advance(&data)
+                    }
+                    Some(ChannelMsg::Close | ChannelMsg::Eof) | None => break,
+                    _ => continue,
+                },
+                () = wait_for_sync(&screen) => screen.finish_sync(),
+            };
+            if screen.queue_redraw() {
+                let _ = events.unbounded_send(Event::Redraw(id));
+            }
+            if !reply.is_empty() && reply_tx.send(reply).await.is_err() {
+                break;
+            }
+        }
+        Ok::<(), Error>(())
+    };
+    let write = async {
+        loop {
+            tokio::select! {
+                Some(bytes) = input.recv() => {
+                    within("Sending terminal input", writer.data_bytes(bytes)).await?;
+                }
+                Some(bytes) = replies.recv() => {
+                    within("Sending terminal response", writer.data_bytes(bytes)).await?;
+                }
+                Ok(()) = size.changed() => {
+                    let size = *size.borrow_and_update();
+                    screen.resize(size);
+                    if screen.queue_redraw() {
+                        let _ = events.unbounded_send(Event::Redraw(id));
+                    }
+                    within("Resizing the terminal", writer.window_change(size.columns, size.rows, 0, 0)).await?;
+                }
+                else => return Ok::<(), Error>(()),
+            }
+        }
+    };
+    let result = tokio::select! {
+        _ = &mut cancel => Ok(()),
+        result = read => result,
+        result = write => result,
+    };
+    let _ = timeout(NETWORK_TIMEOUT, writer.close()).await;
+    result
+}
+
+async fn channel(session: &Session) -> Result<Shell, Error> {
+    within("Opening SSH channel", session.channel_open_session()).await
+}
+
+async fn wait_for_sync(screen: &Terminal) {
+    if let Some(deadline) = screen.sync_deadline() {
+        tokio::time::sleep_until(deadline.into()).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn start_shell(
+    channel: &mut Shell,
+    size: Size,
+    screen: Option<&Terminal>,
+) -> Result<(), Error> {
+    timeout(NETWORK_TIMEOUT, async {
+        channel
+            .request_pty(true, TERM, size.columns, size.rows, 0, 0, &[])
+            .await?;
+        wait_reply(channel, screen, "Server rejected the terminal request").await?;
+        channel.request_shell(true).await?;
+        wait_reply(channel, screen, "Server rejected the shell request").await
+    })
+    .await
+    .map_err(|_| "Opening the remote shell timed out")?
+}
+
+async fn wait_reply(
+    channel: &mut Shell,
+    screen: Option<&Terminal>,
+    failure: &'static str,
+) -> Result<(), Error> {
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Success => return Ok(()),
+            ChannelMsg::Failure | ChannelMsg::Close | ChannelMsg::Eof => break,
+            ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                if let Some(screen) = screen {
+                    let reply = screen.advance(&data);
+                    if !reply.is_empty() {
+                        channel.data_bytes(reply).await?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(failure.into())
+}
+
+async fn within<T, E: Into<Error>>(
+    action: &str,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, Error> {
+    timeout(NETWORK_TIMEOUT, future)
+        .await
+        .map_err(|_| format!("{action} timed out"))?
+        .map_err(|error| format!("{action}: {}", error.into()).into())
+}
+
+async fn connect(
+    id: Uuid,
+    endpoint: &Endpoint,
+    root: PathBuf,
+    events: Events,
+) -> Result<Session, Error> {
+    let stream = within(
+        "Connecting to the host",
+        TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
+    )
+    .await?;
+    stream.set_nodelay(true)?;
+    let config = client::Config {
+        channel_buffer_size: 128,
+        // Russh refreshes the receive window below half of its initial size.
+        window_size: files::DOWNLOAD_WINDOW * 2,
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
+        ..client::Config::default()
+    };
+    let handler = VerifyHost {
+        id,
+        root,
+        events,
+        address: authority(&endpoint.host, endpoint.port),
+        host_entry: if endpoint.port == 22 {
+            endpoint.host.clone()
+        } else {
+            format!("[{}]:{}", endpoint.host, endpoint.port)
+        },
+        verified: None,
+    };
+    let mut session = timeout(
+        TRUST_TIMEOUT + NETWORK_TIMEOUT,
+        client::connect_stream(Arc::new(config), stream, handler),
+    )
+    .await
+    .map_err(|_| "SSH handshake timed out")??;
+    within("SSH authentication", authenticate(&mut session, endpoint)).await?;
+    Ok(session)
+}
+
+async fn authenticate(session: &mut Session, endpoint: &Endpoint) -> Result<(), Error> {
+    let result = match &endpoint.auth {
+        Auth::Password => {
+            session
+                .authenticate_password(&endpoint.user, &endpoint.secret.0)
+                .await?
+        }
+        Auth::PrivateKey { path } => {
+            let path = path.clone();
+            let secret = endpoint.secret.clone();
+            let key = tokio::task::spawn_blocking(move || {
+                let passphrase = (!secret.0.is_empty()).then_some(secret.0.as_str());
+                load_secret_key(path, passphrase)
+            })
+            .await?
+            .map_err(|error| format!("Could not load private key: {error}"))?;
+            let hash = if key.algorithm().is_rsa() {
+                session
+                    .best_supported_rsa_hash()
+                    .await?
+                    .unwrap_or(Some(HashAlg::Sha256))
+            } else {
+                None
+            };
+            session
+                .authenticate_publickey(
+                    &endpoint.user,
+                    PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                )
+                .await?
+        }
+    };
+    if result.success() {
+        Ok(())
+    } else {
+        Err("Server rejected the SSH credentials".into())
+    }
+}
+
+struct VerifyHost {
+    id: Uuid,
+    root: PathBuf,
+    events: Events,
+    address: String,
+    host_entry: String,
+    verified: Option<String>,
+}
+
+impl Handler for VerifyHost {
+    type Error = Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Error> {
+        let key = server_key.public_key();
+        let serialized = key.to_openssh()?;
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        if let Some(verified) = &self.verified {
+            if verified != &serialized {
+                return Err(format!("SSH host key changed for {}", self.address).into());
+            }
+            return Ok(true);
+        }
+        let root = self.root.clone();
+        let entry = self.host_entry.clone();
+        let known_key = serialized.clone();
+        let known =
+            tokio::task::spawn_blocking(move || known_host(&root, &entry, &known_key, false))
+                .await??;
+        if !known {
+            let (response, mut received) = mpsc::unbounded_channel();
+            self.events
+                .unbounded_send(Event::Verify(TrustPrompt {
+                    id: self.id,
+                    address: self.address.clone(),
+                    fingerprint,
+                    response,
+                }))
+                .map_err(|_| "The SSH dialog was closed")?;
+            if timeout(TRUST_TIMEOUT, received.recv()).await.ok().flatten() != Some(true) {
+                return Err("SSH host key was not accepted".into());
+            }
+            let root = self.root.clone();
+            let entry = self.host_entry.clone();
+            let known_key = serialized.clone();
+            tokio::task::spawn_blocking(move || known_host(&root, &entry, &known_key, true))
+                .await??;
+        }
+        self.verified = Some(serialized);
+        Ok(true)
+    }
+}
+
+fn known_host(root: &Path, host: &str, key: &str, save: bool) -> io::Result<bool> {
+    let _lock = storage::lock(root, "known_hosts.lock")?;
+    let path = root.join("known_hosts");
+    let mut content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    if let Some(saved) = content.lines().find_map(|line| {
+        let (name, saved) = line.split_once(char::is_whitespace)?;
+        (name == host).then_some(saved.trim())
+    }) {
+        if saved == key {
+            return Ok(true);
+        }
+        return Err(io::Error::other(format!("SSH host key changed for {host}")));
+    }
+    if save {
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&format!("{host} {key}\n"));
+        storage::replace(&path, content.as_bytes())?;
+    }
+    Ok(save)
+}

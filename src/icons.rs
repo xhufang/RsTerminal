@@ -1,0 +1,181 @@
+use std::sync::OnceLock;
+
+use iced::Color;
+use iced::widget::{Svg, svg};
+
+#[cfg(all(windows, target_env = "msvc"))]
+pub(crate) fn set_native_icon(id: iced::window::Id) -> iced::Task<crate::Message> {
+    use iced::window::raw_window_handle::RawWindowHandle;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ICON_BIG, ICON_SMALL, LoadIconW, SendMessageW, WM_SETICON,
+    };
+    use windows_core::PCWSTR;
+
+    iced::window::run(id, |window| {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = HWND(handle.hwnd.get() as _);
+
+        // SAFETY: The callback borrows a live window. LoadIconW shares the executable's icon handle.
+        unsafe {
+            let Ok(module) = GetModuleHandleW(PCWSTR::null()) else {
+                return;
+            };
+            let resource = PCWSTR(std::ptr::without_provenance(1)); // APP_ICON_ID in build.rs.
+            let Ok(icon) = LoadIconW(Some(HINSTANCE(module.0)), resource) else {
+                return;
+            };
+            for kind in [ICON_BIG, ICON_SMALL] {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(kind as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                );
+            }
+        }
+    })
+    .discard()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Icon {
+    Server,
+    Folder,
+    Down,
+    Right,
+    Plus,
+    Close,
+    Minimize,
+    Maximize,
+    Restore,
+    Fullscreen,
+    Edit,
+    Filter,
+    FolderPlus,
+    ServerPlus,
+    Moon,
+    Sun,
+    File,
+    Link,
+    Up,
+    Locate,
+    Trash,
+    Move,
+    Download,
+    Copy,
+    Terminal,
+    CloseOthers,
+    CloseRight,
+    CloseLeft,
+    Upload,
+}
+
+// Each glyph keeps its native view box.
+const GLYPHS: &[(u8, &str)] = &[
+    (
+        16,
+        "<rect x='2.5' y='3' width='11' height='10' rx='2'/><path d='M2.5 8h11M5 5.5h.5M5 10.5h.5'/>",
+    ),
+    (
+        20,
+        "<path d='M2 5a1.5 1.5 0 0 1 1.5-1.5h4l2 2H16a1.5 1.5 0 0 1 1.5 1.5v7.5A1.5 1.5 0 0 1 16 16H3.5A1.5 1.5 0 0 1 2 14.5Z'/>",
+    ),
+    (10, "<path d='m1 3 4 4 4-4'/>"),
+    (10, "<path d='m3 1 4 4-4 4'/>"),
+    (16, "<path d='M2 8h12M8 2v12'/>"),
+    (12, "<path d='m2 2 8 8m0-8-8 8'/>"),
+    (16, "<path d='M2 8.5h12'/>"),
+    (16, "<rect x='2' y='2.5' width='12' height='12' rx='1.5'/>"),
+    (
+        16,
+        "<rect x='2' y='5' width='9' height='9' rx='1'/><path d='M5 5V3a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-2'/>",
+    ),
+    (17, "<path d='M1 6V1h5m5 0h5v5m0 5v5h-5m-5 0H1v-5'/>"),
+    (
+        16,
+        "<path d='m10 3 3 3M2 14l3.5-.8L14 4.7 11.3 2 2.8 10.5Z'/>",
+    ),
+    (16, "<path d='M2 3h12L9.5 8v4l-3 1V8Z'/>"),
+    (
+        20,
+        "<path d='M18 8V7a1.5 1.5 0 0 0-1.5-1.5H10l-2-2H3.5A1.5 1.5 0 0 0 2 5v10a1.5 1.5 0 0 0 1.5 1.5H9M12 14h6m-3-3v6'/>",
+    ),
+    (
+        20,
+        "<path d='M9 17.5H4a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2V9H2m3.5-3.25h2m-2 7h2M12 14h6m-3-3v6'/>",
+    ),
+    (
+        16,
+        "<path d='M7.5 2a6 6 0 1 0 6.5 8.3A5.6 5.6 0 0 1 7.5 2Z'/>",
+    ),
+    (
+        16,
+        "<circle cx='8' cy='8' r='3'/><path d='M8 1v2m0 10v2M1 8h2m10 0h2M3 3l1.4 1.4m7.2 7.2L13 13M3 13l1.4-1.4m7.2-7.2L13 3'/>",
+    ),
+    (16, "<path d='M4 2h5l3 3v9H4Zm5 0v3h3'/>"),
+    (
+        16,
+        "<path d='m7 5 2-2a3 3 0 0 1 4 4l-2 2M9 11l-2 2a3 3 0 0 1-4-4l2-2M6 10l4-4'/>",
+    ),
+    (10, "<path d='m1 7 4-4 4 4'/>"),
+    (
+        16,
+        "<circle cx='8' cy='8' r='5'/><circle cx='8' cy='8' r='1'/><path d='M8 1v2m0 10v2M1 8h2m10 0h2'/>",
+    ),
+    (
+        16,
+        "<path d='M2.5 4h11M6 4V2h4v2M4 4l.6 10h6.8L12 4M6.8 7v4m2.4-4v4'/>",
+    ),
+    (
+        16,
+        "<path d='M13 5h-5L6 3H3a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h6M7 9h7m-3-3 3 3-3 3'/>",
+    ),
+    (16, "<path d='M8 2v8m-3-3 3 3 3-3M2 10v4h12v-4'/>"),
+    (
+        16,
+        "<rect x='5' y='5' width='9' height='9' rx='1.5'/><path d='M11 2H3a1 1 0 0 0-1 1v8'/>",
+    ),
+    (
+        16,
+        "<rect x='1.5' y='2.5' width='13' height='11' rx='2'/><path d='m4 6 2 2-2 2m4.5 0h3'/>",
+    ),
+    (
+        16,
+        "<rect x='5.5' y='3' width='5' height='10' rx='1'/><path d='m1.5 6.7 2.5 2.6m0-2.6L1.5 9.3m10.5-2.6 2.5 2.6m0-2.6L12 9.3'/>",
+    ),
+    (
+        16,
+        "<rect x='2' y='3' width='5.5' height='10' rx='1'/><path d='m10 6 4 4m0-4-4 4'/>",
+    ),
+    (
+        16,
+        "<rect x='8.5' y='3' width='5.5' height='10' rx='1'/><path d='m2 6 4 4m0-4-4 4'/>",
+    ),
+    (16, "<path d='M8 10V2m-3 3 3-3 3 3M2 10v4h12v-4'/>"),
+];
+
+impl Icon {
+    pub fn draw(self, color: Color) -> Svg<'static> {
+        static HANDLES: OnceLock<Vec<svg::Handle>> = OnceLock::new();
+        let handles = HANDLES.get_or_init(|| {
+            GLYPHS.iter().map(|(size, path)| {
+                let source = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='{size}' height='{size}' viewBox='0 0 {size} {size}' fill='none' stroke='white' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'>{path}</svg>"
+                );
+                svg::Handle::from_memory(source.into_bytes())
+            }).collect()
+        });
+        let size = f32::from(GLYPHS[self as usize].0);
+        svg(handles[self as usize].clone())
+            .width(size)
+            .height(size)
+            .style(move |_, _| svg::Style { color: Some(color) })
+    }
+}

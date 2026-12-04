@@ -1,0 +1,718 @@
+use std::collections::VecDeque;
+
+use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::{Cell, Flags};
+
+use super::{GRID_HISTORY_LIMIT, ScrollPosition, paint::append_cell};
+
+const HISTORY_LINES: usize = 20_000;
+
+pub(super) struct ObservedPrompt {
+    pub directory: Option<super::Directory>,
+    pub ran_mkdir: bool,
+}
+
+pub(super) struct History {
+    pub origin: i64,
+    archived: VecDeque<Box<[Cell]>>,
+    top: Option<i64>,
+    first_number: i64,
+    // Each entry is the physical row immediately after a complete history line.
+    history_ends: VecDeque<i64>,
+    primary_history_size: Option<usize>,
+    prompt: Option<Prompt>,
+    pending: Option<Command>,
+    paste_prompt: Option<PromptStyle>,
+    blocks: VecDeque<Output>,
+    folded: Vec<FoldedRange>,
+    prompts: VecDeque<(i64, usize)>,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            origin: 1,
+            archived: VecDeque::new(),
+            top: None,
+            first_number: 1,
+            history_ends: VecDeque::new(),
+            primary_history_size: None,
+            prompt: None,
+            pending: None,
+            paste_prompt: None,
+            blocks: VecDeque::new(),
+            folded: Vec::new(),
+            prompts: VecDeque::new(),
+        }
+    }
+}
+
+impl History {
+    pub fn first(&self, grid: &Grid<Cell>) -> i64 {
+        self.origin - (self.archived.len() + grid.history_size()) as i64
+    }
+
+    pub fn cells<'a>(&'a self, grid: &'a Grid<Cell>, line: i64) -> &'a [Cell] {
+        let first_live = self.origin - grid.history_size() as i64;
+        if line < first_live {
+            &self.archived[(line - self.first(grid)) as usize]
+        } else {
+            &grid[Line((line - self.origin) as i32)][..]
+        }
+    }
+
+    pub fn compact(&mut self, grid: &mut Grid<Cell>, synchronized: bool) {
+        const RECENT_ROWS: usize = 2_000;
+        const ARCHIVE_BATCH: usize = 256;
+
+        self.trim(grid);
+        self.prune(self.first(grid));
+
+        // A pending synchronized update may flip to the alternate screen after restoration.
+        if synchronized && self.archived.is_empty() {
+            return;
+        }
+
+        let live = grid.history_size();
+        if live < RECENT_ROWS + ARCHIVE_BATCH {
+            return;
+        }
+
+        let blank = Cell::default();
+        for line in -(live as i32)..-(RECENT_ROWS as i32) {
+            let cells = &grid[Line(line)][..];
+            // Styled blanks and wrap markers must survive compaction too.
+            let end = cells
+                .iter()
+                .rposition(|cell| *cell != blank)
+                .map_or(0, |index| index + 1);
+            self.archived.push_back(cells[..end].into());
+        }
+        Self::shrink_grid(grid, RECENT_ROWS);
+    }
+
+    fn trim(&mut self, grid: &mut Grid<Cell>) {
+        let expired = self.history_ends.len().saturating_sub(HISTORY_LINES);
+        if expired == 0 {
+            return;
+        }
+
+        let rows = (self.history_ends[expired - 1] - self.first(grid)) as usize;
+        self.history_ends.drain(..expired);
+        self.first_number += expired as i64;
+
+        let archived = rows.min(self.archived.len());
+        self.archived.drain(..archived);
+        if rows > archived {
+            let live = grid.history_size() - (rows - archived);
+            Self::shrink_grid(grid, live);
+        }
+    }
+
+    fn shrink_grid(grid: &mut Grid<Cell>, rows: usize) {
+        grid.update_history(rows);
+        grid.update_history(GRID_HISTORY_LIMIT);
+    }
+
+    pub fn restore(&mut self, grid: &mut Grid<Cell>) {
+        if self.archived.is_empty() {
+            return;
+        }
+
+        // Restore the original width and row order before the terminal reflows the grid.
+        let total = grid.history_size() + self.archived.len();
+        grid.update_history(total);
+        grid.initialize_all();
+        grid.update_history(GRID_HISTORY_LIMIT);
+        for (index, cells) in self.archived.drain(..).enumerate() {
+            let line = Line(index as i32 - total as i32);
+            grid[line][..Column(cells.len())].clone_from_slice(&cells);
+        }
+    }
+
+    pub fn advance(&mut self, grid: &Grid<Cell>, before: usize, pinned: usize) {
+        let after = grid.history_size();
+        if before > 0 && (after < before || pinned == 0) {
+            self.archived.clear();
+            self.first_number += self.history_ends.len() as i64;
+            self.history_ends.clear();
+            self.reset_anchors();
+            self.origin += after as i64;
+            self.record_history_ends(grid, after);
+            return;
+        }
+
+        let added = after - before;
+        let scrolled = if after == GRID_HISTORY_LIMIT {
+            added.max(pinned.saturating_sub(1))
+        } else {
+            added
+        };
+        self.origin += scrolled as i64;
+        if scrolled > added {
+            // The native grid discarded rows at its physical indexing limit.
+            self.archived.clear();
+            let first = self.first(grid);
+            let expired = self.history_ends.partition_point(|&end| end <= first);
+            self.history_ends.drain(..expired);
+            self.first_number += expired as i64;
+        }
+        self.record_history_ends(grid, scrolled.min(after));
+    }
+
+    fn record_history_ends(&mut self, grid: &Grid<Cell>, rows: usize) {
+        let origin = self.origin;
+        self.history_ends.extend(
+            (-(rows as i32)..0)
+                .filter(|&line| !wraps(&grid[Line(line)][..]))
+                .map(|line| origin + i64::from(line) + 1),
+        );
+    }
+
+    fn prune(&mut self, first: i64) {
+        while self.prompts.front().is_some_and(|&(line, _)| line < first) {
+            self.prompts.pop_front();
+        }
+        let mut folds_expired = false;
+        while self
+            .blocks
+            .front()
+            .is_some_and(|block| block.heading < first)
+        {
+            folds_expired |= self.blocks.pop_front().is_some_and(|block| block.collapsed);
+        }
+        if folds_expired {
+            self.rebuild_folds();
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|command| command.prompt.line < first)
+        {
+            self.pending = None;
+        }
+        if self
+            .prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.line < first)
+        {
+            self.prompt = None;
+        }
+    }
+
+    pub fn resize(&mut self, grid: &Grid<Cell>, before: usize, previous_rows: Option<LogicalRows>) {
+        let after = grid.history_size();
+        self.origin += after as i64 - before as i64;
+        if let Some(previous) = previous_rows {
+            let rows = LogicalRows::new(grid, self.origin);
+            self.history_ends.clear();
+            self.history_ends.extend(
+                rows.starts
+                    .iter()
+                    .copied()
+                    .skip(1)
+                    .take_while(|&line| line <= self.origin),
+            );
+            let remap = |line| previous.remap(line, &rows);
+            self.top = self.top.and_then(remap);
+            self.prompts.retain_mut(|(line, _)| {
+                if let Some(mapped) = remap(*line) {
+                    *line = mapped;
+                    true
+                } else {
+                    false
+                }
+            });
+            self.prompt = self.prompt.take().and_then(|mut prompt| {
+                prompt.line = remap(prompt.line)?;
+                Some(prompt)
+            });
+            self.pending = self.pending.take().and_then(|mut command| {
+                command.prompt.line = remap(command.prompt.line)?;
+                command.last_input = remap(command.last_input)?;
+                Some(command)
+            });
+            self.blocks.retain_mut(|block| {
+                let (Some(heading), Some(output), Some(end)) =
+                    (remap(block.heading), remap(block.output), remap(block.end))
+                else {
+                    return false;
+                };
+                if heading >= output || output >= end {
+                    return false;
+                }
+                block.heading = heading;
+                block.output = output;
+                block.end = end;
+                true
+            });
+            self.rebuild_folds();
+        } else if after > before {
+            self.record_history_ends(grid, after - before);
+        } else {
+            let end = self
+                .history_ends
+                .partition_point(|&line| line <= self.origin);
+            self.history_ends.truncate(end);
+        }
+    }
+
+    pub fn reset_anchors(&mut self) {
+        self.top = None;
+        self.prompt = None;
+        self.pending = None;
+        self.blocks.clear();
+        self.folded.clear();
+        self.prompts.clear();
+    }
+
+    pub fn clear_screen(&mut self) {
+        let origin = self.origin;
+        self.top = None;
+        self.prompt = None;
+        self.pending = None;
+        self.blocks.retain(|block| block.end <= origin);
+        self.rebuild_folds();
+        self.prompts.retain(|&(line, _)| line < origin);
+    }
+
+    pub fn restart_numbering(&mut self) {
+        self.first_number = 1;
+    }
+
+    pub fn screen_numbers(&self, grid: &Grid<Cell>) -> Vec<i64> {
+        let mut next = self.first_number + self.history_ends.len() as i64;
+        (0..grid.screen_lines() as i32)
+            .map(|line| {
+                let number = next;
+                next += i64::from(!wraps(&grid[Line(line)][..]));
+                number
+            })
+            .collect()
+    }
+
+    pub fn number(&self, line: i64, screen_numbers: &[i64]) -> i64 {
+        if line >= self.origin {
+            screen_numbers[(line - self.origin) as usize]
+        } else {
+            self.first_number + self.history_ends.partition_point(|&end| end <= line) as i64
+        }
+    }
+
+    pub fn is_continuation(&self, grid: &Grid<Cell>, line: i64) -> bool {
+        line > self.first(grid) && wraps(self.cells(grid, line - 1))
+    }
+
+    pub fn enter_alternate(&mut self, primary_history_size: usize) {
+        self.top = None;
+        self.primary_history_size = Some(primary_history_size);
+    }
+
+    pub fn leave_alternate(&mut self, grid: &Grid<Cell>) {
+        let after = grid.history_size();
+        let before = self.primary_history_size.take().unwrap_or(after);
+        self.origin += after as i64 - before as i64;
+        // The primary screen may have been reflowed while the alternate screen was active.
+        self.history_ends.clear();
+        self.record_history_ends(grid, after);
+    }
+
+    pub fn at_prompt(&self, grid: &Grid<Cell>) -> bool {
+        let cursor = grid.cursor.point;
+        let line = self.origin + cursor.line.0 as i64;
+        self.prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.line == line)
+            && self.prompt_end(line) == Some(cursor.column.0)
+            && grid[cursor.line][..][cursor.column.0..].iter().all(|cell| {
+                cell.c == ' '
+                    && cell
+                        .zerowidth()
+                        .is_none_or(|characters| characters.is_empty())
+            })
+    }
+
+    pub fn stop_paste_wait(&mut self) {
+        self.paste_prompt = None;
+    }
+
+    pub fn submit(&mut self, grid: &Grid<Cell>, wait_for_paste: bool) {
+        self.paste_prompt = None;
+        if let Some(prompt) = self.prompt.take() {
+            // The submitted line can leave scrollback before a long-running command finishes.
+            if wait_for_paste {
+                self.paste_prompt = Some(prompt.style.clone());
+            }
+            let last_input = self.origin + grid.cursor.point.line.0 as i64;
+            if last_input >= prompt.line {
+                self.pending = Some(Command { prompt, last_input });
+            }
+        }
+    }
+
+    pub fn submitted_clear(&self, grid: &Grid<Cell>) -> bool {
+        let Some(command) = &self.pending else {
+            return false;
+        };
+        let Some(start) = self.prompt_end(command.prompt.line) else {
+            return false;
+        };
+        let end = self.origin + grid.screen_lines() as i64;
+        command.input(grid, self, start, end).trim_ascii() == "clear"
+    }
+
+    pub fn observe_prompt(&mut self, grid: &Grid<Cell>) -> Option<ObservedPrompt> {
+        if self.prompt.is_some() {
+            return None;
+        }
+        let cursor = grid.cursor.point;
+        let line = self.origin + cursor.line.0 as i64;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|command| line <= command.last_input)
+        {
+            return None;
+        }
+        let cells = &grid[cursor.line][..];
+        let end = cursor.column.0;
+        if end == 0
+            || end > 256
+            || cells
+                .get(end - 1)
+                .is_none_or(|cell| !matches!(cell.c, ' ' | '>'))
+        {
+            return None;
+        }
+        let mut text = String::with_capacity(end);
+        for cell in &cells[..end] {
+            append_cell(&mut text, cell);
+        }
+        let style = PromptStyle::read(&text)?;
+        if cells[end - 1].c != ' ' && !matches!(style, PromptStyle::Windows(_)) {
+            return None;
+        }
+        let expected = self
+            .paste_prompt
+            .as_ref()
+            .or_else(|| self.pending.as_ref().map(|command| &command.prompt.style));
+        if expected.is_some_and(|expected| expected != &style) {
+            return None;
+        }
+        self.paste_prompt = None;
+        let mut ran_mkdir = false;
+        if let Some(command) = self.pending.take() {
+            if let Some(start) = self.prompt_end(command.prompt.line) {
+                ran_mkdir = command.ran_mkdir(grid, self, start, line);
+            }
+            let mut output = command.last_input + 1;
+            while output < line && wraps(self.cells(grid, output - 1)) {
+                output += 1;
+            }
+            if output < line {
+                self.blocks.push_back(Output {
+                    heading: command.prompt.line,
+                    output,
+                    end: line,
+                    collapsed: false,
+                });
+            }
+        }
+        match self.prompts.binary_search_by_key(&line, |&(row, _)| row) {
+            Ok(index) => self.prompts[index].1 = end,
+            Err(index) => self.prompts.insert(index, (line, end)),
+        }
+        let directory = style.directory(&text);
+        self.prompt = Some(Prompt { line, style });
+        Some(ObservedPrompt {
+            directory,
+            ran_mkdir,
+        })
+    }
+
+    pub fn prompt_end(&self, line: i64) -> Option<usize> {
+        let index = self
+            .prompts
+            .binary_search_by_key(&line, |&(row, _)| row)
+            .ok()?;
+        Some(self.prompts[index].1)
+    }
+
+    pub fn toggle(&mut self, line: i64) {
+        if let Ok(index) = self
+            .blocks
+            .binary_search_by_key(&line, |block| block.heading)
+        {
+            let block = &mut self.blocks[index];
+            block.collapsed = !block.collapsed;
+            self.rebuild_folds();
+        }
+    }
+
+    pub fn fold(&self, line: i64) -> Option<bool> {
+        let index = self
+            .blocks
+            .binary_search_by_key(&line, |block| block.heading)
+            .ok()?;
+        Some(self.blocks[index].collapsed)
+    }
+
+    fn rebuild_folds(&mut self) {
+        self.folded.clear();
+        let mut hidden_before = 0;
+        for block in self.blocks.iter().filter(|block| block.collapsed) {
+            self.folded.push(FoldedRange {
+                start: block.output,
+                end: block.end,
+                hidden_before,
+            });
+            hidden_before += block.end - block.output;
+        }
+    }
+
+    pub fn next_visible(&self, line: i64) -> i64 {
+        let index = self.folded.partition_point(|range| range.end <= line);
+        self.folded
+            .get(index)
+            .filter(|range| range.start <= line)
+            .map_or(line, |range| range.end)
+    }
+
+    // The first hidden row and the next visible row have the same rank.
+    fn rank(&self, line: i64) -> i64 {
+        let index = self.folded.partition_point(|range| range.start < line);
+        let Some(index) = index.checked_sub(1) else {
+            return line;
+        };
+        let range = &self.folded[index];
+        line - range.hidden_before - (line.min(range.end) - range.start)
+    }
+
+    fn line_at_rank(&self, rank: i64) -> i64 {
+        let index = self
+            .folded
+            .partition_point(|range| range.start - range.hidden_before <= rank);
+        index.checked_sub(1).map_or(rank, |index| {
+            let range = &self.folded[index];
+            rank + range.hidden_before + range.end - range.start
+        })
+    }
+
+    fn scroll_bounds(&self, grid: &Grid<Cell>) -> (i64, i64) {
+        let page = grid.screen_lines();
+        let first = self.rank(self.first(grid));
+        let bottom = self.rank(self.origin + page as i64) - page as i64;
+        (first, bottom.max(first))
+    }
+
+    pub fn viewport(&self, grid: &Grid<Cell>) -> (i64, Option<ScrollPosition>) {
+        let (first, bottom) = self.scroll_bounds(grid);
+        let top = self
+            .top
+            .map_or(bottom, |line| self.rank(line).clamp(first, bottom));
+        let max_offset = (bottom - first) as usize;
+        let position = (max_offset > 0).then_some(ScrollPosition {
+            offset: (top - first) as usize,
+            max_offset,
+            page: grid.screen_lines(),
+        });
+        (self.line_at_rank(top), position)
+    }
+
+    pub fn seek_scroll(&mut self, grid: &Grid<Cell>, fraction: f32) {
+        let (first, bottom) = self.scroll_bounds(grid);
+        let offset = (fraction.clamp(0.0, 1.0) * (bottom - first) as f32).round() as i64;
+        let top = first + offset;
+        self.top = (top != bottom).then(|| self.line_at_rank(top));
+    }
+
+    pub fn scroll(&mut self, grid: &Grid<Cell>, scroll: Scroll) {
+        let delta = match scroll {
+            Scroll::Top => {
+                self.top = Some(self.first(grid));
+                return;
+            }
+            Scroll::Bottom => {
+                self.top = None;
+                return;
+            }
+            Scroll::PageUp => grid.screen_lines() as i64,
+            Scroll::PageDown => -(grid.screen_lines() as i64),
+            Scroll::Delta(delta) => delta as i64,
+        };
+        let (first, bottom) = self.scroll_bounds(grid);
+        let current = self
+            .top
+            .map_or(bottom, |line| self.rank(line).clamp(first, bottom));
+        let top = (current - delta).clamp(first, bottom);
+        self.top = (top != bottom).then(|| self.line_at_rank(top));
+    }
+}
+
+fn wraps(cells: &[Cell]) -> bool {
+    cells
+        .last()
+        .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE))
+}
+
+struct FoldedRange {
+    start: i64,
+    end: i64,
+    hidden_before: i64,
+}
+
+pub(super) struct LogicalRows {
+    starts: Vec<i64>,
+    cursor_row: usize,
+}
+
+impl LogicalRows {
+    pub fn new(grid: &Grid<Cell>, origin: i64) -> Self {
+        let mut starts = Vec::new();
+        let mut continuation = false;
+        for line in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
+            if !continuation {
+                starts.push(origin + line as i64);
+            }
+            continuation = wraps(&grid[Line(line)][..]);
+        }
+        let cursor = origin + grid.cursor.point.line.0 as i64;
+        let cursor_row = starts.partition_point(|&line| line <= cursor) - 1;
+        Self { starts, cursor_row }
+    }
+
+    fn remap(&self, line: i64, target: &Self) -> Option<i64> {
+        let row = self
+            .starts
+            .partition_point(|&start| start <= line)
+            .checked_sub(1)?;
+        let relative = row as i64 - self.cursor_row as i64;
+        // Reflow can discard old history. Align the remaining logical rows at the cursor.
+        let index = usize::try_from(target.cursor_row as i64 + relative).ok()?;
+        target.starts.get(index).copied()
+    }
+}
+
+struct Output {
+    heading: i64,
+    output: i64,
+    end: i64,
+    collapsed: bool,
+}
+
+struct Command {
+    prompt: Prompt,
+    last_input: i64,
+}
+
+impl Command {
+    fn input(&self, grid: &Grid<Cell>, history: &History, start: usize, end: i64) -> String {
+        // Read the echoed text so delayed echo and line edits are reflected in the command.
+        let mut text = String::new();
+        let mut column = start;
+        for row in self.prompt.line..end {
+            let cells = history.cells(grid, row);
+            for cell in cells.iter().skip(column) {
+                append_cell(&mut text, cell);
+            }
+            if !cells
+                .last()
+                .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE))
+            {
+                break;
+            }
+            column = 0;
+        }
+        text
+    }
+
+    fn ran_mkdir(
+        &self,
+        grid: &Grid<Cell>,
+        history: &History,
+        start: usize,
+        next_prompt: i64,
+    ) -> bool {
+        let text = self.input(grid, history, start, next_prompt);
+        let mut words = text
+            .split_ascii_whitespace()
+            .map(|word| word.rsplit('/').next().unwrap_or(word));
+        let command = match words.next() {
+            Some("command" | "sudo") => words.next(),
+            command => command,
+        };
+        command == Some("mkdir")
+    }
+}
+
+struct Prompt {
+    line: i64,
+    style: PromptStyle,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum PromptStyle {
+    Bracketed(String, char),
+    HostPath(String, char),
+    Windows(bool),
+    Fixed(String),
+}
+
+impl PromptStyle {
+    fn directory(&self, text: &str) -> Option<super::Directory> {
+        let (path, marker) = match self {
+            Self::Bracketed(host, marker) => {
+                let path = text.trim_end().strip_prefix('[')?.strip_prefix(host)?;
+                (path, marker)
+            }
+            Self::HostPath(host, marker) => {
+                let path = text.trim_end().strip_prefix(host)?.strip_prefix(':')?;
+                (path, marker)
+            }
+            Self::Fixed(_) | Self::Windows(_) => return None,
+        };
+        let path = path.strip_suffix(*marker)?;
+        let path = if matches!(self, Self::Bracketed(..)) {
+            path.strip_suffix(']')?
+        } else {
+            path
+        };
+        super::Directory::prompt(path)
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        let text = text.trim_end_matches(' ');
+        let marker = text.chars().next_back()?;
+        if !matches!(marker, '$' | '#' | '%' | '>' | '❯') {
+            return None;
+        }
+        let prefix = &text[..text.len() - marker.len_utf8()];
+        if marker == '>' {
+            let (powershell, path) = prefix
+                .strip_prefix("PS ")
+                .map_or((false, prefix), |path| (true, path));
+            if matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+                || (powershell && path.starts_with("\\\\"))
+            {
+                return Some(Self::Windows(powershell));
+            }
+        }
+        // Common Bash prompts keep user@host fixed while the working directory changes.
+        if let Some(body) = prefix
+            .strip_prefix('[')
+            .and_then(|body| body.strip_suffix(']'))
+            && let Some(host) = body.split_ascii_whitespace().next()
+            && host.contains('@')
+        {
+            return Some(Self::Bracketed(host.into(), marker));
+        }
+        if let Some((host, _)) = prefix.split_once(':')
+            && host.contains('@')
+            && !host.contains(char::is_whitespace)
+        {
+            return Some(Self::HostPath(host.into(), marker));
+        }
+        Some(Self::Fixed(text.into()))
+    }
+}

@@ -1,0 +1,309 @@
+use std::collections::HashSet;
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::style::Appearance;
+
+const VERSION: u32 = 1;
+const CONNECTIONS: &str = "connections.json";
+const COLLAPSED_GROUPS: &str = "collapsed-groups.json";
+const THEME: &str = "theme";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub(crate) enum Auth {
+    Password,
+    PrivateKey { path: PathBuf },
+}
+
+impl Auth {
+    pub fn needs_secret(&self) -> bool {
+        matches!(self, Self::Password)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Connection {
+    pub id: Uuid,
+    pub group_id: Option<Uuid>,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(rename = "username")]
+    pub user: String,
+    pub auth: Auth,
+    pub credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub follow_terminal_directory: bool,
+}
+
+impl Connection {
+    pub fn address(&self) -> String {
+        format!("{}@{}", self.user, authority(&self.host, self.port))
+    }
+}
+
+pub(crate) fn authority(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Group {
+    pub id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Config {
+    version: u32,
+    revision: Option<Uuid>,
+    pub groups: Vec<Group>,
+    pub connections: Vec<Connection>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            revision: None,
+            groups: Vec::new(),
+            connections: Vec::new(),
+        }
+    }
+}
+
+pub(crate) struct Store {
+    root: PathBuf,
+    revision: Option<Uuid>,
+}
+
+impl Store {
+    pub fn load() -> Result<(Self, Config), String> {
+        let root = config_dir()?;
+        let path = root.join(CONNECTIONS);
+        let config = read_config(&path)
+            .map_err(|error| format!("Could not load {}: {error}", path.display()))?;
+        let revision = config.revision;
+        Ok((Self { root, revision }, config))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn load_collapsed_groups(&self) -> HashSet<Uuid> {
+        fs::read(self.root.join(COLLAPSED_GROUPS))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_collapsed_groups(&self, groups: &[Uuid]) -> io::Result<()> {
+        let bytes = serde_json::to_vec(groups)?;
+        fs::create_dir_all(&self.root)?;
+        replace(&self.root.join(COLLAPSED_GROUPS), &bytes)
+    }
+
+    pub fn save(&mut self, mut config: Config) -> Result<(), String> {
+        let path = self.root.join(CONNECTIONS);
+        let mut save = || -> io::Result<Uuid> {
+            let _lock = lock(&self.root, "connections.lock")?;
+            if read_config(&path)?.revision != self.revision {
+                return Err(io::Error::other(
+                    "The connection list changed in another window. Reopen RsTerminal to load it.",
+                ));
+            }
+            let revision = Uuid::new_v4();
+            config.revision = Some(revision);
+            let bytes = serde_json::to_vec_pretty(&config)?;
+            replace(&path, &bytes)?;
+            Ok(revision)
+        };
+        self.revision =
+            Some(save().map_err(|error| format!("Could not save connections: {error}"))?);
+        Ok(())
+    }
+}
+
+fn read_config(path: &Path) -> io::Result<Config> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(error) => return Err(error),
+    };
+    let config: Config = serde_json::from_slice(&bytes)?;
+    if config.version != VERSION {
+        return Err(io::Error::other(format!(
+            "Unsupported configuration version {}",
+            config.version
+        )));
+    }
+    Ok(config)
+}
+
+pub(crate) fn lock(dir: &Path, name: &str) -> io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(name))?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .expect("configuration file has a parent directory");
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn config_dir() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let dir = env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("RsTerminal"));
+
+    #[cfg(target_os = "macos")]
+    let dir = env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library/Application Support/RsTerminal"));
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let dir = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .map(|dir| dir.join("RsTerminal"));
+
+    dir.filter(|dir| dir.is_absolute())
+        .ok_or_else(|| "Could not locate the RsTerminal configuration directory".into())
+}
+
+pub(crate) fn load_appearance() -> Appearance {
+    let saved = config_dir()
+        .ok()
+        .and_then(|dir| fs::read_to_string(dir.join(THEME)).ok());
+    if saved.as_deref().is_some_and(|value| value.trim() == "dark") {
+        Appearance::Dark
+    } else {
+        Appearance::Light
+    }
+}
+
+pub(crate) fn save_appearance(appearance: Appearance) -> Result<(), String> {
+    let dir = config_dir()?;
+    let value = match appearance {
+        Appearance::Light => b"light\n".as_slice(),
+        Appearance::Dark => b"dark\n".as_slice(),
+    };
+    fs::create_dir_all(&dir)
+        .and_then(|()| replace(&dir.join(THEME), value))
+        .map_err(|error| format!("Could not save theme: {error}"))
+}
+
+#[cfg(windows)]
+pub(crate) mod credentials {
+    use std::{io, ptr, slice};
+
+    use uuid::Uuid;
+    use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW,
+        CredDeleteW, CredFree, CredReadW, CredWriteW,
+    };
+
+    fn target(id: Uuid) -> Vec<u16> {
+        format!("RsTerminal/SSH/{id}")
+            .encode_utf16()
+            .chain([0])
+            .collect()
+    }
+
+    pub fn write(id: Uuid, secret: &str) -> io::Result<()> {
+        if secret.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+            return Err(io::Error::other(
+                "The secret is too large for Windows Credential Manager",
+            ));
+        }
+        let mut name = target(id);
+        let credential = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: name.as_mut_ptr(),
+            CredentialBlobSize: secret.len() as u32,
+            CredentialBlob: secret.as_ptr().cast_mut(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            ..CREDENTIALW::default()
+        };
+        // SAFETY: Both buffers remain valid for the duration of CredWriteW.
+        if unsafe { CredWriteW(&credential, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn read(id: Uuid) -> io::Result<Option<String>> {
+        let mut credential = ptr::null_mut();
+        // SAFETY: CredReadW writes an owned credential pointer to the out parameter on success.
+        if unsafe { CredReadW(target(id).as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: The blob belongs to this credential and remains valid until CredFree.
+        unsafe {
+            let result = if (*credential).CredentialBlobSize == 0 {
+                Ok(Some(String::new()))
+            } else {
+                let blob = slice::from_raw_parts(
+                    (*credential).CredentialBlob,
+                    (*credential).CredentialBlobSize as usize,
+                );
+                std::str::from_utf8(blob)
+                    .map(|secret| Some(secret.to_owned()))
+                    .map_err(io::Error::other)
+            };
+            CredFree(credential.cast());
+            result
+        }
+    }
+
+    pub fn delete(id: Uuid) {
+        // SAFETY: The target is a valid null-terminated UTF-16 buffer for this call.
+        unsafe { CredDeleteW(target(id).as_ptr(), CRED_TYPE_GENERIC, 0) };
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) mod credentials {
+    use std::io;
+    use uuid::Uuid;
+
+    pub fn write(_: Uuid, _: &str) -> io::Result<()> {
+        Err(io::Error::other(
+            "Remembering credentials is available on Windows",
+        ))
+    }
+
+    pub fn read(_: Uuid) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
+    pub fn delete(_: Uuid) {}
+}

@@ -1,0 +1,1088 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod file_dialog;
+#[cfg(windows)]
+mod file_drop;
+mod files;
+mod icons;
+#[cfg(windows)]
+mod local;
+mod model;
+mod ssh;
+mod storage;
+mod style;
+mod terminal;
+mod view;
+
+use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::term::TermMode;
+use iced::keyboard::{self, Key, key::Named};
+use iced::widget::operation;
+#[cfg(target_os = "windows")]
+use iced::window::settings::platform::CornerPreference;
+use iced::{Event, Point, Size, Task, event, window};
+use model::{
+    AuthChoice, ConnectionFilter, Field, FileAction, FileMenuAction, GroupChoice, Password,
+    PasteAction, TabAction, TreeAction, TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
+};
+use uuid::Uuid;
+
+const TERMINAL_FOCUS: &str = "terminal-surface";
+const CONNECTION_NAME: &str = "connection-name";
+const CONNECTION_HOST: &str = "connection-host";
+const CONNECTION_USER: &str = "connection-user";
+const CONNECTION_PORT: &str = "connection-port";
+const CONNECTION_PASSWORD: &str = "connection-password";
+const CONNECTION_KEY_PATH: &str = "connection-key-path";
+const GROUP_NAME: &str = "group-name";
+const DIRECTORY_NAME: &str = "directory-name";
+const DIRECTORY_PERMISSIONS: &str = "directory-permissions";
+const FILE_TASK_VALUE: &str = "file-task-value";
+const TAB_STRIP: &str = "session-tabs";
+const INITIAL_WINDOW_SIZE: Size = Size::new(1273.0, 827.0);
+
+fn main() -> iced::Result {
+    #[cfg(windows)]
+    if let Some(exit_code) = local::run_elevated_helper() {
+        std::process::exit(exit_code);
+    }
+    #[cfg(windows)]
+    let _ole = file_drop::OleApartment::initialize();
+    #[cfg(windows)]
+    let title = if local::is_elevated() {
+        "RsTerminal (Administrator)"
+    } else {
+        "RsTerminal"
+    };
+    #[cfg(not(windows))]
+    let title = "RsTerminal";
+    iced::application(
+        || {
+            let fit_window = window::oldest().and_then(|id| {
+                window::monitor_size(id).and_then(move |screen| {
+                    if screen.width < INITIAL_WINDOW_SIZE.width
+                        || screen.height < INITIAL_WINDOW_SIZE.height
+                    {
+                        window::maximize(id, true)
+                            .chain(Task::done(Message::RefreshWindowState(id)))
+                    } else {
+                        Task::none()
+                    }
+                })
+            });
+            let (events, receiver) = iced::futures::channel::mpsc::unbounded();
+            let state = Workspace::load(events);
+            let task = Task::batch([Task::run(receiver, Message::Ssh), fit_window]);
+            #[cfg(windows)]
+            let task = Task::batch([task, file_drop::listen(state.file_drop.clone())]);
+            #[cfg(all(windows, target_env = "msvc"))]
+            let task = Task::batch([task, window::oldest().and_then(icons::set_native_icon)]);
+            (state, task)
+        },
+        Workspace::update,
+        view::workspace,
+    )
+    .title(title)
+    .theme(|state: &Workspace| state.appearance.theme())
+    .font(include_bytes!("assets/JetBrainsMono-Regular.ttf").as_slice())
+    .font(include_bytes!("assets/JetBrainsMonoNL-Regular.ttf").as_slice())
+    .default_font(style::UI_FONT)
+    .subscription(|_| event::listen_with(event_message))
+    .window(window::Settings {
+        size: INITIAL_WINDOW_SIZE,
+        min_size: Some(Size::new(720.0, 460.0)),
+        decorations: false,
+        exit_on_close_request: false,
+        #[cfg(target_os = "windows")]
+        platform_specific: window::settings::PlatformSpecific {
+            // The native drop target supplies the full batch and the drop position together.
+            drag_and_drop: false,
+            corner_preference: CornerPreference::Round,
+            ..Default::default()
+        },
+        ..window::Settings::default()
+    })
+    .centered()
+    .run()
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Message {
+    ClickConnection(usize),
+    DoubleClickConnection(usize),
+    #[cfg(windows)]
+    ToggleLocalGroup,
+    #[cfg(windows)]
+    SelectLocalSession(local::Shell),
+    #[cfg(windows)]
+    OpenLocalSession(local::Shell),
+    SelectSession(usize),
+    RetrySession(usize),
+    CloseTab(usize),
+    OpenTabMenu(usize),
+    CloseTabMenu,
+    RunTabAction(TabAction),
+    Window(WindowAction),
+    ToggleAppearance,
+    WorkspaceResized {
+        width: f32,
+        file_panel_height_limit: f32,
+    },
+    ResizeSidebar(f32),
+    Files(FileAction),
+    OpenFileMenu {
+        listing: Uuid,
+        entry: usize,
+    },
+    CloseFileMenu,
+    RunFileMenuAction(FileMenuAction),
+    ChangeFileTaskValue(String),
+    RunFileTask,
+    CloseFileTask,
+    #[cfg(windows)]
+    ChooseDownloadDestination,
+    #[cfg(windows)]
+    ChooseUploadSources,
+    #[cfg(windows)]
+    DownloadDestinationChosen {
+        request: Uuid,
+        result: Result<Option<files::DownloadDestination>, String>,
+    },
+    #[cfg(windows)]
+    UploadSourcesChosen {
+        request: Uuid,
+        result: Result<Option<Vec<std::path::PathBuf>>, String>,
+    },
+    #[cfg(windows)]
+    FilesDropped {
+        tab: Uuid,
+        directory: Vec<u8>,
+        sources: Vec<std::path::PathBuf>,
+    },
+    OpenDirectoryEditor,
+    ChangeDirectoryName(String),
+    ChangeDirectoryPermissions(String),
+    CreateDirectory,
+    CloseDirectoryEditor,
+    RefreshWindowState(window::Id),
+    WindowStateRead {
+        request: u64,
+        state: WindowState,
+    },
+    SelectGroup(usize),
+    ToggleGroup(usize),
+    TreeClickPosition(Point),
+    OpenTreeMenu(TreeTarget),
+    CloseTreeMenu,
+    RunTreeAction(TreeAction),
+    ChangeMoveDestination(GroupChoice),
+    ToggleGroupPickerBranch(usize),
+    ToggleConnectionGroupPicker,
+    ApplyManagement,
+    CloseManagement,
+    SearchConnections(String),
+    ToggleConnectionFilter,
+    SetConnectionFilter(ConnectionFilter),
+    OpenGroupEditor,
+    ChangeGroupName(String),
+    ChangeGroupParent(GroupChoice),
+    SaveGroup,
+    OpenEditor(Option<usize>),
+    ChangeField(Field, String),
+    ChangePassword(Password),
+    ChangeAuth(AuthChoice),
+    ChangeRemember(bool),
+    TestConnection,
+    ChangeConnectionGroup(GroupChoice),
+    SaveConnection,
+    CloseEditor,
+    Ssh(ssh::Event),
+    TrustHost {
+        id: Uuid,
+        accept: bool,
+    },
+    FocusTerminal,
+    SelectTerminalText {
+        session: usize,
+        tab: Option<Uuid>,
+        revision: u64,
+        point: terminal::SelectionPoint,
+        extend: bool,
+    },
+    ResizeTerminal(usize, terminal::Size),
+    ScrollTerminal(usize, i32),
+    SeekTerminalScroll {
+        session: usize,
+        tab: Option<Uuid>,
+        fraction: f32,
+    },
+    ToggleOutput {
+        session: usize,
+        line: i64,
+    },
+    KeyPressed {
+        key: Key,
+        modifiers: keyboard::Modifiers,
+        text: Option<String>,
+    },
+    PasteTerminal {
+        session: usize,
+        tab: Uuid,
+        value: Option<String>,
+        fallback: bool,
+    },
+    TerminalPasteAction(PasteAction),
+    CancelTerminalPaste(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WindowAction {
+    Drag,
+    Resize(window::Direction),
+    Minimize,
+    MaximizeOrRestore,
+    Close,
+    Fullscreen,
+}
+
+impl WindowAction {
+    fn perform(self, id: window::Id) -> Task<Message> {
+        match self {
+            Self::Drag => window::drag(id),
+            Self::Resize(direction) => window::drag_resize(id, direction),
+            Self::Minimize => window::minimize(id, true),
+            Self::Close => window::close(id),
+            Self::MaximizeOrRestore | Self::Fullscreen => window::mode(id).then(move |mode| {
+                let change = if mode == window::Mode::Fullscreen {
+                    set_window_mode(id, window::Mode::Windowed)
+                } else if matches!(self, Self::Fullscreen) {
+                    set_window_mode(id, window::Mode::Fullscreen)
+                } else {
+                    window::toggle_maximize(id)
+                };
+                change.chain(Task::done(Message::RefreshWindowState(id)))
+            }),
+        }
+    }
+}
+
+fn set_window_mode(id: window::Id, mode: window::Mode) -> Task<Message> {
+    let change_mode = window::set_mode(id, mode);
+    #[cfg(target_os = "windows")]
+    let change_mode = if mode == window::Mode::Fullscreen {
+        set_corner_preference(id, CornerPreference::DoNotRound).chain(change_mode)
+    } else {
+        change_mode.chain(set_corner_preference(id, CornerPreference::Round))
+    };
+    change_mode
+}
+
+fn read_window_state(id: window::Id) -> Task<WindowState> {
+    window::mode(id).then(move |mode| {
+        if mode == window::Mode::Fullscreen {
+            Task::done(WindowState::Fullscreen)
+        } else {
+            window::is_maximized(id).map(|maximized| {
+                if maximized {
+                    WindowState::Maximized
+                } else {
+                    WindowState::Windowed
+                }
+            })
+        }
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn set_corner_preference(id: window::Id, preference: CornerPreference) -> Task<Message> {
+    use iced::window::raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+    };
+
+    window::run(id, move |window| {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return;
+        };
+        let preference = preference as i32;
+
+        // SAFETY: Iced keeps the HWND valid during the callback, and DWM reads an i32.
+        unsafe {
+            DwmSetWindowAttribute(
+                handle.hwnd.get() as _,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const preference).cast(),
+                std::mem::size_of_val(&preference) as u32,
+            );
+        }
+    })
+    .discard()
+}
+
+fn event_message(event: Event, status: event::Status, id: window::Id) -> Option<Message> {
+    match event {
+        Event::Window(window::Event::Opened { .. } | window::Event::Resized(_)) => {
+            Some(Message::RefreshWindowState(id))
+        }
+        Event::Window(window::Event::CloseRequested) => Some(Message::Window(WindowAction::Close)),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            text,
+            ..
+        }) if status == event::Status::Ignored
+            || (key.as_ref() == Key::Named(Named::Escape) && modifiers.is_empty()) =>
+        {
+            Some(Message::KeyPressed {
+                key,
+                modifiers,
+                text: text.map(|text| text.to_string()),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn focus_connection_field(previous: bool, key_path: bool) -> Task<Message> {
+    let mut fields = vec![
+        CONNECTION_NAME,
+        CONNECTION_HOST,
+        CONNECTION_USER,
+        CONNECTION_PORT,
+    ];
+    if key_path {
+        fields.push(CONNECTION_KEY_PATH);
+    }
+    fields.push(CONNECTION_PASSWORD);
+    Task::batch(
+        fields.iter().enumerate().map(|(index, &id)| {
+            operation::is_focused(id).map(move |focused| focused.then_some(index))
+        }),
+    )
+    .collect()
+    .then(move |focused| {
+        let count = fields.len();
+        let next = match (focused.into_iter().flatten().next(), previous) {
+            (Some(index), true) => (index + count - 1) % count,
+            (Some(index), false) => (index + 1) % count,
+            (None, true) => count - 1,
+            (None, false) => 0,
+        };
+        operation::focus(fields[next])
+    })
+}
+
+impl Workspace {
+    fn focus_selected_tab(&self) -> Task<Message> {
+        let Some(index) = self.tabs.iter().position(|&id| self.active == Some(id)) else {
+            return Task::none();
+        };
+        let offset = operation::AbsoluteOffset {
+            x: Some(index as f32 * view::TAB_WIDTH),
+            y: None,
+        };
+        Task::batch([
+            operation::focus(TERMINAL_FOCUS),
+            operation::scroll_to(TAB_STRIP, offset),
+        ])
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::ClickConnection(profile) => {
+                if self.click_connection(profile) {
+                    return self.focus_selected_tab();
+                }
+            }
+            Message::DoubleClickConnection(profile) => {
+                self.double_click_connection(profile);
+                return self.focus_selected_tab();
+            }
+            #[cfg(windows)]
+            Message::ToggleLocalGroup => self.local_group_expanded = !self.local_group_expanded,
+            #[cfg(windows)]
+            Message::SelectLocalSession(shell) => {
+                if self.select_local_session(shell) {
+                    return self.focus_selected_tab();
+                }
+            }
+            #[cfg(windows)]
+            Message::OpenLocalSession(shell) => {
+                self.open_local_session(shell);
+                return self.focus_selected_tab();
+            }
+            Message::SelectSession(id) => {
+                if !self.sessions.contains_key(&id) {
+                    return Task::none();
+                }
+                self.select_session(id);
+                return self.focus_selected_tab();
+            }
+            Message::RetrySession(id) => {
+                if !self.sessions.contains_key(&id) {
+                    return Task::none();
+                }
+                self.start_session(id);
+                self.terminal_focused = true;
+                return operation::focus(TERMINAL_FOCUS);
+            }
+            Message::CloseTab(id) => {
+                self.close_tab(id);
+                return self.focus_selected_tab();
+            }
+            Message::OpenTabMenu(id) => {
+                if self.open_tab_menu(id) {
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            Message::CloseTabMenu => {
+                self.close_tab_menu();
+                return operation::focus(TERMINAL_FOCUS);
+            }
+            Message::RunTabAction(action) => {
+                self.run_tab_action(action);
+                return self.focus_selected_tab();
+            }
+            Message::Window(action) => {
+                if matches!(action, WindowAction::Close)
+                    && let Err(error) = self.save_group_expansion()
+                {
+                    eprintln!("Could not save collapsed groups: {error}");
+                }
+                return window::oldest().and_then(move |id| action.perform(id));
+            }
+            Message::ToggleAppearance => self.toggle_appearance(),
+            Message::WorkspaceResized {
+                width,
+                file_panel_height_limit,
+            } => {
+                self.fit_sidebar(width);
+                self.files_height.set_limit(file_panel_height_limit);
+            }
+            Message::ResizeSidebar(width) => self.resize_sidebar(width),
+            Message::Files(action) => self.file_action(action),
+            Message::OpenFileMenu { listing, entry } => {
+                if self.open_file_menu(listing, entry) {
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            Message::CloseFileMenu => self.close_file_menu(),
+            Message::RunFileMenuAction(action) => return self.run_file_menu_action(action),
+            Message::ChangeFileTaskValue(value) => {
+                if let Some(task) = self.file_task.as_mut().filter(|task| !task.running()) {
+                    task.value = value;
+                    task.error = None;
+                }
+            }
+            Message::RunFileTask => self.run_file_task(),
+            #[cfg(windows)]
+            Message::ChooseDownloadDestination => return self.choose_download_destination(),
+            #[cfg(windows)]
+            Message::ChooseUploadSources => return self.choose_upload_sources(),
+            #[cfg(windows)]
+            Message::DownloadDestinationChosen { request, result } => {
+                if self.download_destination_chosen(request, result) {
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            #[cfg(windows)]
+            Message::UploadSourcesChosen { request, result } => {
+                if self.upload_sources_chosen(request, result) {
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            #[cfg(windows)]
+            Message::FilesDropped {
+                tab,
+                directory,
+                sources,
+            } => {
+                self.start_dropped_upload(tab, directory, sources);
+            }
+            Message::CloseFileTask => {
+                if self.close_file_task() {
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            Message::OpenDirectoryEditor => {
+                if self.open_directory_editor() {
+                    return operation::focus(DIRECTORY_NAME);
+                }
+            }
+            Message::ChangeDirectoryName(name) => {
+                if let Some(draft) = self
+                    .directory_draft
+                    .as_mut()
+                    .filter(|draft| !draft.saving())
+                {
+                    draft.name = name;
+                    draft.error = None;
+                }
+            }
+            Message::ChangeDirectoryPermissions(permissions) => {
+                if let Some(draft) = self
+                    .directory_draft
+                    .as_mut()
+                    .filter(|draft| !draft.saving())
+                {
+                    draft.permissions = permissions;
+                    draft.error = None;
+                }
+            }
+            Message::CreateDirectory => self.create_directory(),
+            Message::CloseDirectoryEditor => {
+                if self.close_directory_editor() {
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            Message::RefreshWindowState(id) => {
+                self.window_state_request += 1;
+                let request = self.window_state_request;
+                return read_window_state(id)
+                    .map(move |state| Message::WindowStateRead { request, state });
+            }
+            Message::WindowStateRead { request, state } => {
+                if request == self.window_state_request {
+                    self.window_state = state;
+                }
+            }
+            Message::SelectGroup(id) => {
+                if let Some(group) = self.groups.get(id) {
+                    self.selected_group = Some(group.id);
+                }
+            }
+            Message::ToggleGroup(id) => {
+                if let Some(group) = self.groups.get_mut(id) {
+                    group.expanded = !group.expanded;
+                }
+            }
+            Message::TreeClickPosition(position) => self.tree_click = position,
+            Message::OpenTreeMenu(target) => {
+                if self.can_manage_tree() && self.tree_index(target).is_some() {
+                    self.tree_menu = Some(TreeMenu {
+                        target,
+                        position: self.tree_click,
+                    });
+                    self.terminal_focused = false;
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            Message::CloseTreeMenu => {
+                if self.tree_menu.take().is_some() {
+                    self.terminal_focused = self.active.is_some();
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            Message::RunTreeAction(action) => return self.run_tree_action(action),
+            Message::ChangeMoveDestination(destination) => self.set_move_destination(destination),
+            Message::ToggleGroupPickerBranch(id) => self.toggle_group_picker_branch(id),
+            Message::ToggleConnectionGroupPicker => {
+                if let Some(draft) = &mut self.editor {
+                    draft.group_picker_open = !draft.group_picker_open;
+                }
+            }
+            Message::ApplyManagement => {
+                if self.trust.is_empty() && self.apply_management() {
+                    return self.focus_selected_tab();
+                }
+            }
+            Message::CloseManagement => {
+                if self.management.take().is_some() {
+                    self.terminal_focused = self.active.is_some();
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            Message::SearchConnections(query) => {
+                self.terminal_focused = false;
+                self.connection_query = query;
+            }
+            Message::ToggleConnectionFilter => self.filter_menu_open = !self.filter_menu_open,
+            Message::SetConnectionFilter(filter) => {
+                self.connection_filter = filter;
+                self.filter_menu_open = false;
+            }
+            Message::OpenGroupEditor => {
+                if self.can_manage_tree() && self.tree_menu.is_none() {
+                    self.open_group_editor(None, None);
+                    return operation::focus(GROUP_NAME);
+                }
+            }
+            Message::ChangeGroupName(name) => {
+                if let Some(draft) = &mut self.group_draft {
+                    draft.name = name;
+                    draft.error = None;
+                }
+            }
+            Message::ChangeGroupParent(parent) => {
+                if let Some(draft) = self.group_draft.as_mut().filter(|draft| {
+                    draft.target.is_none() && draft.parent_picker.choices.contains(&parent)
+                }) {
+                    draft.parent = parent;
+                    draft.error = None;
+                    return operation::focus(GROUP_NAME);
+                }
+            }
+            Message::SaveGroup => {
+                if let Err(error) = self.save_group() {
+                    if let Some(draft) = &mut self.group_draft {
+                        draft.error = Some(error);
+                    }
+                } else {
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            Message::OpenEditor(target) => {
+                if self.can_manage_tree()
+                    && self.tree_menu.is_none()
+                    && target.is_none_or(|id| id < self.profiles.len())
+                {
+                    self.filter_menu_open = false;
+                    self.open_editor(target, None);
+                    return operation::focus(CONNECTION_NAME);
+                }
+            }
+            Message::ChangeField(field, value) => {
+                if !matches!(field, Field::Name) {
+                    self.invalidate_test();
+                }
+                if let Some(draft) = &mut self.editor {
+                    draft.change(field, value);
+                }
+            }
+            Message::ChangePassword(password) => {
+                self.invalidate_test();
+                if let Some(draft) = &mut self.editor {
+                    draft.password = password;
+                    draft.error = None;
+                }
+            }
+            Message::ChangeAuth(auth) => {
+                self.invalidate_test();
+                if let Some(draft) = &mut self.editor {
+                    draft.auth = auth;
+                    draft.password = Password::default();
+                    draft.error = None;
+                }
+            }
+            Message::ChangeRemember(remember) => {
+                if let Some(draft) = &mut self.editor {
+                    draft.remember = remember;
+                    draft.error = None;
+                }
+            }
+            Message::ChangeConnectionGroup(group) => {
+                let typing = matches!(group, GroupChoice::Named(_));
+                if let Some(draft) = &mut self.editor
+                    && (typing || draft.group_picker.choices.contains(&group))
+                {
+                    if typing {
+                        draft.group_picker.collapsed.clear();
+                    }
+                    draft.group_picker_open = typing;
+                    draft.group = group;
+                    draft.error = None;
+                }
+            }
+            Message::TestConnection => {
+                if let Err(error) = self.test_connection() {
+                    if let Some(draft) = &mut self.editor {
+                        draft.test_result = Some(Err(error));
+                    }
+                }
+            }
+            Message::SaveConnection => {
+                if !self.testing() {
+                    match self.save_connection() {
+                        Ok(_) => return self.focus_selected_tab(),
+                        Err(error) => {
+                            if let Some(draft) = &mut self.editor {
+                                draft.error = Some(error);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::CloseEditor => {
+                self.cancel_test();
+                self.group_draft = None;
+                self.editor = None;
+                self.terminal_focused = self.active.is_some();
+                return operation::focus(TERMINAL_FOCUS);
+            }
+            Message::Ssh(event) => {
+                let file_dialog_open = self.directory_draft.is_some() || self.file_task.is_some();
+                self.ssh_event(event);
+                self.check_terminal_paste();
+                if file_dialog_open
+                    && self.directory_draft.is_none()
+                    && self.file_task.is_none()
+                    && self.trust.is_empty()
+                {
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            Message::TrustHost { id, accept } => {
+                if self.trust.front().is_some_and(|prompt| prompt.id == id) {
+                    self.trust.pop_front().unwrap().respond(accept);
+                }
+            }
+            Message::FocusTerminal => {
+                self.terminal_focused = self.active.is_some();
+                return operation::focus(TERMINAL_FOCUS);
+            }
+            Message::SelectTerminalText {
+                session,
+                tab,
+                revision,
+                point,
+                extend,
+            } => {
+                if self.paste_dialog.is_none()
+                    && self.active == Some(session)
+                    && let Some(session) = self.sessions.get(&session)
+                    && session.terminal_id() == tab
+                    && let Some(screen) = &session.screen
+                {
+                    screen.select(revision, point, extend);
+                    if !extend {
+                        self.terminal_focused = true;
+                        return operation::focus(TERMINAL_FOCUS);
+                    }
+                }
+            }
+            Message::ResizeTerminal(id, size) => self.resize_terminal(id, size),
+            Message::ScrollTerminal(id, lines) => {
+                if self.active == Some(id) {
+                    if let Some(screen) = self
+                        .sessions
+                        .get(&id)
+                        .and_then(|session| session.screen.as_ref())
+                    {
+                        screen.scroll(Scroll::Delta(lines));
+                    }
+                }
+            }
+            Message::SeekTerminalScroll {
+                session,
+                tab,
+                fraction,
+            } => {
+                if self.active == Some(session)
+                    && let Some(session) = self.sessions.get(&session)
+                    && session.terminal_id() == tab
+                    && let Some(screen) = &session.screen
+                {
+                    screen.seek_scroll(fraction);
+                }
+            }
+            Message::ToggleOutput { session, line } => {
+                if self.active == Some(session)
+                    && let Some(screen) = self
+                        .sessions
+                        .get(&session)
+                        .and_then(|session| session.screen.as_ref())
+                {
+                    screen.toggle_output(line);
+                    self.terminal_focused = true;
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            Message::KeyPressed {
+                key,
+                modifiers,
+                text,
+            } => {
+                return self.key_pressed(key.as_ref(), modifiers, text.as_deref());
+            }
+            Message::PasteTerminal {
+                session,
+                tab,
+                value,
+                fallback,
+            } => {
+                self.terminal_clipboard(session, tab, value, fallback);
+            }
+            Message::TerminalPasteAction(action) => {
+                self.terminal_paste_action(action);
+                return operation::focus(TERMINAL_FOCUS);
+            }
+            Message::CancelTerminalPaste(id) => {
+                if self.active == Some(id)
+                    && let Some(session) = self.sessions.get_mut(&id)
+                {
+                    session.cancel_terminal_paste();
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn run_tree_action(&mut self, action: TreeAction) -> Task<Message> {
+        let Some(menu) = self.tree_menu.take() else {
+            return Task::none();
+        };
+        if !self.can_manage_tree() {
+            self.terminal_focused = self.active.is_some();
+            return Task::none();
+        }
+        let Some(index) = self.tree_index(menu.target) else {
+            return Task::none();
+        };
+        self.filter_menu_open = false;
+        match (index, action) {
+            (TreeIndex::Group(id), TreeAction::Edit) => {
+                self.open_group_editor(Some(id), None);
+                operation::focus(GROUP_NAME)
+            }
+            (TreeIndex::Group(id), TreeAction::NewGroup) => {
+                self.open_group_editor(None, Some(id));
+                operation::focus(GROUP_NAME)
+            }
+            (TreeIndex::Group(id), TreeAction::NewConnection) => {
+                self.open_editor(None, Some(id));
+                operation::focus(CONNECTION_NAME)
+            }
+            (TreeIndex::Connection(id), TreeAction::Edit) => {
+                self.open_editor(Some(id), None);
+                operation::focus(CONNECTION_NAME)
+            }
+            (_, TreeAction::Move) => {
+                self.open_move(menu.target);
+                operation::focus(TERMINAL_FOCUS)
+            }
+            (_, TreeAction::Delete) => {
+                self.open_delete(menu.target);
+                operation::focus(TERMINAL_FOCUS)
+            }
+            (TreeIndex::Connection(_), TreeAction::NewGroup | TreeAction::NewConnection) => {
+                self.terminal_focused = self.active.is_some();
+                Task::none()
+            }
+        }
+    }
+
+    fn key_pressed(
+        &mut self,
+        key: Key<&str>,
+        modifiers: keyboard::Modifiers,
+        text: Option<&str>,
+    ) -> Task<Message> {
+        if let Some(prompt) = self.trust.front() {
+            return if key == Key::Named(Named::Escape) {
+                Task::done(Message::TrustHost {
+                    id: prompt.id,
+                    accept: false,
+                })
+            } else {
+                Task::none()
+            };
+        }
+        if self.paste_dialog.is_some() {
+            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
+                Task::done(Message::TerminalPasteAction(PasteAction::Cancel))
+            } else {
+                Task::none()
+            };
+        }
+        if self.tab_menu.is_some() {
+            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
+                Task::done(Message::CloseTabMenu)
+            } else {
+                Task::none()
+            };
+        }
+        if let Some(draft) = &self.directory_draft {
+            return match key {
+                Key::Named(Named::Escape) if modifiers.is_empty() && !draft.saving() => {
+                    Task::done(Message::CloseDirectoryEditor)
+                }
+                Key::Named(Named::Tab)
+                    if (modifiers - keyboard::Modifiers::SHIFT).is_empty() && !draft.saving() =>
+                {
+                    operation::is_focused(DIRECTORY_NAME).then(|focused| {
+                        operation::focus(if focused {
+                            DIRECTORY_PERMISSIONS
+                        } else {
+                            DIRECTORY_NAME
+                        })
+                    })
+                }
+                _ => Task::none(),
+            };
+        }
+        if self.file_menu.is_some() || self.file_task.is_some() {
+            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
+                if self.file_menu.is_some() {
+                    Task::done(Message::CloseFileMenu)
+                } else {
+                    Task::done(Message::CloseFileTask)
+                }
+            } else {
+                Task::none()
+            };
+        }
+        if self.tree_menu.is_some() || self.management.is_some() {
+            return if key == Key::Named(Named::Escape) {
+                Task::done(if self.management.is_some() {
+                    Message::CloseManagement
+                } else {
+                    Message::CloseTreeMenu
+                })
+            } else {
+                Task::none()
+            };
+        }
+        if self.editor.is_some() || self.group_draft.is_some() {
+            return match key {
+                Key::Named(Named::Escape) if modifiers.is_empty() => {
+                    Task::done(Message::CloseEditor)
+                }
+                Key::Named(Named::Tab) if (modifiers - keyboard::Modifiers::SHIFT).is_empty() => {
+                    if let Some(draft) = &self.editor {
+                        focus_connection_field(
+                            modifiers.shift(),
+                            draft.auth == AuthChoice::PrivateKey,
+                        )
+                    } else {
+                        operation::focus(GROUP_NAME)
+                    }
+                }
+                _ => Task::none(),
+            };
+        }
+        let Some(id) = self.active.filter(|_| self.terminal_focused) else {
+            return if key == Key::Named(Named::Tab) && modifiers.shift() {
+                operation::focus_previous()
+            } else if key == Key::Named(Named::Tab) {
+                operation::focus_next()
+            } else {
+                Task::none()
+            };
+        };
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return Task::none();
+        };
+        let clipboard_shortcut = modifiers.control() && !modifiers.alt() && !modifiers.logo();
+        if clipboard_shortcut
+            && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("c"))
+            && let Some(value) = session
+                .screen
+                .as_ref()
+                .and_then(|screen| screen.selected_text())
+        {
+            return iced::clipboard::write(value);
+        }
+        let Some(tab) = session.terminal_id().filter(|_| session.is_connected()) else {
+            return Task::none();
+        };
+        let Some(screen) = &session.screen else {
+            return Task::none();
+        };
+        if clipboard_shortcut
+            && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("v"))
+        {
+            session.cancel_terminal_paste();
+            let fallback = !modifiers.shift();
+            return iced::clipboard::read().map(move |value| Message::PasteTerminal {
+                session: id,
+                tab,
+                value,
+                fallback,
+            });
+        }
+        if modifiers.shift() {
+            match key {
+                Key::Named(Named::PageUp) => {
+                    screen.scroll(Scroll::PageUp);
+                    return Task::none();
+                }
+                Key::Named(Named::PageDown) => {
+                    screen.scroll(Scroll::PageDown);
+                    return Task::none();
+                }
+                _ => {}
+            }
+        }
+        let application_cursor = screen.modes().contains(TermMode::APP_CURSOR);
+        if let Some(bytes) = terminal_key(key, modifiers, text, application_cursor) {
+            session.send_user_input(terminal::Input::Bytes(bytes));
+        }
+        Task::none()
+    }
+}
+
+fn terminal_key(
+    key: Key<&str>,
+    modifiers: keyboard::Modifiers,
+    text: Option<&str>,
+    application_cursor: bool,
+) -> Option<Vec<u8>> {
+    use Named::*;
+    if modifiers.logo() {
+        return None;
+    }
+    let mut bytes = match key {
+        Key::Named(key) => match key {
+            Enter => b"\r".to_vec(),
+            Escape => b"\x1b".to_vec(),
+            Backspace => b"\x7f".to_vec(),
+            Space if modifiers.control() && !modifiers.alt() => vec![0],
+            Space => b" ".to_vec(),
+            Tab if modifiers.shift() => b"\x1b[Z".to_vec(),
+            Tab => b"\t".to_vec(),
+            ArrowUp | ArrowDown | ArrowRight | ArrowLeft | Home | End => {
+                let direction = match key {
+                    ArrowUp => b'A',
+                    ArrowDown => b'B',
+                    ArrowRight => b'C',
+                    ArrowLeft => b'D',
+                    Home => b'H',
+                    End => b'F',
+                    _ => unreachable!(),
+                };
+                let prefix = if application_cursor { b'O' } else { b'[' };
+                vec![0x1b, prefix, direction]
+            }
+            Delete => b"\x1b[3~".to_vec(),
+            Insert => b"\x1b[2~".to_vec(),
+            PageUp => b"\x1b[5~".to_vec(),
+            PageDown => b"\x1b[6~".to_vec(),
+            F1 => b"\x1bOP".to_vec(),
+            F2 => b"\x1bOQ".to_vec(),
+            F3 => b"\x1bOR".to_vec(),
+            F4 => b"\x1bOS".to_vec(),
+            F5 => b"\x1b[15~".to_vec(),
+            F6 => b"\x1b[17~".to_vec(),
+            F7 => b"\x1b[18~".to_vec(),
+            F8 => b"\x1b[19~".to_vec(),
+            F9 => b"\x1b[20~".to_vec(),
+            F10 => b"\x1b[21~".to_vec(),
+            F11 => b"\x1b[23~".to_vec(),
+            F12 => b"\x1b[24~".to_vec(),
+            _ => return None,
+        },
+        Key::Character(value) if modifiers.control() && !modifiers.alt() => {
+            let [byte] = value.as_bytes() else {
+                return None;
+            };
+            let control = match byte.to_ascii_uppercase() {
+                b'@'..=b'_' => byte.to_ascii_uppercase() & 0x1f,
+                b' ' => 0,
+                b'?' => 0x7f,
+                _ => return None,
+            };
+            vec![control]
+        }
+        Key::Character(value) => text.unwrap_or(value).as_bytes().to_vec(),
+        _ => return None,
+    };
+    if modifiers.alt() && !modifiers.control() {
+        bytes.insert(0, 0x1b);
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}

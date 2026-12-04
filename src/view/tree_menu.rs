@@ -1,0 +1,257 @@
+use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer, widget::Tree};
+use iced::widget::{Column, button, container, mouse_area, opaque, responsive, row, space, stack};
+use iced::{
+    Alignment, Color, Element, Event, Length, Padding, Point, Rectangle, Renderer, Shadow, Size,
+    Theme, Vector, border, keyboard, mouse,
+};
+
+use crate::Message;
+use crate::icons::Icon;
+use crate::model::{FileAction, TabAction, TabMenu, TreeAction, TreeMenu, TreeTarget};
+use crate::style::{Colors, interface_text, quiet, surface};
+
+const WIDTH: u32 = 184;
+const ROW_HEIGHT: u32 = 30;
+const PANEL_PADDING: f32 = 5.0;
+const EDGE: f32 = 5.0;
+
+pub(super) struct MenuItem {
+    pub icon: Icon,
+    pub label: &'static str,
+    pub action: Option<Message>,
+    pub danger: bool,
+}
+
+pub(super) fn menu(menu: TreeMenu, colors: &'static Colors) -> Element<'static, Message> {
+    let items: &'static [(Icon, &str, TreeAction)] = match menu.target {
+        TreeTarget::Group(_) => &[
+            (Icon::Edit, "Edit", TreeAction::Edit),
+            (Icon::FolderPlus, "New group", TreeAction::NewGroup),
+            (
+                Icon::ServerPlus,
+                "New connection",
+                TreeAction::NewConnection,
+            ),
+            (Icon::Move, "Move to…", TreeAction::Move),
+            (Icon::Trash, "Delete…", TreeAction::Delete),
+        ],
+        TreeTarget::Connection(_) => &[
+            (Icon::Edit, "Edit", TreeAction::Edit),
+            (Icon::Move, "Move to…", TreeAction::Move),
+            (Icon::Trash, "Delete…", TreeAction::Delete),
+        ],
+    };
+    context_menu(
+        menu.position,
+        items
+            .iter()
+            .map(|&(icon, label, action)| MenuItem {
+                icon,
+                label,
+                action: Some(Message::RunTreeAction(action)),
+                danger: matches!(action, TreeAction::Delete),
+            })
+            .collect(),
+        Message::CloseTreeMenu,
+        WIDTH,
+        colors,
+    )
+}
+
+pub(super) fn tab_menu(
+    menu: TabMenu,
+    tabs: &[usize],
+    colors: &'static Colors,
+) -> Element<'static, Message> {
+    let index = tabs.iter().position(|&tab| tab == menu.tab);
+    let actions = [
+        (
+            Icon::Restore,
+            "Duplicate",
+            TabAction::Duplicate,
+            index.is_some(),
+        ),
+        (Icon::Close, "Close", TabAction::Close, index.is_some()),
+        (
+            Icon::CloseOthers,
+            "Close other tabs",
+            TabAction::CloseOthers,
+            tabs.len() > 1,
+        ),
+        (
+            Icon::CloseRight,
+            "Close tabs to the right",
+            TabAction::CloseRight,
+            index.is_some_and(|index| index + 1 < tabs.len()),
+        ),
+        (
+            Icon::CloseLeft,
+            "Close tabs to the left",
+            TabAction::CloseLeft,
+            index.is_some_and(|index| index > 0),
+        ),
+    ];
+    context_menu(
+        menu.position,
+        actions
+            .into_iter()
+            .map(|(icon, label, action, enabled)| MenuItem {
+                icon,
+                label,
+                action: enabled.then_some(Message::RunTabAction(action)),
+                danger: false,
+            })
+            .collect(),
+        Message::CloseTabMenu,
+        218,
+        colors,
+    )
+}
+
+pub(super) fn context_menu(
+    position: Point,
+    items: Vec<MenuItem>,
+    close: Message,
+    width: u32,
+    colors: &'static Colors,
+) -> Element<'static, Message> {
+    responsive(move |size| {
+        let mut actions = Column::new().width(Length::Fill);
+        for item in &items {
+            let (label_color, icon_color) = if item.action.is_none() {
+                (colors.secondary, colors.secondary)
+            } else if item.danger {
+                (colors.error, colors.error)
+            } else {
+                (colors.ink, colors.tool)
+            };
+            let content = row![
+                item.icon.draw(icon_color).width(16).height(16),
+                interface_text(item.label).color(label_color),
+            ]
+            .spacing(8)
+            .height(Length::Fill)
+            .align_y(Alignment::Center);
+            actions = actions.push(
+                button(content)
+                    .width(Length::Fill)
+                    .height(ROW_HEIGHT)
+                    .padding([5, 9])
+                    .style(quiet)
+                    .on_press_maybe(item.action.clone()),
+            );
+        }
+        let panel = container(actions)
+            .width(width)
+            .padding(PANEL_PADDING)
+            .style(move |_| container::Style {
+                border: border::rounded(7).width(1).color(colors.rule),
+                shadow: Shadow {
+                    color: Color::BLACK.scale_alpha(0.24),
+                    offset: Vector::new(0.0, 4.0),
+                    blur_radius: 12.0,
+                },
+                ..surface(colors.panel)
+            });
+
+        let height = items.len() as f32 * ROW_HEIGHT as f32 + PANEL_PADDING * 2.0;
+        let x = position
+            .x
+            .clamp(EDGE, (size.width - width as f32 - EDGE).max(EDGE));
+        let y = if position.y + height > size.height - EDGE {
+            (position.y - height).max(EDGE)
+        } else {
+            position.y.max(EDGE)
+        };
+
+        let close_on_scroll = close.clone();
+        let dismiss = mouse_area(space().width(Length::Fill).height(Length::Fill))
+            .on_press(close.clone())
+            .on_right_press(close.clone())
+            .on_scroll(move |_| close_on_scroll.clone());
+        let positioned = container(opaque(panel))
+            .align_x(Alignment::Start)
+            .padding(Padding::default().left(x).top(y));
+        stack![dismiss, positioned].into()
+    })
+    .into()
+}
+
+pub(super) fn click_position() -> Element<'static, Message> {
+    Element::new(ClickPosition)
+}
+
+struct ClickPosition;
+
+impl Widget<Message, Theme, Renderer> for ClickPosition {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(Length::Fill, Length::Fill, Size::ZERO))
+    }
+
+    fn update(
+        &mut self,
+        _tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        // Record window coordinates before the sidebar scrollable translates its cursor.
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+        ) && let Some(position) = cursor.position_over(layout.bounds())
+        {
+            shell.publish(Message::TreeClickPosition(position));
+        }
+        match event {
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                shell.publish(Message::Files(FileAction::ModifiersChanged(*modifiers)));
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(iced::touch::Event::FingerPressed { .. }) => {
+                // This layer runs before file rows, so a row press can select it again.
+                shell.publish(Message::Files(FileAction::ClearSelection));
+            }
+            Event::Window(iced::window::Event::Unfocused) => {
+                shell.publish(Message::Files(FileAction::ModifiersChanged(
+                    keyboard::Modifiers::empty(),
+                )));
+                shell.publish(Message::Files(FileAction::EndSelection));
+            }
+            Event::Mouse(
+                mouse::Event::ButtonReleased(mouse::Button::Left) | mouse::Event::CursorLeft,
+            )
+            | Event::Touch(
+                iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. },
+            ) => {
+                shell.publish(Message::Files(FileAction::EndSelection));
+            }
+            _ => {}
+        }
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        _renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+    }
+}

@@ -1,0 +1,627 @@
+use std::borrow::Cow;
+
+use chrono::{DateTime, Local};
+use iced::widget::{
+    Row, button, column, container, keyed_column, mouse_area, responsive, row, space, stack, text,
+};
+use iced::{Alignment, Element, Length, Size};
+use uuid::Uuid;
+
+use super::resize::{COLUMN_GAP, ResizeEdge, ResizeTarget};
+use super::{control, horizontal_rule, pane_scroll, tree_menu};
+use crate::Message;
+use crate::files::{self, Entry, EntryLabels, Kind, Listing, ROOT};
+use crate::icons::Icon;
+use crate::model::{
+    FileAction, FileColumns, FileCommand, FileMenu, FileMenuAction, FileSelection, Session,
+    SessionStatus, Workspace,
+};
+use crate::style::{Colors, accent, interface_text, quiet, selected, surface};
+
+const HEADER_HEIGHT: u32 = 32;
+const FOOTER_HEIGHT: u32 = 30;
+const ROW_HEIGHT: u32 = 24;
+const TABLE_HEADER_HEIGHT: u32 = 24;
+const ROW_PADDING: [u16; 2] = [0, 14];
+const COLUMNS: [(&str, Alignment); 6] = [
+    ("Name", Alignment::Start),
+    ("Modified", Alignment::Start),
+    ("Type", Alignment::Start),
+    ("Size", Alignment::Start),
+    ("Permissions", Alignment::Start),
+    ("Owner", Alignment::Start),
+];
+const MIN_WORKSPACE_HEIGHT: f32 = 112.0;
+
+pub(super) fn context_menu(menu: &FileMenu, colors: &'static Colors) -> Element<'static, Message> {
+    use FileMenuAction::{Copy, Run};
+    let actions = [
+        (Icon::Trash, "Delete…", Run(FileCommand::Delete)),
+        (Icon::Edit, "Rename…", Run(FileCommand::Rename)),
+        (Icon::Move, "Move to…", Run(FileCommand::Move)),
+        (Icon::Download, "Download…", Run(FileCommand::Download)),
+        (Icon::Upload, "Upload…", Run(FileCommand::Upload)),
+        (
+            Icon::Copy,
+            "Copy name",
+            Copy {
+                path: false,
+                terminal: false,
+            },
+        ),
+        (
+            Icon::Terminal,
+            "Copy name to terminal",
+            Copy {
+                path: false,
+                terminal: true,
+            },
+        ),
+        (
+            Icon::Link,
+            "Copy path",
+            Copy {
+                path: true,
+                terminal: false,
+            },
+        ),
+        (
+            Icon::Terminal,
+            "Copy path to terminal",
+            Copy {
+                path: true,
+                terminal: true,
+            },
+        ),
+    ];
+    tree_menu::context_menu(
+        menu.position,
+        actions
+            .into_iter()
+            .filter(|(_, _, action)| match action {
+                Run(FileCommand::Rename) => !menu.is_multiple(),
+                Run(FileCommand::Upload) => menu.can_upload(),
+                _ => true,
+            })
+            .map(|(icon, label, action)| tree_menu::MenuItem {
+                icon,
+                label,
+                action: Some(Message::RunFileMenuAction(action)),
+                danger: matches!(action, Run(FileCommand::Delete)),
+            })
+            .collect(),
+        Message::CloseFileMenu,
+        218,
+        colors,
+    )
+}
+
+pub(super) fn height_limit(height: f32) -> f32 {
+    // Include the top border and both separators around the file list.
+    let controls_height = HEADER_HEIGHT + FOOTER_HEIGHT + 3;
+    height - controls_height as f32 - MIN_WORKSPACE_HEIGHT
+}
+
+pub(super) fn panel(state: &Workspace) -> Element<'_, Message> {
+    let colors = state.appearance.colors();
+    let session = state.active.and_then(|id| state.sessions.get(&id));
+    let height = state.files_height.current();
+    let bar = column![
+        horizontal_rule(colors.rule),
+        header(
+            session,
+            state.files_expanded,
+            state.can_open_directory_editor(),
+            colors
+        )
+    ];
+    let bar: Element<'static, Message> = if state.files_expanded {
+        stack![
+            bar,
+            Element::new(ResizeEdge {
+                target: ResizeTarget::Height(height),
+                colors,
+            })
+        ]
+        .into()
+    } else {
+        bar.into()
+    };
+    let mut content = column![bar];
+    if state.files_expanded {
+        let columns = &state.file_columns;
+        content = content
+            .push(horizontal_rule(colors.rule))
+            .push(
+                container(responsive(move |size| body(session, size, columns, colors)))
+                    .width(Length::Fill)
+                    .height(height)
+                    .clip(true)
+                    .style(move |_| surface(colors.sidebar)),
+            )
+            .push(horizontal_rule(colors.rule))
+            .push(footer(
+                session,
+                session
+                    .and_then(Session::ssh_profile)
+                    .is_some_and(|profile| {
+                        state.profiles[profile].connection.follow_terminal_directory
+                    }),
+                colors,
+            ));
+    }
+    let panel = container(content)
+        .width(Length::Fill)
+        .style(move |_| surface(colors.panel));
+    #[cfg(windows)]
+    let panel = stack![panel, state.file_drop.track(state.file_drop_target())];
+    panel.into()
+}
+
+fn header(
+    session: Option<&Session>,
+    expanded: bool,
+    can_create: bool,
+    colors: &'static Colors,
+) -> Element<'static, Message> {
+    let path = session
+        .and_then(|session| session.files.listing.as_ref())
+        .map_or(ROOT, |(_, listing)| listing.path.as_slice());
+    let path_label = label(files::path_label(path), colors.ink);
+    let toggle = Message::Files(FileAction::TogglePanel);
+    if !expanded {
+        let arrow = container(Icon::Right.draw(colors.tool))
+            .center_x(24)
+            .center_y(24);
+        let bar = row![arrow, path_label]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        return button(bar)
+            .width(Length::Fill)
+            .height(HEADER_HEIGHT)
+            .padding([0, 10])
+            .style(quiet)
+            .on_press(toggle)
+            .into();
+    }
+
+    let arrow = control(
+        Icon::Down,
+        colors.tool,
+        24,
+        24,
+        toggle.clone(),
+        "Collapse files",
+        quiet,
+    );
+    let create = control(
+        Icon::Plus,
+        if can_create {
+            colors.tool
+        } else {
+            colors.offline
+        },
+        28,
+        24,
+        can_create.then_some(Message::OpenDirectoryEditor),
+        "New folder",
+        quiet,
+    );
+    let mut bar = row![arrow, path_label, create];
+    if path != ROOT {
+        bar = bar
+            .push(
+                button(interface_text("/"))
+                    .padding([2, 6])
+                    .style(quiet)
+                    .on_press(Message::Files(FileAction::Root)),
+            )
+            .push(control(
+                Icon::Up,
+                colors.tool,
+                26,
+                24,
+                Message::Files(FileAction::Parent),
+                "Parent directory",
+                quiet,
+            ));
+    }
+    bar.push(control(
+        Icon::Minimize,
+        colors.tool,
+        32,
+        24,
+        toggle,
+        "Collapse files",
+        quiet,
+    ))
+    .spacing(8)
+    .padding([0, 10])
+    .height(HEADER_HEIGHT)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn footer(
+    session: Option<&Session>,
+    follow: bool,
+    colors: &'static Colors,
+) -> Element<'static, Message> {
+    let mut bar = row![].spacing(8).padding([0, 10]).height(FOOTER_HEIGHT);
+    if let Some(session) = session {
+        let browser = &session.files;
+        let (status, color) = if let Some(error) = &browser.follow_error {
+            (error.clone(), colors.error)
+        } else if let Some(failure) = &browser.failure {
+            (
+                format!("{} · {}", files::path_label(&failure.path), failure.message),
+                colors.error,
+            )
+        } else if let Some(pending) = &browser.pending {
+            (
+                format!("Loading {}…", files::path_label(&pending.path)),
+                colors.secondary,
+            )
+        } else if session.is_connected() && follow && !browser.has_shell_path() {
+            (
+                "Waiting for the shell to report its directory".into(),
+                colors.secondary,
+            )
+        } else if let Some(notice) = &browser.notice {
+            (notice.clone(), colors.secondary)
+        } else {
+            (String::new(), colors.secondary)
+        };
+        bar = bar.push(label(status, color));
+        if browser.failure.is_some() {
+            bar = bar.push(
+                button(interface_text("Retry"))
+                    .padding([2, 7])
+                    .style(accent)
+                    .on_press(Message::Files(FileAction::Retry)),
+            );
+        }
+        bar = bar.push(control(
+            Icon::Locate,
+            if follow { colors.accent } else { colors.tool },
+            32,
+            24,
+            Message::Files(FileAction::ToggleFollow),
+            if follow {
+                "Stop following terminal directory"
+            } else {
+                "Follow terminal directory"
+            },
+            if follow { selected } else { quiet },
+        ));
+    } else {
+        bar = bar.push(space().width(Length::Fill)).push(
+            button(
+                container(Icon::Locate.draw(colors.offline))
+                    .center_x(32)
+                    .center_y(24),
+            )
+            .padding(0)
+            .style(quiet),
+        );
+    }
+    bar.align_y(Alignment::Center).into()
+}
+
+fn body<'a>(
+    session: Option<&'a Session>,
+    size: Size,
+    columns: &FileColumns,
+    colors: &'static Colors,
+) -> Element<'a, Message> {
+    let available =
+        (size.width - 2.0 * f32::from(ROW_PADDING[1]) - COLUMN_GAP * (COLUMNS.len() - 1) as f32)
+            .max(0.0);
+    let widths = columns.widths(available);
+    column![
+        container(table_header(widths, available, colors))
+            .width(Length::Fill)
+            .height(TABLE_HEADER_HEIGHT)
+            .padding(ROW_PADDING)
+            .style(move |_| surface(colors.panel)),
+        directory_body(
+            session,
+            size.height - TABLE_HEADER_HEIGHT as f32,
+            widths,
+            colors
+        ),
+    ]
+    .height(Length::Fill)
+    .into()
+}
+
+fn table_header(
+    widths: [f32; 6],
+    available: f32,
+    colors: &'static Colors,
+) -> Row<'static, Message> {
+    let mut headings = row![].align_y(Alignment::Center).height(Length::Fill);
+    for (index, (title, alignment)) in COLUMNS.into_iter().enumerate() {
+        if index > 0 {
+            headings = headings.push(Element::new(ResizeEdge {
+                target: ResizeTarget::Column {
+                    index: index - 1,
+                    width: widths[index - 1],
+                    available,
+                },
+                colors,
+            }));
+        }
+        headings = headings.push(table_cell(
+            title,
+            widths[index],
+            alignment,
+            colors.secondary,
+        ));
+    }
+    headings
+}
+
+fn directory_body<'a>(
+    session: Option<&'a Session>,
+    height: f32,
+    widths: [f32; 6],
+    colors: &'static Colors,
+) -> Element<'a, Message> {
+    let hint = match session {
+        Some(session) if session.is_connected() => {
+            if let Some((id, listing)) = &session.files.listing {
+                if !listing.entries.is_empty() {
+                    return directory(
+                        *id,
+                        listing,
+                        session.files.first_row,
+                        session.files.selection.as_ref(),
+                        height,
+                        widths,
+                        colors,
+                    );
+                }
+                "This directory is empty"
+            } else {
+                ""
+            }
+        }
+        Some(session) if matches!(session.status, SessionStatus::Connecting) => {
+            "Waiting for the SSH connection…"
+        }
+        _ => "Connect to a server to browse remote files",
+    };
+    container(text(hint).size(12).color(colors.secondary))
+        .padding([10, 14])
+        .into()
+}
+
+fn directory<'a>(
+    id: Uuid,
+    listing: &'a Listing,
+    first_row: usize,
+    selection: Option<&FileSelection>,
+    height: f32,
+    widths: [f32; 6],
+    colors: &'static Colors,
+) -> Element<'a, Message> {
+    let count = listing.entries.len();
+    let row_height = ROW_HEIGHT as f32;
+    let content_height = count as f32 * row_height;
+    let max_offset = (content_height - height).max(0.0);
+    let first = first_row.min((max_offset / row_height) as usize);
+    let end = (first + (height / row_height).ceil() as usize + 1).min(count);
+    let mut entries = keyed_column![];
+    for index in first..end {
+        let entry = &listing.entries[index];
+        let select = |dragging| {
+            Message::Files(FileAction::Select {
+                listing: id,
+                entry: index,
+                dragging,
+            })
+        };
+        let item = container(file_row(entry, widths, colors))
+            .width(Length::Fill)
+            .height(ROW_HEIGHT)
+            .padding(ROW_PADDING);
+        let extend = Message::Files(FileAction::ExtendSelection {
+            listing: id,
+            entry: index,
+        });
+        let item = mouse_area(item)
+            .on_press(select(true))
+            .on_enter(extend.clone());
+        let item = if selection
+            .and_then(|selection| selection.drag_end)
+            .is_some_and(|end| end != index)
+        {
+            item.on_move(move |_| extend.clone())
+        } else {
+            item
+        };
+        let item = if entry.kind.can_open() {
+            item.on_double_click(Message::Files(FileAction::Open {
+                listing: id,
+                entry: index,
+            }))
+        } else {
+            item
+        };
+        let row = button(item)
+            .width(Length::Fill)
+            .height(ROW_HEIGHT)
+            .padding(0)
+            .style(
+                if selection.is_some_and(|selection| selection.contains(index)) {
+                    selected
+                } else {
+                    quiet
+                },
+            )
+            .on_press(select(false));
+        entries = entries.push(
+            index,
+            mouse_area(row).on_right_press(Message::OpenFileMenu {
+                listing: id,
+                entry: index,
+            }),
+        );
+    }
+    // Keep the stateless spacers outside the keyed rows. Iced 0.14 can reuse
+    // the trailing child's state as the visible range grows.
+    let blank_height = height - content_height;
+    let mut entries = column![
+        space().height(first as f32 * ROW_HEIGHT as f32),
+        entries,
+        space().height((count - end) as f32 * ROW_HEIGHT as f32),
+    ];
+    if blank_height > 0.0 {
+        entries = entries.push(
+            mouse_area(space().width(Length::Fill).height(blank_height))
+                .on_press(Message::Files(FileAction::Select {
+                    listing: id,
+                    entry: count,
+                    dragging: true,
+                }))
+                .on_enter(Message::Files(FileAction::ExtendSelection {
+                    listing: id,
+                    entry: count,
+                })),
+        );
+    }
+    let list = pane_scroll(entries).on_scroll(move |viewport| {
+        Message::Files(FileAction::Scroll {
+            listing: id,
+            first_row: (viewport.absolute_offset().y / ROW_HEIGHT as f32) as usize,
+        })
+    });
+    keyed_column![(id, list)].height(Length::Fill).into()
+}
+
+fn file_row<'a>(entry: &'a Entry, widths: [f32; 6], colors: &'static Colors) -> Row<'a, Message> {
+    let (icon, kind) = match entry.kind {
+        Kind::Directory => (Icon::Folder, "Directory"),
+        Kind::Link => (Icon::Link, "Symlink"),
+        Kind::File => (Icon::File, "File"),
+        Kind::BlockDevice => (Icon::File, "Block device"),
+        Kind::CharacterDevice => (Icon::File, "Char device"),
+        Kind::Pipe => (Icon::File, "FIFO"),
+        Kind::Socket => (Icon::File, "Socket"),
+        Kind::Unknown => (Icon::File, "—"),
+    };
+    let icon_color = if entry.kind.can_open() {
+        colors.accent
+    } else {
+        colors.tool
+    };
+    let metadata = &entry.metadata;
+    let labels = entry.labels.get_or_init(|| {
+        Box::new(EntryLabels {
+            name: files::path_label(&entry.name),
+            modified: metadata
+                .modified
+                .and_then(|seconds| DateTime::from_timestamp(i64::from(seconds), 0))
+                .map(|time| {
+                    time.with_timezone(&Local)
+                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_string()
+                }),
+            size: metadata.size.map(size_label),
+            permissions: metadata.mode.map(permissions_label),
+        })
+    });
+    let name = row![
+        icon.draw(icon_color).width(14).height(14),
+        label(labels.name.as_str(), colors.ink),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(8);
+    let details = [
+        labels.modified.as_deref().unwrap_or("—"),
+        kind,
+        labels.size.as_deref().unwrap_or("—"),
+        labels.permissions.as_deref().unwrap_or("—"),
+        metadata.owner.as_deref().unwrap_or("—"),
+    ];
+    let mut cells = row![container(name).width(widths[0]).clip(true)]
+        .spacing(COLUMN_GAP)
+        .align_y(Alignment::Center)
+        .height(Length::Fill);
+    for (index, value) in details.into_iter().enumerate() {
+        let index = index + 1;
+        cells = cells.push(table_cell(
+            value,
+            widths[index],
+            COLUMNS[index].1,
+            colors.secondary,
+        ));
+    }
+    cells
+}
+
+fn table_cell(
+    value: &str,
+    width: f32,
+    alignment: Alignment,
+    color: iced::Color,
+) -> Element<'_, Message> {
+    container(
+        text(value)
+            .size(12)
+            .color(color)
+            .width(Length::Fill)
+            .align_x(alignment)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(width)
+    .clip(true)
+    .into()
+}
+
+pub(super) fn size_label(bytes: u64) -> String {
+    let mut size = bytes as f64;
+    let mut unit = "B";
+    for next in ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] {
+        if size < 1024.0 {
+            break;
+        }
+        size /= 1024.0;
+        unit = next;
+    }
+    if unit == "B" {
+        format!("{bytes} B")
+    } else {
+        format!("{size:.1} {unit}")
+    }
+}
+
+pub(super) fn permissions_label(mode: u32) -> String {
+    let mut permission = String::with_capacity(9);
+    for (shift, special, marker) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')] {
+        let bits = mode >> shift;
+        permission.push(if bits & 4 != 0 { 'r' } else { '-' });
+        permission.push(if bits & 2 != 0 { 'w' } else { '-' });
+        permission.push(match (bits & 1 != 0, mode & special != 0) {
+            (true, true) => marker,
+            (false, true) => marker.to_ascii_uppercase(),
+            (true, false) => 'x',
+            (false, false) => '-',
+        });
+    }
+    permission
+}
+
+fn label<'a>(value: impl Into<Cow<'a, str>>, color: iced::Color) -> Element<'a, Message> {
+    let value: Cow<'a, str> = value.into();
+    container(
+        text(value)
+            .size(12)
+            .color(color)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Length::Fill)
+    .clip(true)
+    .into()
+}
