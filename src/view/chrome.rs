@@ -133,27 +133,45 @@ fn title_bar(
         Appearance::Light => (Icon::Moon, "Switch to dark theme"),
         Appearance::Dark => (Icon::Sun, "Switch to light theme"),
     };
-    row![
-        create_actions,
-        drag_space,
-        control(
+    let title = row![create_actions, drag_space];
+    #[cfg(windows)]
+    let title = title.push(control(
+        Icon::Update,
+        colors.tool,
+        42,
+        36,
+        Message::CheckUpdate,
+        "Check for updates",
+        quiet,
+    ));
+    title
+        .push(control(
             theme_icon,
             colors.tool,
             42,
             36,
             Message::ToggleAppearance,
             theme_label,
-            quiet
-        ),
-        action(Icon::Minimize, 46, WindowAction::Minimize, "Minimize"),
-        action(size_icon, 44, WindowAction::MaximizeOrRestore, size_label,),
-        action(Icon::Close, 42, WindowAction::Close, "Close window"),
-        space().width(4),
-    ]
-    .padding(Padding::default().left(12))
-    .align_y(Alignment::Center)
-    .height(40)
-    .into()
+            quiet,
+        ))
+        .push(action(
+            Icon::Minimize,
+            46,
+            WindowAction::Minimize,
+            "Minimize",
+        ))
+        .push(action(
+            size_icon,
+            44,
+            WindowAction::MaximizeOrRestore,
+            size_label,
+        ))
+        .push(action(Icon::Close, 42, WindowAction::Close, "Close window"))
+        .push(space().width(4))
+        .padding(Padding::default().left(12))
+        .align_y(Alignment::Center)
+        .height(40)
+        .into()
 }
 
 fn status_bar(
