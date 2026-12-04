@@ -1,0 +1,29 @@
+name: Build Windows executable
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows release build
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - name: Build executable
+        run: cargo +stable-x86_64-pc-windows-msvc build --locked --release
+      - name: Upload executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: RsTerminal-Windows-x64
+          path: target/release/rs-terminal.exe
+          if-no-files-found: error
