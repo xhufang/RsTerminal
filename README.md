@@ -1,30 +1,43 @@
 # RsTerminal
 
-RsTerminal 是一款使用 Rust 开发的桌面终端，面向 Windows 日常运维，在同一个窗口管理 SSH 会话和 SFTP 文件。
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-![RsTerminal 演示界面，包含连接树、SSH 终端和远端文件列表](design/RsTerminal-Demo.png)
+RsTerminal is a desktop terminal built with Rust that brings SSH sessions and SFTP file management together in a single window, alongside local PowerShell and Command Prompt tabs. It currently supports Windows desktop only.
 
-图中使用演示数据。
+![RsTerminal interface with the connection tree, an SSH terminal, and the remote file browser](design/RsTerminal-Demo.png)
 
-## 主要功能
+The screenshot shows demo data.
 
-- SSH 支持密码和私钥认证、主机指纹校验、连接分组和多标签会话。
-- 终端支持 ANSI 颜色、日志高亮、鼠标选中复制和多行粘贴确认，每个会话可回滚最近 20,000 条逻辑行。
-- SFTP 支持浏览目录、上传下载、重命名、移动和删除文件。
-- 支持 Windows 本地 PowerShell 和命令提示符。
+## Features
 
-## 快速开始
+### Connections
 
-安装 Rust 稳定版的 Windows MSVC 工具链和 Visual Studio C++ Build Tools。 [Rust 安装指南](https://rust-lang.org/install)
+- Organize hosts in nested groups, with a sidebar that searches by name or IP and filters by connected or disconnected state.
+- Authenticate with a password or a private key. Optionally store passwords in Windows Credential Manager instead of plain config files.
+- Verify the server's host key on first connection and detect key changes afterwards.
+- Open several tabs in one window, each with its own terminal and file browser. Tabs can be duplicated, closed, or closed in bulk from the tab context menu.
 
-在项目目录启动应用。
+### Terminal
 
-```powershell
-cargo run
-```
+- Full ANSI color support with a built-in JetBrains Mono font and light or dark themes.
+- Syntax highlighting for shell prompts, paths, `ls -l` listings, and common log output such as timestamps, log levels, HTTP status codes, durations, and IP addresses.
+- Long command output can be collapsed per command, and logical line numbers run down the left side of the grid.
+- Mouse selection and copy, plus a multi-line paste confirmation that lets you paste as a block or run the lines one by one, waiting for each shell prompt.
+- Each session keeps up to 20,000 logical lines of scrollback.
 
-点击 **New connection**，填写主机、端口和用户名，选择密码或私钥认证。首次连接时核对服务器指纹。
+### Files
 
-## 许可证
+- Browse remote directories over SFTP with name, modified time, type, size, permissions, and owner columns. Directories are listed first.
+- Upload and download files and folders, including nested directory trees, with progress and the ability to cancel.
+- Create folders (with octal permissions), rename, move, and delete items. Right-click to copy a name or path, either to the clipboard or straight into the terminal.
+- Drag and drop files from Explorer into the file browser to upload them.
+- The file browser can follow the terminal's current directory automatically.
 
-项目采用 [Apache License 2.0](LICENSE)。内置的 JetBrains Mono 字体遵循 [SIL Open Font License 1.1](src/assets/JetBrainsMono-OFL.txt)。
+### Local shells
+
+- Open local PowerShell and Command Prompt tabs next to SSH sessions.
+- Launch elevated (administrator) PowerShell and Command Prompt tabs through a UAC prompt without running the whole application as administrator.
+
+## License
+
+This project is licensed under the [Apache License 2.0](LICENSE). The bundled JetBrains Mono font is licensed under the [SIL Open Font License 1.1](src/assets/JetBrainsMono-OFL.txt).
