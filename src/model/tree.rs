@@ -108,6 +108,7 @@ impl Workspace {
             && self.file_menu.is_none()
             && self.tab_menu.is_none()
             && self.file_task.is_none()
+            && self.remote_editor.is_none()
             && self.management.is_none()
             && self.trust.is_empty()
     }

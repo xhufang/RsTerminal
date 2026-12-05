@@ -6,7 +6,7 @@ use iced::advanced::{
 use iced::{Event, Length, Point, Rectangle, Renderer, Size, Theme, mouse, window};
 
 use crate::Message;
-use crate::model::FileAction;
+use crate::model::{FileAction, RemoteEditorAction};
 use crate::style::Colors;
 
 const RESIZE_EDGE_HEIGHT: u32 = 6;
@@ -16,6 +16,11 @@ pub(super) const COLUMN_GAP: f32 = 10.0;
 pub(super) enum ResizeTarget {
     Height(f32),
     Sidebar(f32),
+    Editor {
+        edge: EditorEdge,
+        bounds: Rectangle,
+        area: Rectangle,
+    },
     Column {
         index: usize,
         width: f32,
@@ -23,19 +28,74 @@ pub(super) enum ResizeTarget {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum EditorEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl EditorEdge {
+    fn vertical_drag(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+
+    fn boundary(self, bounds: Rectangle) -> f32 {
+        match self {
+            Self::Top => bounds.y,
+            Self::Bottom => bounds.y + bounds.height,
+            Self::Left => bounds.x,
+            Self::Right => bounds.x + bounds.width,
+        }
+    }
+
+    fn resize(self, mut bounds: Rectangle, area: Rectangle, boundary: f32) -> Rectangle {
+        let right = bounds.x + bounds.width;
+        let bottom = bounds.y + bounds.height;
+        let area_right = area.x + area.width;
+        let area_bottom = area.y + area.height;
+        let min_width = area.width.min(340.0);
+        let min_height = area.height.min(250.0);
+
+        match self {
+            Self::Top => {
+                bounds.y = boundary.clamp(area.y, (bottom - min_height).max(area.y));
+                bounds.height = bottom - bounds.y;
+            }
+            Self::Bottom => {
+                bounds.height = boundary
+                    .clamp((bounds.y + min_height).min(area_bottom), area_bottom)
+                    - bounds.y;
+            }
+            Self::Left => {
+                bounds.x = boundary.clamp(area.x, (right - min_width).max(area.x));
+                bounds.width = right - bounds.x;
+            }
+            Self::Right => {
+                bounds.width =
+                    boundary.clamp((bounds.x + min_width).min(area_right), area_right) - bounds.x;
+            }
+        }
+
+        bounds
+    }
+}
+
 impl ResizeTarget {
     fn coordinate(self, point: Point) -> f32 {
         match self {
             Self::Height(_) => -point.y,
-            Self::Sidebar(_) | Self::Column { .. } => point.x,
+            Self::Editor { edge, .. } if edge.vertical_drag() => point.y,
+            Self::Sidebar(_) | Self::Column { .. } | Self::Editor { .. } => point.x,
         }
     }
 
     fn value(self) -> f32 {
         match self {
             Self::Height(height) => height,
-            Self::Sidebar(width) => width,
-            Self::Column { width, .. } => width,
+            Self::Sidebar(width) | Self::Column { width, .. } => width,
+            Self::Editor { edge, bounds, .. } => edge.boundary(bounds),
         }
     }
 
@@ -43,6 +103,9 @@ impl ResizeTarget {
         match self {
             Self::Height(_) => Message::Files(FileAction::Resize(value)),
             Self::Sidebar(_) => Message::ResizeSidebar(value),
+            Self::Editor { edge, bounds, area } => {
+                Message::RemoteEditor(RemoteEditorAction::Resize(edge.resize(bounds, area, value)))
+            }
             Self::Column {
                 index, available, ..
             } => Message::Files(FileAction::ResizeColumn {
@@ -77,6 +140,10 @@ impl Widget<Message, Theme, Renderer> for ResizeEdge {
         match self.target {
             ResizeTarget::Height(_) => Size::new(Length::Fill, RESIZE_EDGE_HEIGHT.into()),
             ResizeTarget::Sidebar(_) => Size::new(Length::Fixed(8.0), Length::Fill),
+            ResizeTarget::Editor { edge, .. } if edge.vertical_drag() => {
+                Size::new(Length::Fill, RESIZE_EDGE_HEIGHT.into())
+            }
+            ResizeTarget::Editor { .. } => Size::new(RESIZE_EDGE_HEIGHT.into(), Length::Fill),
             ResizeTarget::Column { .. } => Size::new(COLUMN_GAP.into(), Length::Fill),
         }
     }
@@ -145,6 +212,10 @@ impl Widget<Message, Theme, Renderer> for ResizeEdge {
         {
             match self.target {
                 ResizeTarget::Height(_) => mouse::Interaction::ResizingVertically,
+                ResizeTarget::Editor { edge, .. } if edge.vertical_drag() => {
+                    mouse::Interaction::ResizingVertically
+                }
+                ResizeTarget::Editor { .. } => mouse::Interaction::ResizingHorizontally,
                 ResizeTarget::Sidebar(_) | ResizeTarget::Column { .. } => {
                     mouse::Interaction::ResizingHorizontally
                 }
@@ -173,6 +244,7 @@ impl Widget<Message, Theme, Renderer> for ResizeEdge {
         };
         let bounds = layout.bounds();
         let line = match self.target {
+            ResizeTarget::Editor { .. } => return,
             ResizeTarget::Height(_) => Rectangle {
                 height: 1.0,
                 ..bounds

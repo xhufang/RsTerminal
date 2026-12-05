@@ -15,7 +15,10 @@ use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use crate::files::{self, FileItem, FileOperation, Listing, Sftp, TransferProgress};
+use crate::files::{
+    self, FileItem, FileOperation, Listing, RemoteFileOperation, RemoteFileResult, Sftp,
+    TransferProgress,
+};
 use crate::model::Password;
 use crate::storage::{self, Auth, authority};
 use crate::terminal::{Input, Size, Terminal};
@@ -42,6 +45,7 @@ pub(crate) enum Event {
     DirectoryCreated(Uuid, Uuid, Result<(), String>),
     TransferProgress(Uuid, Uuid, TransferProgress),
     FileOperationFinished(Uuid, Uuid, Result<String, String>),
+    RemoteFileEdited(Uuid, Uuid, Result<RemoteFileResult, String>),
     Closed(Uuid, Result<(), String>),
 }
 
@@ -217,6 +221,15 @@ impl Tab {
         self.directory_request(id, parent, DirectoryOperation::Items { items, operation })
     }
 
+    pub fn edit_remote_file(
+        &self,
+        id: Uuid,
+        path: Vec<u8>,
+        operation: RemoteFileOperation,
+    ) -> Result<oneshot::Sender<()>, String> {
+        self.directory_request(id, path, DirectoryOperation::Edit(operation))
+    }
+
     fn directory_request(
         &self,
         id: Uuid,
@@ -309,6 +322,7 @@ enum DirectoryOperation {
         items: Vec<FileItem>,
         operation: FileOperation,
     },
+    Edit(RemoteFileOperation),
 }
 
 impl DirectoryOperation {
@@ -557,7 +571,12 @@ async fn receive_directory(
     let id = request.id;
     let (result, channel) = match channel {
         Ok(mut channel) => {
-            let (cancelled, upload_cancelled) = if request.operation.is_upload() {
+            let (cancelled, transfer_cancelled) = if request.operation.is_upload()
+                || matches!(
+                    &request.operation,
+                    DirectoryOperation::Edit(RemoteFileOperation::Save { .. })
+                ) {
+                // Transfers handle cancellation themselves so they can clean up staged files.
                 (None, Some(request.cancelled))
             } else {
                 (Some(request.cancelled), None)
@@ -582,7 +601,7 @@ async fn receive_directory(
                             &request.path,
                             items,
                             operation,
-                            upload_cancelled,
+                            transfer_cancelled,
                             |progress| {
                                 let _ = events
                                     .unbounded_send(Event::TransferProgress(tab, id, progress));
@@ -590,6 +609,17 @@ async fn receive_directory(
                         )
                         .await?;
                         Event::FileOperationFinished(tab, id, Ok(result))
+                    }
+                    DirectoryOperation::Edit(operation) => {
+                        let result = files::edit_remote_file(
+                            reader,
+                            writer,
+                            &request.path,
+                            operation,
+                            transfer_cancelled,
+                        )
+                        .await?;
+                        Event::RemoteFileEdited(tab, id, Ok(result))
                     }
                 };
                 Ok::<Event, Error>(event)
@@ -618,6 +648,7 @@ async fn receive_directory(
                 DirectoryOperation::Items { .. } => {
                     Event::FileOperationFinished(tab, id, Err(error))
                 }
+                DirectoryOperation::Edit(_) => Event::RemoteFileEdited(tab, id, Err(error)),
             }
         });
         let _ = events.unbounded_send(event);

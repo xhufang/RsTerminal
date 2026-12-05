@@ -277,11 +277,15 @@ impl Browser {
         self.last_shell_directory.is_some()
     }
 
-    pub(super) fn reset_scroll(&mut self) {
-        self.first_row = 0;
+    fn end_selection(&mut self) {
         if let Some(selection) = &mut self.selection {
             selection.drag_end = None;
         }
+    }
+
+    pub(super) fn reset_scroll(&mut self) {
+        self.first_row = 0;
+        self.end_selection();
         if let Some((key, _)) = &mut self.listing {
             *key = Uuid::new_v4();
         }
@@ -599,6 +603,9 @@ impl Workspace {
     }
 
     pub fn file_action(&mut self, action: FileAction) {
+        if self.remote_editor.is_some() && !matches!(action, FileAction::EndSelection) {
+            return;
+        }
         match action {
             FileAction::TogglePanel => {
                 self.files_expanded = !self.files_expanded;
@@ -673,9 +680,7 @@ impl Workspace {
                 None
             }
             FileAction::EndSelection => {
-                if let Some(selection) = &mut files.selection {
-                    selection.drag_end = None;
-                }
+                files.end_selection();
                 None
             }
             FileAction::ClearSelection => {
@@ -684,15 +689,33 @@ impl Workspace {
                 }
                 None
             }
-            FileAction::Open { listing, entry } => current
-                .filter(|(id, _)| *id == listing && !modifying_selection)
-                .and_then(|(_, listing)| {
-                    let entry = listing.entries.get(entry)?;
-                    entry
-                        .kind
-                        .can_open()
-                        .then(|| files::join(&listing.path, &entry.name))
-                }),
+            FileAction::Open { listing, entry } => {
+                let Some((_, listing)) =
+                    current.filter(|(id, _)| *id == listing && !modifying_selection)
+                else {
+                    return;
+                };
+                let Some(entry) = listing.entries.get(entry) else {
+                    return;
+                };
+                if entry.kind == files::Kind::File {
+                    let target = super::file_menu::FileTarget {
+                        tab: tab.id,
+                        parent: listing.path.clone(),
+                        items: vec![files::FileItem {
+                            name: entry.name.clone(),
+                            kind: entry.kind,
+                        }],
+                    };
+                    files.end_selection();
+                    self.open_remote_editor(target);
+                    return;
+                }
+                entry
+                    .kind
+                    .can_open()
+                    .then(|| files::join(&listing.path, &entry.name))
+            }
             FileAction::Scroll { listing, first_row } => {
                 if current.is_some_and(|(id, _)| *id == listing) {
                     files.first_row = first_row;

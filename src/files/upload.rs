@@ -15,18 +15,25 @@ use super::operations::{
     ATTRS, EXTENDED, EXTENDED_REPLY, LSTAT, OPEN, REMOVE_DIR, RENAME, rename_target,
 };
 use super::{
-    ATTR_PERMISSIONS, CLOSE, HANDLE, Kind, LIMITS_EXTENSION, MAKE_DIR, MAX_PACKET, PACKET_TIMEOUT,
-    Response, STATUS, Sftp, TransferProgress, invalid, join, path_label, valid_entry_name,
+    ATTR_PERMISSIONS, CLOSE, HANDLE, Kind, LIMITS_EXTENSION, MAKE_DIR, MAX_PACKET, NO_SUCH_FILE,
+    PACKET_TIMEOUT, Response, STATUS, Sftp, TransferProgress, invalid, join, path_label,
+    valid_entry_name,
 };
 
 const WRITE: u8 = 6;
-const OPEN_UPLOAD: u32 = 2 | 8 | 32; // WRITE | CREAT | EXCL
-const NO_SUCH_FILE: u32 = 2;
+pub(super) const OPEN_UPLOAD: u32 = 2 | 8 | 32; // WRITE | CREAT | EXCL
 const MAX_BATCH_ITEMS: usize = 32;
 const DEFAULT_WRITE_SIZE: usize = 32 * 1024;
 const UPLOAD_WINDOW: usize = 16 * 1024 * 1024;
 const MAX_PENDING_WRITES: usize = 512;
 const LOCAL_READ_SIZE: usize = 1024 * 1024;
+
+fn write_header(offset: u64, length: usize) -> [u8; 12] {
+    let mut header = [0; 12];
+    header[..8].copy_from_slice(&offset.to_be_bytes());
+    header[8..].copy_from_slice(&(length as u32).to_be_bytes());
+    header
+}
 
 struct UploadFile {
     local: PathBuf,
@@ -353,6 +360,42 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         Ok(limits)
     }
 
+    pub(super) async fn write_file_bytes(&mut self, handle: &[u8], bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let limits = self.upload_limits().await?;
+        let chunk = limits
+            .write
+            .min(limits.packet.saturating_sub(25 + handle.len()));
+        if chunk == 0 {
+            return Err(invalid("Invalid SFTP write limit"));
+        }
+        const BATCH_BLOCKS: usize = 8;
+        let mut offset = 0;
+        let mut arguments = Vec::with_capacity(BATCH_BLOCKS);
+        for batch in bytes.chunks(chunk * BATCH_BLOCKS) {
+            arguments.clear();
+            for block in batch.chunks(chunk) {
+                let mut packet = Vec::with_capacity(12 + block.len());
+                packet.extend_from_slice(&write_header(offset, block.len()));
+                packet.extend_from_slice(block);
+                arguments.push(packet);
+                offset += block.len() as u64;
+            }
+            for response in self
+                .request_batch(
+                    WRITE,
+                    arguments.iter().map(|packet| (handle, packet.as_slice())),
+                )
+                .await?
+            {
+                response.check_status()?;
+            }
+        }
+        Ok(())
+    }
+
     async fn upload_requests(
         &mut self,
         kind: u8,
@@ -415,9 +458,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                         packets.clear();
                         for block in data[..length].chunks(chunk) {
                             let id = *next_id;
-                            let mut header = [0; 12];
-                            header[..8].copy_from_slice(&offset.to_be_bytes());
-                            header[8..].copy_from_slice(&(block.len() as u32).to_be_bytes());
+                            let header = write_header(offset, block.len());
                             Self::append_packet(
                                 packets,
                                 WRITE,

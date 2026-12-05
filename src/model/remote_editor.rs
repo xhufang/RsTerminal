@@ -1,0 +1,740 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use iced::widget::{operation, text_editor};
+use iced::{Rectangle, Task};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use super::file_menu::FileTarget;
+use super::{FileCommand, SessionStatus, Workspace};
+use crate::editor_caret::EditorContent;
+use crate::files::{self, MAX_EDIT_BYTES, RemoteFile, RemoteFileOperation, RemoteFileResult};
+use crate::{Message, REMOTE_EDITOR_TEXT, TERMINAL_FOCUS, WindowAction};
+
+const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
+const MAX_UNDO_STEPS: usize = 32;
+const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
+const EDIT_GROUP_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone)]
+pub(crate) enum RemoteEditorAction {
+    Resize(Rectangle),
+    Text(text_editor::Action),
+    Undo,
+    Redo,
+    Unlock,
+    Save,
+    SaveOnClose,
+    BackupOriginal(bool),
+    Download,
+    Reconnect,
+    Close,
+    Confirm,
+    Cancel,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum EditorConfirmation {
+    Unlock,
+    Save { backup: bool },
+    Close { backup: bool },
+    CloseWindow,
+}
+
+pub(crate) struct RemoteEditor {
+    session: usize,
+    target: FileTarget,
+    path: Vec<u8>,
+    pub path_label: String,
+    pub bounds: Option<Rectangle>,
+    pub document: Option<RemoteDocument>,
+    pub editable: bool,
+    pub confirmation: Option<EditorConfirmation>,
+    pub error: Option<String>,
+    pub reconnecting: bool,
+    pending: Option<(Uuid, oneshot::Sender<()>)>,
+    save_attempt: Option<SaveAttempt>,
+}
+
+struct SaveAttempt {
+    bytes: Arc<[u8]>,
+    backup: Option<Vec<u8>>,
+    unconfirmed: bool,
+}
+
+impl RemoteEditor {
+    pub fn loading(&self) -> bool {
+        self.pending.is_some() && self.document.is_none()
+    }
+
+    pub fn saving(&self) -> bool {
+        self.pending.is_some() && self.document.is_some()
+    }
+
+    pub fn has_unconfirmed_save(&self) -> bool {
+        self.save_attempt
+            .as_ref()
+            .is_some_and(|save| save.unconfirmed)
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.document
+            .as_ref()
+            .is_some_and(|document| document.dirty)
+    }
+
+    pub fn can_save(&self) -> bool {
+        self.editable
+            && (self.dirty() || self.has_unconfirmed_save())
+            && !self.saving()
+            && self.confirmation.is_none()
+    }
+
+    fn read(&mut self, tab: &crate::ssh::Tab) {
+        let id = Uuid::new_v4();
+        match tab.edit_remote_file(id, self.path.clone(), RemoteFileOperation::Read) {
+            Ok(cancel) => {
+                self.pending = Some((id, cancel));
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+}
+
+struct Snapshot {
+    text: String,
+    cursor: text_editor::Cursor,
+}
+
+#[derive(Default)]
+struct History {
+    snapshots: VecDeque<Snapshot>,
+    bytes: usize,
+}
+
+impl History {
+    fn push(&mut self, snapshot: Snapshot) {
+        let length = snapshot.text.len();
+        while self.snapshots.len() >= MAX_UNDO_STEPS || self.bytes + length > MAX_HISTORY_BYTES {
+            let Some(oldest) = self.snapshots.pop_front() else {
+                return;
+            };
+            self.bytes -= oldest.text.len();
+        }
+        self.bytes += length;
+        self.snapshots.push_back(snapshot);
+    }
+
+    fn pop(&mut self) -> Option<Snapshot> {
+        let snapshot = self.snapshots.pop_back()?;
+        self.bytes -= snapshot.text.len();
+        Some(snapshot)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditGroupKind {
+    Insert,
+    Backspace,
+    Delete,
+}
+
+struct EditGroup {
+    kind: EditGroupKind,
+    cursor: text_editor::Cursor,
+    at: Instant,
+}
+
+pub(crate) struct RemoteDocument {
+    pub content: EditorContent,
+    original: RemoteFile,
+    initial_text: String,
+    size_bound: usize,
+    bom: bool,
+    line_ending: Option<text_editor::LineEnding>,
+    dirty: bool,
+    undo: History,
+    redo: History,
+    group: Option<EditGroup>,
+}
+
+impl RemoteDocument {
+    fn open(original: RemoteFile) -> Result<Self, String> {
+        let bom = original.bytes.starts_with(UTF8_BOM);
+        let text = original
+            .bytes
+            .strip_prefix(UTF8_BOM)
+            .unwrap_or(&original.bytes);
+        let text = files::validate_editor_text(text)
+            .map_err(|error| format!("{error} Use Download to save a copy."))?;
+        let content = EditorContent::with_text(text);
+        let line_ending = {
+            let mut endings = content
+                .lines()
+                .map(|line| line.ending)
+                .filter(|ending| *ending != text_editor::LineEnding::None);
+            endings
+                .next()
+                .filter(|ending| endings.all(|other| other == *ending))
+        };
+        let text = content.text();
+        Ok(Self {
+            content,
+            original,
+            size_bound: text.len(),
+            initial_text: text,
+            bom,
+            line_ending,
+            dirty: false,
+            undo: History::default(),
+            redo: History::default(),
+            group: None,
+        })
+    }
+
+    pub fn encoding(&self) -> &'static str {
+        if self.bom { "UTF-8 BOM" } else { "UTF-8" }
+    }
+
+    fn has_changes(&self) -> bool {
+        self.dirty && self.content.text() != self.initial_text
+    }
+
+    fn apply(&mut self, action: text_editor::Action) -> Result<(), &'static str> {
+        use text_editor::{Action, Edit, Motion};
+        let Action::Edit(edit) = action else {
+            self.group = None;
+            let boundary = match &action {
+                Action::Select(Motion::Up) => {
+                    let position = self.content.cursor().position;
+                    (position.line == 0 && position.column != 0)
+                        .then_some((position, Motion::DocumentStart))
+                }
+                Action::Select(Motion::Down) => {
+                    let position = self.content.cursor().position;
+                    (position.line + 1 == self.content.line_count())
+                        .then_some((position, Motion::DocumentEnd))
+                }
+                _ => None,
+            };
+            self.content.perform(action);
+            // Let Iced try the visual line first, including within a wrapped line.
+            if let Some((position, motion)) = boundary
+                && self.content.cursor().position == position
+            {
+                self.content.perform(Action::Select(motion));
+            }
+            return Ok(());
+        };
+        const TOO_LARGE: &str = "The editor supports files up to 2 MiB.";
+        match &edit {
+            Edit::Paste(text) => {
+                if text.len() > MAX_EDIT_BYTES {
+                    return Err(TOO_LARGE);
+                }
+                files::validate_editor_text(text.as_bytes())?;
+            }
+            Edit::Insert(ch) if ch.is_ascii_control() => {
+                files::validate_editor_text(&[*ch as u8])?;
+            }
+            _ => {}
+        }
+        let (kind, growth) = match &edit {
+            Edit::Insert(ch) if !ch.is_control() => (Some(EditGroupKind::Insert), ch.len_utf8()),
+            Edit::Backspace => (Some(EditGroupKind::Backspace), 0),
+            Edit::Delete => (Some(EditGroupKind::Delete), 0),
+            // Other edits are separate undo operations and have their actual size checked.
+            _ => (None, MAX_EDIT_BYTES + 1),
+        };
+        let cursor = self.content.cursor();
+        let now = Instant::now();
+        let kind = kind.filter(|_| cursor.selection.is_none());
+        let continuing = self.group.as_ref().is_some_and(|group| {
+            Some(group.kind) == kind
+                && group.cursor == cursor
+                && now.duration_since(group.at) <= EDIT_GROUP_INTERVAL
+        });
+        let bound = self.size_bound.saturating_add(growth);
+        if continuing && bound <= MAX_EDIT_BYTES {
+            self.content.perform(text_editor::Action::Edit(edit));
+            self.size_bound = bound;
+            self.dirty = true;
+        } else {
+            let before = self.content.text();
+            self.content.perform(text_editor::Action::Edit(edit));
+            let after = self.content.text();
+            if after.len() > MAX_EDIT_BYTES {
+                // Undo just this edit without disturbing the existing history.
+                self.content = EditorContent::with_text(&before);
+                self.content.move_to(cursor);
+                return Err(TOO_LARGE);
+            }
+            self.size_bound = after.len();
+            if before == after {
+                return Ok(());
+            }
+            if !continuing {
+                self.undo.push(Snapshot {
+                    text: before,
+                    cursor,
+                });
+            }
+            self.redo = History::default();
+            self.dirty = after != self.initial_text;
+        }
+        self.group = kind.map(|kind| EditGroup {
+            kind,
+            cursor: self.content.cursor(),
+            at: now,
+        });
+        Ok(())
+    }
+
+    fn restore(&mut self, snapshot: Snapshot) -> Snapshot {
+        let text = self.content.text();
+        let cursor = self.content.cursor();
+        self.content = EditorContent::with_text(&snapshot.text);
+        self.content.move_to(snapshot.cursor);
+        self.size_bound = snapshot.text.len();
+        self.dirty = snapshot.text != self.initial_text;
+        self.group = None;
+        Snapshot { text, cursor }
+    }
+
+    fn undo(&mut self) {
+        if let Some(snapshot) = self.undo.pop() {
+            let redo = self.restore(snapshot);
+            self.redo.push(redo);
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(snapshot) = self.redo.pop() {
+            let undo = self.restore(snapshot);
+            self.undo.push(undo);
+        }
+    }
+
+    fn bytes_to_save(&self) -> Arc<[u8]> {
+        let mut bytes =
+            Vec::with_capacity(self.size_bound + usize::from(self.bom) * UTF8_BOM.len());
+        if self.bom {
+            bytes.extend_from_slice(UTF8_BOM);
+        }
+        if let Some(ending) = self.line_ending {
+            let mut lines = self.content.lines().peekable();
+            while let Some(line) = lines.next() {
+                bytes.extend_from_slice(line.text.as_bytes());
+                if lines.peek().is_some() {
+                    bytes.extend_from_slice(ending.as_str().as_bytes());
+                }
+            }
+        } else {
+            bytes.extend_from_slice(self.content.text().as_bytes());
+        }
+        bytes.into()
+    }
+}
+
+impl Workspace {
+    pub fn focus_after_file_dialog(&self) -> Task<Message> {
+        let target = if self.remote_editor.is_some() {
+            REMOTE_EDITOR_TEXT
+        } else {
+            TERMINAL_FOCUS
+        };
+        operation::focus(target)
+    }
+
+    pub(super) fn open_remote_editor(&mut self, target: FileTarget) {
+        if self.remote_editor.is_some() || !self.can_manage_tree() || !target.can_open() {
+            return;
+        }
+        let Some(session) = self.active else {
+            return;
+        };
+        let Some(tab) = self
+            .sessions
+            .get(&session)
+            .filter(|session| session.is_connected())
+            .and_then(|session| session.tab.as_ref())
+            .filter(|tab| tab.id == target.tab)
+        else {
+            return;
+        };
+        let path = files::join(&target.parent, &target.items[0].name);
+        let path_label = files::path_label(&path);
+        let mut editor = RemoteEditor {
+            session,
+            target,
+            path,
+            path_label,
+            bounds: None,
+            document: None,
+            editable: false,
+            confirmation: None,
+            error: None,
+            reconnecting: false,
+            pending: None,
+            save_attempt: None,
+        };
+        editor.read(tab);
+        self.remote_editor = Some(editor);
+        self.terminal_focused = false;
+    }
+
+    pub fn remote_editor_action(&mut self, action: RemoteEditorAction) -> Task<Message> {
+        if self.file_task.is_some() || !self.trust.is_empty() {
+            return Task::none();
+        }
+        let Some(editor) = &mut self.remote_editor else {
+            return Task::none();
+        };
+        if let RemoteEditorAction::Resize(bounds) = action {
+            editor.bounds = Some(bounds);
+            return Task::none();
+        }
+        if let Some(confirmation) = editor.confirmation {
+            match (action, confirmation) {
+                (RemoteEditorAction::BackupOriginal(backup), EditorConfirmation::Save { .. }) => {
+                    editor.confirmation = Some(EditorConfirmation::Save { backup });
+                    return Task::none();
+                }
+                (RemoteEditorAction::BackupOriginal(backup), EditorConfirmation::Close { .. }) => {
+                    editor.confirmation = Some(EditorConfirmation::Close { backup });
+                    return Task::none();
+                }
+                (RemoteEditorAction::SaveOnClose, EditorConfirmation::Close { backup }) => {
+                    editor.confirmation = None;
+                    return self.save_remote_editor(backup);
+                }
+                (RemoteEditorAction::Cancel, _) => {
+                    editor.confirmation = None;
+                    return operation::focus(REMOTE_EDITOR_TEXT);
+                }
+                (RemoteEditorAction::Confirm, confirmation) => {
+                    editor.confirmation = None;
+                    return match confirmation {
+                        EditorConfirmation::Unlock => {
+                            editor.editable = true;
+                            operation::focus(REMOTE_EDITOR_TEXT)
+                        }
+                        EditorConfirmation::Save { backup } => self.save_remote_editor(backup),
+                        EditorConfirmation::Close { .. } => self.close_remote_editor(),
+                        EditorConfirmation::CloseWindow => {
+                            self.remote_editor = None;
+                            Task::done(Message::Window(WindowAction::Close))
+                        }
+                    };
+                }
+                _ => return Task::none(),
+            }
+        }
+        match action {
+            RemoteEditorAction::Text(action) => {
+                let can_edit = editor.editable && !editor.saving();
+                if let Some(document) = &mut editor.document {
+                    if !action.is_edit() {
+                        let _ = document.apply(action);
+                    } else if can_edit {
+                        editor.error = document.apply(action).err().map(str::to_owned);
+                    }
+                }
+            }
+            RemoteEditorAction::Undo | RemoteEditorAction::Redo
+                if editor.editable && !editor.saving() =>
+            {
+                if let Some(document) = &mut editor.document {
+                    if matches!(action, RemoteEditorAction::Undo) {
+                        document.undo();
+                    } else {
+                        document.redo();
+                    }
+                    editor.error = None;
+                }
+            }
+            RemoteEditorAction::Unlock if !editor.editable && editor.document.is_some() => {
+                editor.confirmation = Some(EditorConfirmation::Unlock);
+            }
+            RemoteEditorAction::Save if editor.can_save() => {
+                if editor.has_unconfirmed_save() {
+                    return self.save_remote_editor(false);
+                }
+                let Some(document) = &mut editor.document else {
+                    return Task::none();
+                };
+                document.dirty = document.has_changes();
+                if !document.dirty {
+                    return Task::none();
+                }
+                if Self::directory_tab(&self.sessions, editor.target.tab).is_some() {
+                    editor.confirmation = Some(EditorConfirmation::Save { backup: false });
+                } else {
+                    editor.error = Some("SSH session closed. Your edits were kept.".into());
+                }
+            }
+            RemoteEditorAction::Download if !editor.saving() => {
+                if Self::directory_tab(&self.sessions, editor.target.tab).is_some() {
+                    let target = editor.target.clone();
+                    return self.start_file_task(target, FileCommand::Download);
+                }
+            }
+            RemoteEditorAction::Reconnect if !editor.reconnecting => {
+                let session = editor.session;
+                if self
+                    .sessions
+                    .get(&session)
+                    .is_some_and(|session| session.tab.is_none())
+                {
+                    editor.reconnecting = true;
+                    editor.error = None;
+                    self.start_session(session);
+                    self.check_remote_editor_connection();
+                }
+            }
+            RemoteEditorAction::Close if !editor.saving() => {
+                if !editor
+                    .document
+                    .as_ref()
+                    .is_some_and(RemoteDocument::has_changes)
+                {
+                    return self.close_remote_editor();
+                }
+                editor.confirmation = Some(EditorConfirmation::Close { backup: false });
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    pub fn remote_editor_blocks_window_close(&mut self) -> bool {
+        let Some(editor) = &mut self.remote_editor else {
+            return false;
+        };
+        if editor.saving() {
+            return true;
+        }
+        if editor
+            .document
+            .as_ref()
+            .is_some_and(RemoteDocument::has_changes)
+        {
+            editor.confirmation = Some(EditorConfirmation::CloseWindow);
+            return true;
+        }
+        false
+    }
+
+    pub fn remote_editor_connected(&self) -> bool {
+        self.remote_editor
+            .as_ref()
+            .is_some_and(|editor| Self::directory_tab(&self.sessions, editor.target.tab).is_some())
+    }
+
+    fn close_remote_editor(&mut self) -> Task<Message> {
+        self.remote_editor = None;
+        self.terminal_focused = self.active.is_some();
+        operation::focus(TERMINAL_FOCUS)
+    }
+
+    fn save_remote_editor(&mut self, backup: bool) -> Task<Message> {
+        let Some(editor) = &mut self.remote_editor else {
+            return Task::none();
+        };
+        let Some(document) = editor.document.as_ref().filter(|_| editor.can_save()) else {
+            return Task::none();
+        };
+        let Some(tab) = Self::directory_tab(&self.sessions, editor.target.tab) else {
+            editor.error = Some("SSH session closed. Your edits were kept.".into());
+            return operation::focus(REMOTE_EDITOR_TEXT);
+        };
+        if editor.has_unconfirmed_save() {
+            editor.read(tab);
+            return operation::focus(REMOTE_EDITOR_TEXT);
+        }
+        let bytes = document.bytes_to_save();
+        if bytes.len() > MAX_EDIT_BYTES {
+            editor.error = Some("The editor supports files up to 2 MiB.".into());
+            return operation::focus(REMOTE_EDITOR_TEXT);
+        }
+        let id = Uuid::new_v4();
+        let operation = RemoteFileOperation::Save {
+            original: document.original.clone(),
+            bytes: Arc::clone(&bytes),
+            backup,
+        };
+        match tab.edit_remote_file(id, editor.path.clone(), operation) {
+            Ok(cancel) => {
+                editor.pending = Some((id, cancel));
+                editor.save_attempt = Some(SaveAttempt {
+                    bytes,
+                    backup: None,
+                    unconfirmed: false,
+                });
+                editor.error = None;
+            }
+            Err(error) => editor.error = Some(error),
+        }
+        operation::focus(REMOTE_EDITOR_TEXT)
+    }
+
+    pub(super) fn finish_remote_edit(
+        &mut self,
+        tab: Uuid,
+        id: Uuid,
+        result: Result<RemoteFileResult, String>,
+    ) {
+        let Some(editor) = self.remote_editor.as_mut().filter(|editor| {
+            editor.target.tab == tab
+                && editor
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(pending, _)| *pending == id)
+        }) else {
+            return;
+        };
+        editor.pending = None;
+        match result {
+            Ok(RemoteFileResult::Saved { backup }) => self.finish_remote_save(tab, backup),
+            Ok(RemoteFileResult::SaveUnconfirmed { backup }) => {
+                if let Some(save) = &mut editor.save_attempt {
+                    save.backup = backup;
+                    save.unconfirmed = true;
+                }
+                if let Some(tab) = Self::directory_tab(&self.sessions, tab) {
+                    editor.read(tab);
+                } else {
+                    editor.error =
+                        Some("Could not confirm the save. Reconnect to check it.".into());
+                }
+            }
+            Ok(RemoteFileResult::Opened(file)) if editor.has_unconfirmed_save() => {
+                self.finish_save_verification(tab, file);
+            }
+            Ok(RemoteFileResult::Opened(file)) => match RemoteDocument::open(file) {
+                Ok(document) => editor.document = Some(document),
+                Err(error) => editor.error = Some(error),
+            },
+            Err(error) if editor.has_unconfirmed_save() => {
+                editor.error = Some(format!("Could not confirm the previous save. {error}"));
+            }
+            Err(error) => {
+                editor.save_attempt = None;
+                editor.error = Some(error);
+            }
+        }
+    }
+
+    fn finish_save_verification(&mut self, tab: Uuid, file: RemoteFile) {
+        let Some(editor) = &mut self.remote_editor else {
+            return;
+        };
+        let (Some(save), Some(document)) = (editor.save_attempt.take(), &mut editor.document)
+        else {
+            return;
+        };
+        if file.bytes != save.bytes {
+            editor.error = Some(
+                if file == document.original {
+                    "The remote file still matches the original. Your edits were kept."
+                } else {
+                    "Save conflict. The remote file changed. Your edits were kept."
+                }
+                .into(),
+            );
+            return;
+        }
+        if document.bytes_to_save() == save.bytes {
+            self.finish_remote_save(tab, save.backup);
+            return;
+        }
+        // The draft may have been edited again while the connection was down.
+        match RemoteDocument::open(file) {
+            Ok(saved) => {
+                document.original = saved.original;
+                document.initial_text = saved.initial_text;
+                document.dirty = document.content.text() != document.initial_text;
+                editor.error = None;
+            }
+            Err(error) => editor.error = Some(error),
+        }
+    }
+
+    fn finish_remote_save(&mut self, tab: Uuid, backup: Option<Vec<u8>>) {
+        let Some(editor) = self.remote_editor.take() else {
+            return;
+        };
+        self.terminal_focused = self.active.is_some();
+        if let Some(session) = self.live_session(tab)
+            && let Some(tab) = &session.tab
+        {
+            session.files.notice = Some(match backup {
+                Some(path) => format!(
+                    "Saved to remote · Backup saved as {}",
+                    files::path_label(&path)
+                ),
+                None => "Saved to remote".into(),
+            });
+            session.files.refresh_directory(tab, &editor.target.parent);
+        }
+    }
+
+    pub(super) fn check_remote_editor_connection(&mut self) {
+        if self.remote_editor_connected() {
+            return;
+        }
+        let Some(editor) = &mut self.remote_editor else {
+            return;
+        };
+        let status = self
+            .sessions
+            .get(&editor.session)
+            .map(|session| &session.status);
+        if editor.reconnecting && matches!(status, Some(SessionStatus::Connecting)) {
+            return;
+        }
+        editor.reconnecting = false;
+        editor.pending = None;
+        if let Some(save) = &mut editor.save_attempt {
+            save.unconfirmed = true;
+        }
+        let reason = match status {
+            Some(SessionStatus::Failed(reason) | SessionStatus::Offline(reason)) => reason.as_str(),
+            _ => "SSH session closed",
+        };
+        editor.error = Some(if editor.has_unconfirmed_save() {
+            format!("{reason}. Reconnect to confirm the previous save.")
+        } else if editor.dirty() {
+            format!("{reason}. Your edits were kept.")
+        } else {
+            reason.to_owned()
+        });
+    }
+
+    pub(super) fn remote_editor_session_ready(&mut self, id: Uuid) {
+        let Some(editor) = self
+            .remote_editor
+            .as_mut()
+            .filter(|editor| editor.reconnecting)
+        else {
+            return;
+        };
+        let Some(tab) = self
+            .sessions
+            .get(&editor.session)
+            .and_then(|session| session.tab.as_ref())
+            .filter(|tab| tab.id == id)
+        else {
+            return;
+        };
+        editor.target.tab = id;
+        editor.reconnecting = false;
+        editor.error = None;
+        if editor.document.is_none() || editor.has_unconfirmed_save() {
+            editor.read(tab);
+        }
+    }
+}

@@ -23,7 +23,7 @@ pub(super) const OPEN: u8 = 3;
 const READ: u8 = 5;
 pub(super) const LSTAT: u8 = 7;
 const FSTAT: u8 = 8;
-const REMOVE: u8 = 13;
+pub(super) const REMOVE: u8 = 13;
 pub(super) const REMOVE_DIR: u8 = 15;
 const STAT: u8 = 17;
 pub(super) const RENAME: u8 = 18;
@@ -50,6 +50,14 @@ struct DownloadWriter {
     recycled: mpsc::Receiver<Vec<u8>>,
     block: Vec<u8>,
     block_size: usize,
+}
+
+enum ReadDestination<'a> {
+    Download(&'a mut DownloadWriter, &'a Mutex<TransferProgress>),
+    Memory {
+        bytes: &'a mut Vec<u8>,
+        limit: usize,
+    },
 }
 
 impl DownloadWriter {
@@ -287,7 +295,7 @@ async fn report_transfer(
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
-    async fn rename(&mut self, path: &[u8], destination: &[u8]) -> io::Result<()> {
+    pub(super) async fn rename(&mut self, path: &[u8], destination: &[u8]) -> io::Result<()> {
         self.request_with_attributes(RENAME, path, &rename_target(destination))
             .await?
             .check_status()
@@ -633,7 +641,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         });
         let received: io::Result<u64> = async {
             let written = self
-                .read_file(handle, size_hint, &mut sink, progress)
+                .read_file(
+                    handle,
+                    size_hint,
+                    ReadDestination::Download(&mut sink, progress),
+                )
                 .await?;
             sink.flush().await?;
             Ok(written)
@@ -702,20 +714,54 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         Ok(open)
     }
 
+    pub(super) async fn read_file_bytes(
+        &mut self,
+        path: &[u8],
+        size_hint: Option<u64>,
+        limit: usize,
+    ) -> io::Result<Vec<u8>> {
+        let response = self.open_download(path).await?;
+        let handle = response.expect(HANDLE)?.string()?;
+        let mut bytes = Vec::new();
+        let read = self
+            .read_file(
+                handle,
+                size_hint,
+                ReadDestination::Memory {
+                    bytes: &mut bytes,
+                    limit,
+                },
+            )
+            .await;
+        let closed = if self.is_synchronized() {
+            self.request(CLOSE, handle)
+                .await
+                .and_then(|response| response.check_status())
+        } else {
+            Ok(())
+        };
+        read?;
+        closed?;
+        Ok(bytes)
+    }
+
     async fn read_file(
         &mut self,
         handle: &[u8],
         mut size_hint: Option<u64>,
-        file: &mut DownloadWriter,
-        progress: &Mutex<TransferProgress>,
+        mut destination: ReadDestination<'_>,
     ) -> io::Result<u64> {
         let mut read_size = self.download_read_size;
         let mut probing = !self.download_read_probed
             && read_size > DEFAULT_READ_SIZE
             && size_hint.is_none_or(|size| size >= u64::from(DOWNLOAD_WINDOW));
-        let read_capacity =
-            |size: u32| (DOWNLOAD_WINDOW / size).clamp(1, MAX_PENDING_READS) as usize;
+        let window = match &destination {
+            ReadDestination::Download(..) => DOWNLOAD_WINDOW,
+            ReadDestination::Memory { .. } => DEFAULT_READ_SIZE * REFILL_READS as u32,
+        };
+        let read_capacity = |size: u32| (window / size).clamp(1, MAX_PENDING_READS) as usize;
         let mut capacity = if probing { 1 } else { read_capacity(read_size) };
+        let refill = |capacity: usize| REFILL_READS.min(capacity);
         let mut pending = HashMap::new();
         let mut ready = HashMap::new();
         let mut batch = Vec::new();
@@ -731,7 +777,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             }
             // Reordered packets occupy a slot until their bytes can be written.
             let available = capacity - pending.len() - ready.len();
-            if eof.is_none() && (available >= REFILL_READS || pending.is_empty()) {
+            if eof.is_none() && (available >= refill(capacity) || pending.is_empty()) {
                 for _ in 0..available {
                     if size_hint.is_some_and(|size| next_read > size) {
                         break;
@@ -754,6 +800,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 }
             }
             if pending.is_empty() {
+                self.synchronized = true;
                 return if eof == Some(written) && ready.is_empty() {
                     Ok(written)
                 } else {
@@ -761,6 +808,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 };
             }
             if !batch.is_empty() {
+                self.synchronized = false;
                 timeout(PACKET_TIMEOUT, self.writer.write_all(&batch)).await??;
                 batch.clear();
             }
@@ -810,10 +858,28 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 if eof.is_some_and(|eof| end > eof) {
                     return Err(invalid("SFTP sent file data past EOF"));
                 }
-                file.write(data).await?;
-                {
-                    let mut progress = progress.lock().unwrap();
-                    progress.bytes = progress.bytes.saturating_add(data.len() as u64);
+                match &mut destination {
+                    ReadDestination::Download(file, progress) => {
+                        file.write(data).await?;
+                        let mut progress = progress.lock().unwrap();
+                        progress.bytes = progress.bytes.saturating_add(data.len() as u64);
+                    }
+                    ReadDestination::Memory { bytes, limit } => {
+                        if end > *limit as u64 {
+                            // Drain the bounded read window so callers can close and clean up.
+                            while !pending.is_empty() {
+                                let response = timeout(PACKET_TIMEOUT, self.receive()).await??;
+                                if pending.remove(&response.id()).is_none() {
+                                    return Err(invalid("Unexpected SFTP response ID"));
+                                }
+                            }
+                            self.synchronized = true;
+                            return Err(invalid(
+                                "The remote file exceeds the read limit. Use Download to save a copy.",
+                            ));
+                        }
+                        bytes.extend_from_slice(data);
+                    }
                 }
                 receive_buffer = response.packet;
                 let range_end = written + length as u64;
