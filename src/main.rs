@@ -17,6 +17,8 @@ mod terminal;
 mod update;
 mod view;
 
+use std::sync::{Arc, atomic::AtomicBool};
+
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::Direction;
 use alacritty_terminal::term::TermMode;
@@ -27,12 +29,14 @@ use iced::window::settings::platform::CornerPreference;
 use iced::{Event, Point, Size, Task, event, window};
 use model::{
     AuthChoice, ConnectionFilter, Field, FileAction, FileMenuAction, GroupChoice, Password,
-    PasteAction, TabAction, TerminalMenuAction, TreeAction, TreeIndex, TreeMenu, TreeTarget,
-    WindowState, Workspace,
+    PasteAction, SearchNavigation, TabAction, TerminalMenuAction, TreeAction, TreeIndex, TreeMenu,
+    TreeTarget, WindowState, Workspace,
 };
 use uuid::Uuid;
 
 const TERMINAL_FOCUS: &str = "terminal-surface";
+const TERMINAL_SEARCH: &str = "terminal-search";
+const TERMINAL_SEARCH_POSITION: &str = "terminal-search-position";
 const CONNECTION_NAME: &str = "connection-name";
 const CONNECTION_HOST: &str = "connection-host";
 const CONNECTION_USER: &str = "connection-user";
@@ -224,6 +228,18 @@ pub(crate) enum Message {
     },
     CloseTerminalMenu,
     RunTerminalMenuAction(TerminalMenuAction),
+    OpenTerminalSearch(usize),
+    ChangeTerminalSearch(usize, String),
+    SubmitTerminalSearch(usize),
+    CloseTerminalSearch(usize),
+    NavigateTerminalSearch(usize, SearchNavigation),
+    EditTerminalSearchPosition(usize),
+    ChangeTerminalSearchPosition(usize, String),
+    TerminalSearchFinished {
+        id: usize,
+        token: Arc<AtomicBool>,
+        update: Option<terminal::SearchUpdate>,
+    },
     SelectTerminalText {
         session: usize,
         tab: Option<Uuid>,
@@ -237,12 +253,11 @@ pub(crate) enum Message {
         revision: u64,
         selection: Option<terminal::MouseSelection>,
     },
-    MoveTerminalCursor {
+    ExtendTerminalSelection {
         session: usize,
         tab: Uuid,
         revision: u64,
         point: terminal::SelectionPoint,
-        extend: bool,
     },
     ResizeTerminal(usize, terminal::Size),
     ScrollTerminal(usize, i32),
@@ -413,7 +428,7 @@ fn focus_connection_field(previous: bool, key_path: bool) -> Task<Message> {
 }
 
 impl Workspace {
-    fn focus_selected_tab(&self) -> Task<Message> {
+    fn focus_selected_tab(&mut self) -> Task<Message> {
         let Some(index) = self.tabs.iter().position(|&id| self.active == Some(id)) else {
             return Task::none();
         };
@@ -424,6 +439,7 @@ impl Workspace {
         Task::batch([
             operation::focus(TERMINAL_FOCUS),
             operation::scroll_to(TAB_STRIP, offset),
+            self.refresh_terminal_search(),
         ])
     }
 
@@ -788,16 +804,23 @@ impl Workspace {
             }
             Message::Ssh(event) => {
                 let file_dialog_open = self.directory_draft.is_some() || self.file_task.is_some();
+                let redraw = matches!(&event, ssh::Event::Redraw(_));
                 self.ssh_event(event);
                 self.check_terminal_paste();
                 self.check_terminal_menu();
+                let search = if redraw {
+                    self.refresh_terminal_search()
+                } else {
+                    Task::none()
+                };
                 if file_dialog_open
                     && self.directory_draft.is_none()
                     && self.file_task.is_none()
                     && self.trust.is_empty()
                 {
-                    return operation::focus(TERMINAL_FOCUS);
+                    return Task::batch([operation::focus(TERMINAL_FOCUS), search]);
                 }
+                return search;
             }
             Message::TrustHost { id, accept } => {
                 if self.trust.front().is_some_and(|prompt| prompt.id == id) {
@@ -819,6 +842,33 @@ impl Workspace {
             }
             Message::CloseTerminalMenu => self.terminal_menu = None,
             Message::RunTerminalMenuAction(action) => return self.run_terminal_menu_action(action),
+            Message::OpenTerminalSearch(id) => {
+                return self.open_terminal_search(id).unwrap_or_else(Task::none);
+            }
+            Message::ChangeTerminalSearch(id, query) => {
+                return self.change_terminal_search(id, query);
+            }
+            Message::SubmitTerminalSearch(id) => {
+                let navigation = if self.keyboard_modifiers.shift() {
+                    SearchNavigation::Previous
+                } else {
+                    SearchNavigation::Next
+                };
+                return self.navigate_terminal_search(id, navigation);
+            }
+            Message::CloseTerminalSearch(id) => return self.close_terminal_search(id),
+            Message::NavigateTerminalSearch(id, navigation) => {
+                return self.navigate_terminal_search(id, navigation);
+            }
+            Message::EditTerminalSearchPosition(id) => {
+                return self.edit_terminal_search_position(id);
+            }
+            Message::ChangeTerminalSearchPosition(id, value) => {
+                self.change_terminal_search_position(id, value);
+            }
+            Message::TerminalSearchFinished { id, token, update } => {
+                return self.finish_terminal_search(id, &token, update);
+            }
             Message::SelectTerminalText {
                 session,
                 tab,
@@ -840,13 +890,12 @@ impl Workspace {
                     }
                 }
             }
-            Message::MoveTerminalCursor {
+            Message::ExtendTerminalSelection {
                 session,
                 tab,
                 revision,
                 point,
-                extend,
-            } => self.move_terminal_cursor(session, tab, revision, point, extend),
+            } => self.extend_terminal_selection(session, tab, revision, point),
             Message::FinishTerminalSelection {
                 session,
                 tab,
@@ -1072,6 +1121,35 @@ impl Workspace {
                 }
                 _ => Task::none(),
             };
+        }
+        if let Some(id) = self.active {
+            let searching = self
+                .sessions
+                .get(&id)
+                .is_some_and(|session| session.search.is_some());
+            if searching && key == Key::Named(Named::Escape) && modifiers.is_empty() {
+                return self
+                    .cancel_terminal_search_position(id)
+                    .unwrap_or_else(|| self.close_terminal_search(id));
+            }
+            if modifiers == keyboard::Modifiers::CTRL
+                && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("f"))
+            {
+                if self.terminal_focused
+                    && let Some(task) = self.open_terminal_search(id)
+                {
+                    return task;
+                }
+                if searching && !self.terminal_focused {
+                    return operation::is_focused(TERMINAL_SEARCH).then(move |focused| {
+                        if focused {
+                            Task::done(Message::OpenTerminalSearch(id))
+                        } else {
+                            Task::none()
+                        }
+                    });
+                }
+            }
         }
         let Some(id) = self.active.filter(|_| self.terminal_focused) else {
             return if key == Key::Named(Named::Tab) && modifiers.shift() {

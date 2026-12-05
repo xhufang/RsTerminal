@@ -130,6 +130,12 @@ pub(super) fn terminal_menu(
             TerminalMenuAction::SelectCommand,
             menu.can_select_command,
         ),
+        (
+            Icon::Find,
+            "Find in Terminal",
+            TerminalMenuAction::Find,
+            menu.can_find,
+        ),
     ];
     context_menu(
         menu.position,

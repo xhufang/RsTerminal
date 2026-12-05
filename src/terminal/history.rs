@@ -57,6 +57,13 @@ impl History {
         self.origin - (self.archived.len() + grid.history_size()) as i64
     }
 
+    pub fn completed_history_end(&self, grid: &Grid<Cell>) -> i64 {
+        self.history_ends
+            .back()
+            .copied()
+            .unwrap_or_else(|| self.first(grid))
+    }
+
     pub fn cells<'a>(&'a self, grid: &'a Grid<Cell>, line: i64) -> &'a [Cell] {
         let first_live = self.origin - grid.history_size() as i64;
         if line < first_live {
@@ -584,6 +591,28 @@ impl History {
         (self.line_at_rank(top), position)
     }
 
+    pub fn reveal(&mut self, grid: &Grid<Cell>, line: i64) {
+        let index = self.blocks.partition_point(|block| block.output <= line);
+        if let Some(block) = index
+            .checked_sub(1)
+            .and_then(|index| self.blocks.get_mut(index))
+            && block.collapsed
+            && line < block.end
+        {
+            block.collapsed = false;
+            self.rebuild_folds();
+        }
+        let rank = self.rank(line);
+        let (top, _) = self.viewport(grid);
+        let top = self.rank(top);
+        let page = grid.screen_lines() as i64;
+        if !(top..top + page).contains(&rank) {
+            let (first, bottom) = self.scroll_bounds(grid);
+            let top = (rank - page / 3).clamp(first, bottom);
+            self.top = (top != bottom).then(|| self.line_at_rank(top));
+        }
+    }
+
     pub fn seek_scroll(&mut self, grid: &Grid<Cell>, fraction: f32) {
         let (first, bottom) = self.scroll_bounds(grid);
         let offset = (fraction.clamp(0.0, 1.0) * (bottom - first) as f32).round() as i64;
@@ -623,7 +652,7 @@ fn wraps(cells: &[Cell]) -> bool {
 pub(super) struct EditableInput<'a> {
     history: &'a History,
     grid: &'a Grid<Cell>,
-    start: SelectionPoint,
+    pub start: SelectionPoint,
     pub end: SelectionPoint,
     pub cursor: SelectionPoint,
     pub native_undo: bool,
