@@ -37,8 +37,7 @@ use crate::Message;
 
 const REPOSITORY: &str = "xhufang/RsTerminal";
 const MAX_INSTALLER_SIZE: u64 = 256 * 1024 * 1024;
-const MAX_RELEASE_PAGE_SIZE: u64 = 8 * 1024 * 1024;
-const RELEASES_PER_PAGE: usize = 30;
+const MAX_UPDATE_MANIFEST_SIZE: u64 = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub(crate) const CURRENT_VERSION: &str = match option_env!("RSTERMINAL_RELEASE_VERSION") {
@@ -75,9 +74,13 @@ impl Installer {
 }
 
 #[derive(Deserialize)]
+struct UpdateManifest {
+    releases: Vec<Release>,
+}
+
+#[derive(Deserialize)]
 struct Release {
     tag_name: String,
-    draft: bool,
     prerelease: bool,
     assets: Vec<Asset>,
 }
@@ -85,9 +88,8 @@ struct Release {
 #[derive(Deserialize)]
 struct Asset {
     name: String,
-    state: String,
     size: u64,
-    digest: Option<String>,
+    digest: String,
 }
 
 pub(crate) fn task<T: Send + 'static>(
@@ -116,63 +118,53 @@ pub(crate) fn task<T: Send + 'static>(
 pub(crate) fn check() -> io::Result<Option<Installer>> {
     let current = Version::parse(CURRENT_VERSION).map_err(io::Error::other)?;
     let arch = native_architecture()?;
-    let headers = "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2026-03-10\r\n";
+    let path = format!("/{REPOSITORY}/refs/heads/update-manifest/latest.json");
+    let response = Response::get(w!("raw.githubusercontent.com"), &path)?;
+    let mut body = Vec::new();
+    response
+        .take(MAX_UPDATE_MANIFEST_SIZE + 1)
+        .read_to_end(&mut body)?;
+    if body.len() as u64 > MAX_UPDATE_MANIFEST_SIZE {
+        return Err(io::Error::other("The update manifest is too large."));
+    }
+    let manifest: UpdateManifest = serde_json::from_slice(&body)?;
+
     let mut latest = current.clone();
     let mut installer = None;
-    let mut page = 1;
-    loop {
-        let path = format!("/repos/{REPOSITORY}/releases?per_page={RELEASES_PER_PAGE}&page={page}");
-        let response = Response::get(w!("api.github.com"), &path, headers)?;
-        let mut body = Vec::new();
-        response
-            .take(MAX_RELEASE_PAGE_SIZE + 1)
-            .read_to_end(&mut body)?;
-        if body.len() as u64 > MAX_RELEASE_PAGE_SIZE {
-            return Err(io::Error::other(
-                "The GitHub release response is too large.",
-            ));
+    for release in manifest.releases {
+        let Some(version) = release.tag_name.strip_prefix('v') else {
+            continue;
+        };
+        let Ok(candidate) = Version::parse(version) else {
+            continue;
+        };
+        if release.prerelease != !candidate.pre.is_empty()
+            || (release.prerelease
+                && (current.pre.is_empty() || !candidate.pre.as_str().starts_with("beta.")))
+            || !candidate.cmp_precedence(&latest).is_gt()
+        {
+            continue;
         }
-        let releases: Vec<Release> = serde_json::from_slice(&body)?;
-        let last_page = releases.len() < RELEASES_PER_PAGE;
-        for release in releases {
-            let Some(version) = release.tag_name.strip_prefix('v') else {
-                continue;
-            };
-            let Ok(candidate) = Version::parse(version) else {
-                continue;
-            };
-            if release.draft
-                || release.prerelease != !candidate.pre.is_empty()
-                || (release.prerelease
-                    && (current.pre.is_empty() || !candidate.pre.as_str().starts_with("beta.")))
-                || !candidate.cmp_precedence(&latest).is_gt()
-            {
-                continue;
-            }
-            let name = format!("RsTerminal_{version}_{arch}-setup.exe");
-            let Some(asset) = release.assets.into_iter().find(|asset| {
-                asset.name == name
-                    && asset.state == "uploaded"
-                    && (1..=MAX_INSTALLER_SIZE).contains(&asset.size)
-            }) else {
-                continue;
-            };
-            let Some(sha256) = asset.digest.as_deref().and_then(parse_sha256) else {
-                continue;
-            };
-            latest = candidate;
-            installer = Some(Installer {
-                tag: release.tag_name,
-                name,
-                size: asset.size,
-                sha256,
-            });
-        }
-        if last_page {
-            return Ok(installer);
-        }
-        page += 1;
+        let name = format!("RsTerminal_{version}_{arch}-setup.exe");
+        let Some(asset) = release
+            .assets
+            .into_iter()
+            .find(|asset| asset.name == name && (1..=MAX_INSTALLER_SIZE).contains(&asset.size))
+        else {
+            continue;
+        };
+        let Some(sha256) = parse_sha256(&asset.digest) else {
+            continue;
+        };
+        latest = candidate;
+        installer = Some(Installer {
+            tag: release.tag_name,
+            name,
+            size: asset.size,
+            sha256,
+        });
     }
+    Ok(installer)
 }
 
 fn native_architecture() -> io::Result<&'static str> {
@@ -211,7 +203,7 @@ pub(crate) fn install(installer: Installer) -> io::Result<()> {
         "/{REPOSITORY}/releases/download/{}/{}",
         installer.tag, installer.name
     );
-    let mut response = Response::get(w!("github.com"), &path, "")?.take(installer.size + 1);
+    let mut response = Response::get(w!("github.com"), &path)?.take(installer.size + 1);
     let mut file = tempfile::Builder::new()
         .prefix("RsTerminal-Setup-")
         .suffix(".exe")
@@ -294,10 +286,9 @@ struct Response {
 }
 
 impl Response {
-    fn get(host: PCWSTR, path: &str, headers: &str) -> io::Result<Self> {
+    fn get(host: PCWSTR, path: &str) -> io::Result<Self> {
         let started = Instant::now();
         let path: Vec<_> = path.encode_utf16().chain([0]).collect();
-        let headers: Vec<_> = headers.encode_utf16().collect();
         let none = PCWSTR::null();
         // SAFETY: The handles belong to this synchronous request, and all buffers stay live.
         unsafe {
@@ -319,14 +310,7 @@ impl Response {
                 null(),
                 WINHTTP_FLAG_SECURE,
             ))?;
-            WinHttpSendRequest(
-                request.0,
-                (!headers.is_empty()).then_some(headers.as_slice()),
-                None,
-                0,
-                0,
-                0,
-            )?;
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
             WinHttpReceiveResponse(request.0, null_mut())?;
             let mut status = 0u32;
             let mut length = std::mem::size_of_val(&status) as u32;

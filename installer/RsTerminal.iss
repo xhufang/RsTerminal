@@ -13,6 +13,7 @@ DisableProgramGroupPage=yes
 ArchitecturesAllowed={#AppArchitecture}
 ArchitecturesInstallIn64BitMode={#AppArchitecture}
 MinVersion=10.0.17763
+SetupIconFile=..\design\RsTerminal-Icon.ico
 UninstallDisplayIcon={app}\rs-terminal.exe
 CloseApplications=yes
 RestartApplications=no

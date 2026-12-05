@@ -1,0 +1,74 @@
+name: Publish update manifest
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/update-manifest.yml]
+  release:
+    types: [published, edited, unpublished, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-manifest
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate manifest from published releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp \
+            -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -c '{
+              releases: ([
+                .[][]
+                | select(.draft == false and .published_at != null)
+                | select(.tag_name | startswith("v"))
+                | (.tag_name | ltrimstr("v")) as $version
+                | {
+                    tag_name,
+                    prerelease,
+                    assets: ([
+                      .assets[]
+                      | select(.name == "RsTerminal_\($version)_x64-setup.exe"
+                            or .name == "RsTerminal_\($version)_arm64-setup.exe")
+                      | select(.state == "uploaded" and .size > 0 and .size <= 268435456)
+                      | select((.digest // "") | test("^sha256:[a-fA-F0-9]{64}$"))
+                      | {name, size, digest}
+                    ] | sort_by(.name))
+                  }
+                | select(.assets | length > 0)
+              ] | sort_by(.tag_name))
+            }' > "$RUNNER_TEMP/rsterminal-update-manifest.json"
+
+      - name: Publish manifest to update-manifest branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git --hostname github.com
+          git init --initial-branch=update-manifest "$RUNNER_TEMP/update-manifest"
+          cd "$RUNNER_TEMP/update-manifest"
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          if git ls-remote --exit-code origin refs/heads/update-manifest > /dev/null; then
+            git fetch --depth=1 origin refs/heads/update-manifest
+            git switch --detach FETCH_HEAD
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then exit "$status"; fi
+          fi
+
+          cp "$RUNNER_TEMP/rsterminal-update-manifest.json" latest.json
+          git add -- latest.json
+          if git diff --cached --quiet -- latest.json; then exit 0; fi
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m 'Update release manifest'
+          git push origin HEAD:refs/heads/update-manifest
