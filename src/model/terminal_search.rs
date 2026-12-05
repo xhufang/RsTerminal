@@ -20,6 +20,12 @@ pub(crate) struct TerminalSearch {
     pending: Option<SearchJob>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum SearchChange {
+    Query(String),
+    ToggleCaseSensitivity,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SearchNavigation {
     First,
@@ -89,6 +95,7 @@ impl Session {
 
         let screen = screen.clone();
         let query = search.query.clone();
+        let case_sensitive = self.search_case_sensitive;
         let revision = search.revision;
         let refresh_from = search.result.as_ref().map(|result| result.refresh_from);
         let token = canceled.clone();
@@ -98,7 +105,13 @@ impl Session {
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(120));
                 if !canceled.load(Ordering::Relaxed) {
-                    let update = screen.search_output(&query, revision, refresh_from, &canceled);
+                    let update = screen.search_output(
+                        &query,
+                        case_sensitive,
+                        revision,
+                        refresh_from,
+                        &canceled,
+                    );
                     let _ = sender.send(update);
                 }
             });
@@ -139,7 +152,7 @@ impl Workspace {
         ]))
     }
 
-    pub fn change_terminal_search(&mut self, id: usize, query: String) -> Task<Message> {
+    pub fn change_terminal_search(&mut self, id: usize, change: SearchChange) -> Task<Message> {
         if !self.terminal_available(id) {
             return Task::none();
         }
@@ -153,14 +166,25 @@ impl Workspace {
         else {
             return Task::none();
         };
-        if let Some(search) = &mut session.search {
-            search.query = query;
-            search.current = None;
-            search.position_input = None;
-            self.terminal_focused = false;
-            return session.start_search(id, bounds.revision);
+        let Some(search) = &mut session.search else {
+            return Task::none();
+        };
+        search.current = None;
+        search.position_input = None;
+        self.terminal_focused = false;
+        match change {
+            SearchChange::Query(query) => {
+                search.query = query;
+                session.start_search(id, bounds.revision)
+            }
+            SearchChange::ToggleCaseSensitivity => {
+                session.search_case_sensitive = !session.search_case_sensitive;
+                Task::batch([
+                    operation::focus(TERMINAL_SEARCH),
+                    session.start_search(id, bounds.revision),
+                ])
+            }
         }
-        Task::none()
     }
 
     pub fn finish_terminal_search(
