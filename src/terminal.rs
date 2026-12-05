@@ -1,3 +1,4 @@
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -17,12 +18,15 @@ mod directory;
 mod highlight;
 mod history;
 mod paint;
+mod search;
 mod selection;
 mod undo;
 
 use directory::Directory;
 use history::{EditableInput, History, LogicalRows};
 use paint::{Painter, Palette, content_end};
+use search::SearchHighlights;
+pub(crate) use search::{SearchResult, SearchUpdate};
 pub(crate) use selection::{MouseSelection, SelectionPoint};
 use selection::{Rows, Selection};
 
@@ -58,10 +62,9 @@ pub(crate) enum Input<'a> {
         text: &'a str,
         has_next: bool,
     },
-    MoveCursor {
+    ExtendSelection {
         revision: u64,
         point: SelectionPoint,
-        extend: bool,
     },
 }
 
@@ -98,13 +101,14 @@ pub(crate) struct Screen {
     pub columns: usize,
     pub selection_revision: u64,
     pub scroll_position: Option<ScrollPosition>,
+    pub searchable: bool,
 }
 
 impl Screen {
     pub fn empty(appearance: Appearance) -> Self {
         let colors = appearance.colors();
         Self {
-            content: ScreenContent::Plain(String::new()),
+            content: ScreenContent::Plain(Arc::default()),
             foreground: colors.terminal_foreground,
             background: colors.terminal,
             cursor_color: colors.terminal_cursor,
@@ -113,19 +117,43 @@ impl Screen {
             columns: 0,
             selection_revision: 0,
             scroll_position: None,
+            searchable: false,
         }
     }
 }
 
+#[derive(Clone, PartialEq)]
 pub(crate) enum ScreenContent {
-    Plain(String),
-    Rich(Vec<Span<'static>>),
+    Plain(Arc<str>),
+    Rich(Arc<[Span<'static>]>),
 }
 
 pub(crate) struct ScreenRow {
     pub line: i64,
     pub number: Option<RowNumber>,
     pub fold: Option<(i64, bool)>,
+    pub text_columns: TextColumns,
+}
+
+pub(crate) enum TextColumns {
+    SingleByte(usize),
+    Offsets(Box<[usize]>),
+}
+
+impl TextColumns {
+    pub fn column_at(&self, byte: usize) -> usize {
+        match self {
+            Self::SingleByte(end) => byte.min(*end),
+            Self::Offsets(offsets) => offsets.partition_point(|&offset| offset <= byte) - 1,
+        }
+    }
+
+    pub fn byte_at(&self, column: usize) -> usize {
+        match self {
+            Self::SingleByte(end) => column.min(*end),
+            Self::Offsets(offsets) => offsets[column.min(offsets.len() - 1)],
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -189,6 +217,8 @@ struct Emulator {
     sequence_parser: Parser,
     replies: Replies,
     history: History,
+    search_revision: u64,
+    output_revision: u64,
     selection: Selection,
     undo: undo::History,
     directory: Option<Directory>,
@@ -230,6 +260,8 @@ impl Terminal {
                 sequence_parser: Parser::new(),
                 replies,
                 history: History::default(),
+                search_revision: 0,
+                output_revision: 0,
                 selection: Selection::default(),
                 undo: undo::History::default(),
                 directory: None,
@@ -250,6 +282,9 @@ impl Terminal {
         for chunk in bytes.chunks(OUTPUT_CHUNK_BYTES) {
             terminal.advance(chunk);
         }
+        if !bytes.is_empty() {
+            terminal.output_revision = terminal.output_revision.wrapping_add(1);
+        }
         terminal.observe_prompt();
         std::mem::take(&mut *terminal.replies.0.lock().unwrap())
     }
@@ -266,6 +301,7 @@ impl Terminal {
     pub fn finish_sync(&self) -> Vec<u8> {
         let mut terminal = self.emulator.lock().unwrap();
         terminal.parse(Processor::stop_sync);
+        terminal.output_revision = terminal.output_revision.wrapping_add(1);
         terminal.observe_prompt();
         std::mem::take(&mut *terminal.replies.0.lock().unwrap())
     }
@@ -277,11 +313,13 @@ impl Terminal {
             history,
             parser,
             selection,
+            search_revision,
             ..
         } = &mut *terminal;
         let reflow = grid.columns() != size.columns();
         if reflow || grid.screen_lines() != size.screen_lines() {
             selection.reset();
+            *search_revision = search_revision.wrapping_add(1);
         }
         let alternate = grid.mode().contains(TermMode::ALT_SCREEN);
         if reflow && !alternate {
@@ -327,16 +365,41 @@ impl Terminal {
 
     pub fn select(&self, revision: u64, point: SelectionPoint, extend: bool) {
         let mut terminal = self.emulator.lock().unwrap();
+        if revision != terminal.selection.revision {
+            return;
+        }
+        let command_end = if extend {
+            terminal.selection.command_input_end
+        } else {
+            terminal
+                .editable_input()
+                .filter(|input| input.contains_line(point.line))
+                .map(|input| input.end)
+        };
         let Emulator {
             grid,
             history,
             selection,
             ..
         } = &mut *terminal;
-        if revision == selection.revision {
-            let history = (!grid.mode().contains(TermMode::ALT_SCREEN)).then_some(&*history);
-            selection.update(point, Rows::new(grid.grid(), history), extend);
+        let history = (!grid.mode().contains(TermMode::ALT_SCREEN)).then_some(&*history);
+        selection.update(point, Rows::new(grid.grid(), history), extend);
+        selection.command_input_end = command_end;
+    }
+
+    pub fn command_drag_range(
+        &self,
+        revision: u64,
+        line: i64,
+    ) -> Option<RangeInclusive<SelectionPoint>> {
+        let terminal = self.emulator.lock().unwrap();
+        if revision != terminal.selection.revision || self.paste_waiting.load(Ordering::Acquire) {
+            return None;
         }
+        let input = terminal
+            .editable_input()
+            .filter(|input| input.contains_line(line))?;
+        Some(input.start..=input.end)
     }
 
     pub fn select_mouse(&self, revision: u64, target: MouseSelection) -> bool {
@@ -375,6 +438,8 @@ impl Terminal {
         let terminal = self.emulator.lock().unwrap();
         if terminal.selection.command_input_end.is_some()
             && let Some((input, selection)) = terminal.editable_selection()
+            && selection.start >= input.start
+            && input.contains_line(selection.end.line)
         {
             return Some(input.text(selection.start, selection.end));
         }
@@ -488,10 +553,10 @@ impl Terminal {
                 {
                     return Ok(false);
                 }
-                return terminal.position_selection(Direction::Right, false, send);
+                return terminal.finish_pointer_selection(send);
             }
             Input::CollapseSelection(direction) => {
-                return terminal.position_selection(direction, true, send);
+                return terminal.collapse_selection(direction, send);
             }
             Input::Paste { text, selection } => {
                 pasted_command = !mode.contains(TermMode::BRACKETED_PASTE) && text.contains('\n');
@@ -516,28 +581,13 @@ impl Terminal {
                 };
                 (bytes, None)
             }
-            Input::MoveCursor {
-                revision,
-                point,
-                extend,
-            } => {
+            Input::ExtendSelection { revision, point } => {
                 if revision != terminal.selection.revision
                     || self.paste_waiting.load(Ordering::Acquire)
                 {
                     return Ok(false);
                 }
-                if extend {
-                    return terminal.select_in_command(CommandSelectionTarget::Point(point), send);
-                }
-                let Some(input) = terminal
-                    .editable_input()
-                    .filter(|input| input.contains_line(point.line))
-                else {
-                    return Ok(false);
-                };
-                let offset = input.offset(point);
-                undo_update = terminal.prepare_undo_motion(undo::Motion::To(offset));
-                (command_position_keys(offset, mode), None)
+                return terminal.select_in_command(CommandSelectionTarget::Point(point), send);
             }
             Input::Command { text, has_next } => {
                 if !terminal.at_prompt() {
@@ -626,11 +676,23 @@ impl Terminal {
         self.redraw_pending.store(false, Ordering::Release);
     }
 
-    pub fn screen(&self, appearance: Appearance) -> Screen {
+    pub fn screen(
+        &self,
+        appearance: Appearance,
+        search: Option<(&SearchResult, Option<usize>)>,
+    ) -> Screen {
         let terminal = self.emulator.lock().unwrap();
         let content = terminal.grid.renderable_content();
         let grid = terminal.grid.grid();
         let alternate = content.mode.contains(TermMode::ALT_SCREEN);
+        let (mut matches, active_match) = search
+            .filter(|(result, _)| !alternate && result.revision == terminal.search_revision)
+            .map_or((&[][..], None), |(result, active)| {
+                (
+                    result.matches(),
+                    active.and_then(|index| result.matches().get(index)),
+                )
+            });
         let rows = Rows::new(grid, (!alternate).then_some(&terminal.history));
         let selection = terminal.selection.cells(&rows);
         let palette = Palette::new(content.colors, appearance);
@@ -642,6 +704,7 @@ impl Terminal {
             rows: Vec::with_capacity(grid.screen_lines()),
             columns: grid.columns(),
             selection_revision: terminal.selection.revision,
+            searchable: !alternate,
             ..Screen::empty(appearance)
         };
         let cursor = (content.cursor.shape != CursorShape::Hidden).then_some(content.cursor.point);
@@ -694,6 +757,12 @@ impl Terminal {
             } else {
                 cells
             };
+            matches = &matches[matches.partition_point(|item| item.end.line < line)..];
+            let search = SearchHighlights {
+                line,
+                matches: &matches[..matches.partition_point(|item| item.start.line <= line)],
+                active: active_match,
+            };
             let has_text = painter.row(
                 cells,
                 content_end,
@@ -701,12 +770,14 @@ impl Terminal {
                 !alternate,
                 previous == Some(line - 1),
                 selected,
+                search,
             );
             if let Some(cursor) = cursor.filter(|cursor| cursor.line == grid_line) {
                 screen.cursor = Some((screen.rows.len(), cursor.column.0));
             }
             screen.rows.push(ScreenRow {
                 line,
+                text_columns: painter.text_columns(),
                 number: (!alternate && (grid_line <= grid.cursor.point.line || has_text)).then(
                     || {
                         if terminal.history.is_continuation(grid, line) {
@@ -882,10 +953,33 @@ impl Emulator {
         })
     }
 
-    fn position_selection(
+    fn finish_pointer_selection(
+        &mut self,
+        send: impl FnOnce(Vec<u8>) -> Result<(), &'static str>,
+    ) -> Result<bool, &'static str> {
+        let Some((anchor, active)) = self.selection.endpoints() else {
+            return Ok(false);
+        };
+        let Some(input) = self.editable_input() else {
+            return Ok(false);
+        };
+        let offset = input.offset(active);
+        if !input.contains_line(anchor.line) && input.offset(anchor) == offset {
+            return Ok(false);
+        }
+        let Some(caret) = input.point(offset) else {
+            return Ok(false);
+        };
+        let input_end = input.end;
+        self.move_command_caret(offset, send)?;
+        self.selection.command_input_end = Some(input_end);
+        self.selection.command_caret = Some(caret);
+        Ok(true)
+    }
+
+    fn collapse_selection(
         &mut self,
         direction: Direction,
-        collapse: bool,
         send: impl FnOnce(Vec<u8>) -> Result<(), &'static str>,
     ) -> Result<bool, &'static str> {
         let Some((_, selection)) = self.editable_selection() else {
@@ -895,13 +989,20 @@ impl Emulator {
             Direction::Left => selection.offset,
             Direction::Right => selection.offset + selection.len,
         };
+        self.move_command_caret(offset, send)?;
+        self.selection.reset();
+        Ok(true)
+    }
+
+    fn move_command_caret(
+        &mut self,
+        offset: usize,
+        send: impl FnOnce(Vec<u8>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
         let update = self.prepare_undo_motion(undo::Motion::To(offset));
         send(command_position_keys(offset, *self.grid.mode()))?;
         self.undo.apply(update);
-        if collapse {
-            self.selection.reset();
-        }
-        Ok(true)
+        Ok(())
     }
 
     fn select_in_command(
@@ -919,14 +1020,17 @@ impl Emulator {
             return Ok(true);
         }
         let cursor = input.offset(input.cursor);
-        let command_selection = self.selection.command_input_end.is_some();
+        let command_selection = self.selection.command_caret.is_some();
         let (anchor, active) = self
             .selection
             .endpoints()
             .map(|(anchor, end)| (input.offset(anchor), input.offset(end)))
             .filter(|(anchor, end)| command_selection || anchor != end)
             .unwrap_or((cursor, cursor));
-        let previous_caret = command_selection.then_some(anchor.max(active));
+        let previous_caret = self
+            .selection
+            .command_caret
+            .map(|point| input.offset(point));
         let (anchor, next) = match target {
             CommandSelectionTarget::Step(Direction::Left) => (anchor, active.checked_sub(1)),
             CommandSelectionTarget::Step(Direction::Right) => (anchor, active.checked_add(1)),
@@ -1031,6 +1135,7 @@ impl Emulator {
         {
             self.history.clear_screen();
             self.selection.reset();
+            self.search_revision = self.search_revision.wrapping_add(1);
             self.undo = undo::History::default();
             if clear_scrollback {
                 self.clear_requested_at = None;
@@ -1052,6 +1157,9 @@ impl Emulator {
         let pinned = self.grid.grid().display_offset();
         self.grid.grid_mut().scroll_display(Scroll::Bottom);
         let now_alternate = self.grid.mode().contains(TermMode::ALT_SCREEN);
+        if alternate != now_alternate || after < before || (before > 0 && pinned == 0) {
+            self.search_revision = self.search_revision.wrapping_add(1);
+        }
         if alternate != now_alternate {
             self.undo = undo::History::default();
         }

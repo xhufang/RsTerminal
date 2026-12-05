@@ -78,6 +78,9 @@ pub(crate) enum Icon {
     Cut,
     Paste,
     SelectAll,
+    Find,
+    FirstMatch,
+    LastMatch,
     #[cfg(windows)]
     Update,
 }
@@ -176,6 +179,9 @@ const GLYPHS: &[(u8, &str)] = &[
         16,
         "<path d='M5 2H2v3m9-3h3v3m0 6v3h-3m-6 0H2v-3m3-6h6m-6 3h6m-6 3h6'/>",
     ),
+    (16, "<circle cx='7' cy='7' r='4.25'/><path d='m10 10 4 4'/>"),
+    (12, "<path d='M2.5 3h7M3 8.5l3-3 3 3'/>"),
+    (12, "<path d='M2.5 9h7M3 3.5l3 3 3-3'/>"),
     #[cfg(windows)]
     (
         16,

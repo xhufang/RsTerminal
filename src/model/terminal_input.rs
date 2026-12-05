@@ -30,6 +30,7 @@ pub(crate) enum TerminalMenuAction {
     Cut,
     Paste,
     SelectCommand,
+    Find,
 }
 
 #[derive(Clone, Copy)]
@@ -41,6 +42,7 @@ pub(crate) struct TerminalMenu {
     pub can_cut: bool,
     pub can_paste: bool,
     pub can_select_command: bool,
+    pub can_find: bool,
 }
 
 impl Workspace {
@@ -60,7 +62,8 @@ impl Workspace {
         };
         let can_copy = screen.selected_text().is_some();
         let can_paste = tab.is_some() && session.is_connected();
-        if !can_copy && !can_paste {
+        let can_find = screen.search_bounds().is_some();
+        if !can_copy && !can_paste && !can_find {
             return false;
         }
         self.terminal_menu = Some(TerminalMenu {
@@ -71,6 +74,7 @@ impl Workspace {
             can_cut: can_paste && screen.command_selection().is_some(),
             can_paste,
             can_select_command: can_paste && screen.has_editable_command(),
+            can_find,
         });
         self.terminal_focused = true;
         true
@@ -105,6 +109,9 @@ impl Workspace {
                 session.handle_command_input(Input::SelectCommand(CommandSelectionTarget::All));
                 Task::none()
             }
+            TerminalMenuAction::Find => self
+                .open_terminal_search(menu.session)
+                .unwrap_or_else(Task::none),
             _ => Task::none(),
         }
     }
@@ -194,23 +201,14 @@ impl Workspace {
         }
     }
 
-    pub fn move_terminal_cursor(
+    pub fn extend_terminal_selection(
         &mut self,
         id: usize,
         tab: Uuid,
         revision: u64,
         point: SelectionPoint,
-        extend: bool,
     ) {
-        self.pointer_terminal_input(
-            id,
-            tab,
-            Input::MoveCursor {
-                revision,
-                point,
-                extend,
-            },
-        );
+        self.pointer_terminal_input(id, tab, Input::ExtendSelection { revision, point });
     }
 
     pub fn finish_terminal_selection(
@@ -265,7 +263,7 @@ impl Workspace {
                 .is_some_and(|session| session.is_connected() && session.terminal_id() == Some(tab))
     }
 
-    fn terminal_available(&self, id: usize) -> bool {
+    pub(super) fn terminal_available(&self, id: usize) -> bool {
         #[cfg(windows)]
         if self.update_dialog.is_some() {
             return false;

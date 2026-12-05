@@ -8,8 +8,9 @@ use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb};
 use iced::widget::text::Span;
 use iced::{Color, Font, color, font};
 
-use super::ScreenContent;
 use super::highlight::{self, Mark};
+use super::search::SearchHighlights;
+use super::{ScreenContent, SelectionPoint, TextColumns};
 use crate::style::{Appearance, TERMINAL_FONT};
 
 // IDEA's Islands Light console inherits these ANSI colors from Default.
@@ -79,6 +80,8 @@ pub(super) struct Palette<'a> {
     ansi: &'static [Color; 16],
     semantic: highlight::Palette,
     selection: (Color, Color),
+    search_match: (Color, Color),
+    active_match: (Color, Color),
     pub foreground: Color,
     pub background: Color,
     pub cursor: Color,
@@ -96,6 +99,8 @@ impl<'a> Palette<'a> {
             ansi,
             semantic: highlight::Palette::new(ansi, log_ansi, theme.terminal_muted),
             selection: (theme.ink, theme.selected),
+            search_match: (theme.ink, theme.rule),
+            active_match: (theme.terminal, theme.accent),
             foreground: colors[NamedColor::Foreground].map_or(theme.terminal_foreground, rgb),
             background: colors[NamedColor::Background].map_or(theme.terminal, rgb),
             cursor: colors[NamedColor::Cursor].map_or(theme.terminal_cursor, rgb),
@@ -264,10 +269,10 @@ impl Runs {
 
     fn finish(mut self) -> ScreenContent {
         if self.spans.is_empty() && self.decoration == Decoration::default() {
-            return ScreenContent::Plain(self.value);
+            return ScreenContent::Plain(self.value.into());
         }
         self.flush();
-        ScreenContent::Rich(self.spans)
+        ScreenContent::Rich(self.spans.into())
     }
 }
 
@@ -309,6 +314,7 @@ impl<'a> Painter<'a> {
         highlight: bool,
         adjacent: bool,
         selected: Option<Range<usize>>,
+        search: SearchHighlights<'_>,
     ) -> bool {
         let wrap = cells
             .last()
@@ -349,6 +355,7 @@ impl<'a> Painter<'a> {
         }
 
         let mut marks = self.marks.iter().peekable();
+        let mut matches = search.matches.iter().peekable();
         for (column, (cell, offsets)) in cells.iter().zip(self.offsets.windows(2)).enumerate() {
             let start = offsets[0];
             let end = offsets[1];
@@ -363,17 +370,43 @@ impl<'a> Painter<'a> {
                 .copied()
                 .filter(|mark| mark.range.contains(&start));
             let mut decoration = self.palette.decoration(cell, mark);
-            if selected
+            let point = SelectionPoint {
+                line: search.line,
+                column,
+            };
+            while matches.peek().is_some_and(|item| item.end <= point) {
+                matches.next();
+            }
+            let colors = if search
+                .active
+                .is_some_and(|item| item.start <= point && point < item.end)
+            {
+                Some(self.palette.active_match)
+            } else if selected
                 .as_ref()
                 .is_some_and(|range| range.contains(&column))
             {
-                let (foreground, background) = self.palette.selection;
+                Some(self.palette.selection)
+            } else if matches.peek().is_some_and(|item| item.start <= point) {
+                Some(self.palette.search_match)
+            } else {
+                None
+            };
+            if let Some((foreground, background)) = colors {
                 decoration.foreground = Some(foreground);
                 decoration.background = Some(background);
             }
             self.runs.push(&self.row[start..end], decoration);
         }
         !self.row.trim_end().is_empty()
+    }
+
+    pub fn text_columns(&self) -> TextColumns {
+        if self.offsets.iter().copied().eq(0..self.offsets.len()) {
+            TextColumns::SingleByte(self.offsets.len() - 1)
+        } else {
+            TextColumns::Offsets(self.offsets.as_slice().into())
+        }
     }
 
     pub fn finish(self) -> ScreenContent {

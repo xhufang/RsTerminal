@@ -1,6 +1,7 @@
 mod file_menu;
 mod files;
 mod terminal_input;
+mod terminal_search;
 mod tree;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -21,6 +22,7 @@ pub(crate) use file_menu::{FileCommand, FileMenu, FileMenuAction, FileTask};
 use files::{Browser, FilePanelHeight};
 pub(crate) use files::{DirectoryDraft, FileAction, FileColumns, FileSelection};
 pub(crate) use terminal_input::{PasteAction, PasteDialog, TerminalMenu, TerminalMenuAction};
+pub(crate) use terminal_search::{SearchNavigation, TerminalSearch};
 use tree::GroupTree;
 pub(crate) use tree::{
     DeleteDraft, Management, MoveDraft, TreeAction, TreeIndex, TreeMenu, TreeTarget,
@@ -100,6 +102,7 @@ pub(crate) enum SessionTarget {
 pub(crate) struct Session {
     pub target: SessionTarget,
     pub screen: Option<Arc<Terminal>>,
+    pub search: Option<TerminalSearch>,
     pub tab: Option<ssh::Tab>,
     #[cfg(windows)]
     local_tab: Option<crate::local::Tab>,
@@ -114,6 +117,7 @@ impl Session {
         Self {
             target,
             screen: None,
+            search: None,
             tab: None,
             #[cfg(windows)]
             local_tab: None,
@@ -695,6 +699,7 @@ impl Workspace {
                     Ok(tab) => {
                         tab.screen.set_visible(self.active == Some(id));
                         session.screen = Some(tab.screen.clone());
+                        session.search = None;
                         session.local_tab = Some(tab);
                         session.status = SessionStatus::Connecting;
                         session.input_error = None;
@@ -729,6 +734,7 @@ impl Workspace {
             Ok(tab) => {
                 tab.screen.set_visible(self.active == Some(id));
                 session.screen = Some(tab.screen.clone());
+                session.search = None;
                 session.tab = Some(tab);
                 session.status = SessionStatus::Connecting;
                 session.input_error = None;

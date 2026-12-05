@@ -23,6 +23,7 @@ pub(crate) enum MouseSelection {
 pub(super) struct Selection {
     pub revision: u64,
     pub command_input_end: Option<SelectionPoint>,
+    pub command_caret: Option<SelectionPoint>,
     endpoints: Option<(SelectionPoint, SelectionPoint)>,
 }
 
@@ -30,6 +31,7 @@ impl Selection {
     pub fn reset(&mut self) {
         self.endpoints = None;
         self.command_input_end = None;
+        self.command_caret = None;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -45,11 +47,12 @@ impl Selection {
     ) {
         self.reset();
         self.command_input_end = Some(input_end);
+        self.command_caret = Some(anchor.max(end));
         self.endpoints = Some((anchor, end));
     }
 
     pub fn select_mouse(&mut self, selection: MouseSelection, rows: Rows<'_>) {
-        self.command_input_end = None;
+        self.command_caret = None;
         self.endpoints = match selection {
             MouseSelection::Word(point) => rows.word(point),
             MouseSelection::Line(line) => rows.logical_line(line),
@@ -74,6 +77,7 @@ impl Selection {
             }
         } else {
             self.command_input_end = None;
+            self.command_caret = None;
             self.endpoints = Some((point, point));
         }
     }
@@ -187,30 +191,59 @@ impl<'a> Rows<'a> {
             point.column = point.column.checked_sub(1)?;
         }
         let cell = &cells[point.column];
-        if cell.c.is_whitespace() || cell.flags.contains(Flags::HIDDEN) {
+        if cell.c.is_whitespace()
+            || cell
+                .flags
+                .intersects(Flags::HIDDEN | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
             return None;
         }
         let mut start = point;
         let mut last = point;
         if word_cell(cell) {
-            while let Some(previous) = self.previous_cell(start)
+            while let Some(previous) = self.adjacent_character(start, Self::previous_cell)
                 && word_cell(&self.cells(previous.line)[previous.column])
             {
                 start = previous;
             }
-            while let Some(next) = self.next_cell(last)
+            while let Some(next) = self.adjacent_character(last, Self::next_cell)
                 && word_cell(&self.cells(next.line)[next.column])
             {
                 last = next;
             }
         }
+        let mut end = last.column + 1;
+        if self
+            .cells(last.line)
+            .get(end)
+            .is_some_and(|next| next.flags.contains(Flags::WIDE_CHAR_SPACER))
+        {
+            end += 1;
+        }
         Some((
             start,
             SelectionPoint {
                 line: last.line,
-                column: last.column + 1,
+                column: end,
             },
         ))
+    }
+
+    fn adjacent_character(
+        &self,
+        mut point: SelectionPoint,
+        step: fn(&Self, SelectionPoint) -> Option<SelectionPoint>,
+    ) -> Option<SelectionPoint> {
+        while let Some(next) = step(self, point) {
+            if !self.cells(next.line)[next.column]
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                return Some(next);
+            }
+            point = next;
+        }
+        None
     }
 
     fn logical_line(&self, line: i64) -> Option<(SelectionPoint, SelectionPoint)> {
@@ -284,11 +317,6 @@ impl<'a> Rows<'a> {
 }
 
 fn word_cell(cell: &Cell) -> bool {
-    cell.flags
-        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-        || (!cell.c.is_whitespace()
-            && !matches!(
-                cell.c,
-                '\'' | '"' | '`' | '|' | '&' | ';' | '(' | ')' | '<' | '>'
-            ))
+    !cell.flags.contains(Flags::HIDDEN)
+        && (cell.c.is_alphanumeric() || matches!(cell.c, '_' | '-' | '~' | '$' | '%' | '+' | '#'))
 }
