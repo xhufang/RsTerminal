@@ -22,7 +22,7 @@ pub(crate) use file_menu::{FileCommand, FileMenu, FileMenuAction, FileTask};
 use files::{Browser, FilePanelHeight};
 pub(crate) use files::{DirectoryDraft, FileAction, FileColumns, FileSelection};
 pub(crate) use terminal_input::{PasteAction, PasteDialog, TerminalMenu, TerminalMenuAction};
-pub(crate) use terminal_search::{SearchNavigation, TerminalSearch};
+pub(crate) use terminal_search::{SearchChange, SearchNavigation, TerminalSearch};
 use tree::GroupTree;
 pub(crate) use tree::{
     DeleteDraft, Management, MoveDraft, TreeAction, TreeIndex, TreeMenu, TreeTarget,
@@ -103,6 +103,7 @@ pub(crate) struct Session {
     pub target: SessionTarget,
     pub screen: Option<Arc<Terminal>>,
     pub search: Option<TerminalSearch>,
+    pub search_case_sensitive: bool,
     pub tab: Option<ssh::Tab>,
     #[cfg(windows)]
     local_tab: Option<crate::local::Tab>,
@@ -118,6 +119,7 @@ impl Session {
             target,
             screen: None,
             search: None,
+            search_case_sensitive: false,
             tab: None,
             #[cfg(windows)]
             local_tab: None,

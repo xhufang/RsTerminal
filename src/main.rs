@@ -29,8 +29,8 @@ use iced::window::settings::platform::CornerPreference;
 use iced::{Event, Point, Size, Task, event, window};
 use model::{
     AuthChoice, ConnectionFilter, Field, FileAction, FileMenuAction, GroupChoice, Password,
-    PasteAction, SearchNavigation, TabAction, TerminalMenuAction, TreeAction, TreeIndex, TreeMenu,
-    TreeTarget, WindowState, Workspace,
+    PasteAction, SearchChange, SearchNavigation, TabAction, TerminalMenuAction, TreeAction,
+    TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
 };
 use uuid::Uuid;
 
@@ -229,7 +229,7 @@ pub(crate) enum Message {
     CloseTerminalMenu,
     RunTerminalMenuAction(TerminalMenuAction),
     OpenTerminalSearch(usize),
-    ChangeTerminalSearch(usize, String),
+    ChangeTerminalSearch(usize, SearchChange),
     SubmitTerminalSearch(usize),
     CloseTerminalSearch(usize),
     NavigateTerminalSearch(usize, SearchNavigation),
@@ -845,8 +845,8 @@ impl Workspace {
             Message::OpenTerminalSearch(id) => {
                 return self.open_terminal_search(id).unwrap_or_else(Task::none);
             }
-            Message::ChangeTerminalSearch(id, query) => {
-                return self.change_terminal_search(id, query);
+            Message::ChangeTerminalSearch(id, change) => {
+                return self.change_terminal_search(id, change);
             }
             Message::SubmitTerminalSearch(id) => {
                 let navigation = if self.keyboard_modifiers.shift() {

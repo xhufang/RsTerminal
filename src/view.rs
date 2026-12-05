@@ -16,8 +16,8 @@ use iced::{Alignment, Color, Element, Length, Padding, Theme, border, mouse};
 
 use crate::icons::Icon;
 use crate::model::{
-    ConnectionFilter, Management, SearchNavigation, Session, SessionStatus, SessionTarget,
-    TerminalSearch, TreeTarget, Workspace,
+    ConnectionFilter, Management, SearchChange, SearchNavigation, Session, SessionStatus,
+    SessionTarget, TerminalSearch, TreeTarget, Workspace,
 };
 use crate::storage::Connection;
 use crate::style::*;
@@ -684,7 +684,12 @@ fn terminal(
     if screen.searchable
         && let Some(search) = search
     {
-        layout = layout.push(terminal_search_bar(id, search, colors));
+        layout = layout.push(terminal_search_bar(
+            id,
+            search,
+            session.search_case_sensitive,
+            colors,
+        ));
     }
     let gutter = terminal_gutter(id, &screen.rows, colors);
     let background = screen.background;
@@ -743,6 +748,7 @@ fn terminal(
 fn terminal_search_bar<'a>(
     id: usize,
     search: &'a TerminalSearch,
+    case_sensitive: bool,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
     let matches = search.match_count();
@@ -752,8 +758,19 @@ fn terminal_search_bar<'a>(
         .size(TERMINAL_FONT_SIZE)
         .padding([5, 8])
         .style(connection_input)
-        .on_input(move |query| Message::ChangeTerminalSearch(id, query))
+        .on_input(move |query| Message::ChangeTerminalSearch(id, SearchChange::Query(query)))
         .on_submit(Message::SubmitTerminalSearch(id));
+    let match_case = tooltip(
+        button(interface_text("Aa"))
+            .padding([5, 7])
+            .style(if case_sensitive { selected } else { quiet })
+            .on_press(Message::ChangeTerminalSearch(
+                id,
+                SearchChange::ToggleCaseSensitivity,
+            )),
+        interface_text("Match case"),
+        tooltip::Position::Bottom,
+    );
     let icon_button = |icon: Icon, label, action| {
         tooltip(
             button(icon.draw(colors.tool))
@@ -774,6 +791,7 @@ fn terminal_search_bar<'a>(
     container(
         row![
             query,
+            match_case,
             terminal_search_count(id, search, matches, colors),
             navigation(Icon::FirstMatch, "First match", SearchNavigation::First,),
             navigation(
@@ -849,11 +867,9 @@ fn terminal_search_count<'a>(
         )
         .into()
     } else {
-        let status = if search.searching() {
-            "Searching…"
-        } else if search.failed {
+        let status = if search.failed {
             "Search failed"
-        } else if search.query.is_empty() {
+        } else if search.query.is_empty() || search.searching() {
             ""
         } else {
             "No matches"

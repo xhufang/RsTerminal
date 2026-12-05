@@ -175,6 +175,7 @@ impl Terminal {
     pub fn search_output(
         &self,
         query: &str,
+        case_sensitive: bool,
         revision: u64,
         refresh_from: Option<i64>,
         canceled: &AtomicBool,
@@ -193,7 +194,7 @@ impl Terminal {
             }
             Some(
                 Regex::builder()
-                    .syntax(syntax::Config::new().case_insensitive(true))
+                    .syntax(syntax::Config::new().case_insensitive(!case_sensitive))
                     .build(&pattern)
                     .ok()?,
             )
