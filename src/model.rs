@@ -1,5 +1,6 @@
 mod file_menu;
 mod files;
+mod remote_editor;
 mod terminal_input;
 mod terminal_search;
 mod tree;
@@ -21,6 +22,7 @@ use crate::terminal::{Input, Size, Terminal};
 pub(crate) use file_menu::{FileCommand, FileMenu, FileMenuAction, FileTask};
 use files::{Browser, FilePanelHeight};
 pub(crate) use files::{DirectoryDraft, FileAction, FileColumns, FileSelection};
+pub(crate) use remote_editor::{EditorConfirmation, RemoteEditor, RemoteEditorAction};
 pub(crate) use terminal_input::{PasteAction, PasteDialog, TerminalMenu, TerminalMenuAction};
 pub(crate) use terminal_search::{SearchChange, SearchNavigation, TerminalSearch};
 use tree::GroupTree;
@@ -411,6 +413,7 @@ pub(crate) struct Workspace {
     pub directory_draft: Option<DirectoryDraft>,
     pub file_menu: Option<FileMenu>,
     pub file_task: Option<FileTask>,
+    pub remote_editor: Option<RemoteEditor>,
     #[cfg(windows)]
     pub file_drop: crate::file_drop::DropArea,
     pub storage_error: Option<String>,
@@ -480,6 +483,7 @@ impl Workspace {
             directory_draft: None,
             file_menu: None,
             file_task: None,
+            remote_editor: None,
             #[cfg(windows)]
             file_drop: crate::file_drop::DropArea::default(),
             terminal_size: Size::default(),
@@ -841,6 +845,7 @@ impl Workspace {
                 if let Some(session) = self.live_session(id) {
                     session.status = SessionStatus::Connected;
                 }
+                self.remote_editor_session_ready(id);
                 self.refresh_active_files();
             }
             ssh::Event::Redraw(id) => {
@@ -866,6 +871,9 @@ impl Workspace {
             }
             ssh::Event::FileOperationFinished(tab, id, result) => {
                 self.finish_file_operation(tab, id, result);
+            }
+            ssh::Event::RemoteFileEdited(tab, id, result) => {
+                self.finish_remote_edit(tab, id, result);
             }
             ssh::Event::Closed(id, result) => {
                 if let Some(session) = self.live_session(id) {

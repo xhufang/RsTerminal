@@ -81,6 +81,8 @@ pub(crate) enum Icon {
     Find,
     FirstMatch,
     LastMatch,
+    Lock,
+    Unlock,
     #[cfg(windows)]
     Update,
 }
@@ -182,6 +184,14 @@ const GLYPHS: &[(u8, &str)] = &[
     (16, "<circle cx='7' cy='7' r='4.25'/><path d='m10 10 4 4'/>"),
     (12, "<path d='M2.5 3h7M3 8.5l3-3 3 3'/>"),
     (12, "<path d='M2.5 9h7M3 3.5l3 3 3-3'/>"),
+    (
+        16,
+        "<rect x='3' y='7' width='10' height='7' rx='1.5'/><path d='M5 7V5a3 3 0 0 1 6 0v2M8 10v1'/>",
+    ),
+    (
+        16,
+        "<rect x='3' y='7' width='10' height='7' rx='1.5'/><path d='M5 7V5a3 3 0 0 1 5.7-1.3M8 10v1'/>",
+    ),
     #[cfg(windows)]
     (
         16,

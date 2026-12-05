@@ -5,8 +5,13 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
+mod editor;
 mod operations;
 mod upload;
+pub(crate) use editor::{
+    MAX_EDIT_BYTES, RemoteFile, RemoteFileOperation, RemoteFileResult, edit_remote_file,
+    validate_editor_text,
+};
 #[cfg(windows)]
 pub(crate) use operations::valid_windows_name;
 pub(crate) use operations::{
@@ -90,6 +95,8 @@ pub(crate) struct Metadata {
     pub modified: Option<u32>,
     pub mode: Option<u32>,
     pub owner: Option<String>,
+    ownership: Option<(u32, u32)>,
+    has_extended_attributes: bool,
 }
 
 #[derive(Debug)]
@@ -113,6 +120,7 @@ const HANDLE: u8 = 102;
 const NAME: u8 = 104;
 const OK: u32 = 0;
 const EOF: u32 = 1;
+const NO_SUCH_FILE: u32 = 2;
 const MAX_PACKET: usize = 256 * 1024;
 const ATTR_PERMISSIONS: u32 = 4;
 const PACKET_TIMEOUT: Duration = Duration::from_secs(12);
@@ -142,6 +150,7 @@ pub(crate) struct Sftp<R, W> {
     writer: W,
     next_id: u32,
     limits_extension: bool,
+    posix_rename: bool,
     download_read_size: u32,
     download_read_probed: bool,
     home: Option<Vec<u8>>,
@@ -308,6 +317,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             writer,
             next_id: 1,
             limits_extension: false,
+            posix_rename: false,
             download_read_size: operations::DEFAULT_READ_SIZE,
             download_read_probed: false,
             home: None,
@@ -330,7 +340,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             };
             if name == LIMITS_EXTENSION && version == b"1" {
                 sftp.limits_extension = true;
-                break;
+            } else if name == editor::POSIX_RENAME && version == b"1" {
+                sftp.posix_rename = true;
             }
         }
         Ok(sftp)
@@ -558,10 +569,8 @@ impl<'a> Payload<'a> {
         } else {
             None
         };
-        let uid = if flags & UID_GID != 0 {
-            let uid = self.number()?;
-            self.take(4)?; // Group ID
-            Some(uid)
+        let ownership = if flags & UID_GID != 0 {
+            Some((self.number()?, self.number()?))
         } else {
             None
         };
@@ -574,19 +583,23 @@ impl<'a> Payload<'a> {
         } else {
             None
         };
+        let mut has_extended_attributes = false;
         if flags & EXTENDED != 0 {
             let count = self.number()?;
+            has_extended_attributes = count != 0;
             for _ in 0..count {
                 self.string()?;
                 self.string()?;
             }
         }
-        let owner = owner_name(longname).or_else(|| uid.map(|id| format!("UID {id}")));
+        let owner = owner_name(longname).or_else(|| ownership.map(|(uid, _)| format!("UID {uid}")));
         Ok(Metadata {
             size,
             modified,
             mode,
             owner,
+            ownership,
+            has_extended_attributes,
         })
     }
 }

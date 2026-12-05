@@ -1,6 +1,7 @@
 mod chrome;
 mod editor;
 mod files;
+mod remote_editor;
 mod resize;
 mod terminal_scrollbar;
 mod terminal_selection;
@@ -131,6 +132,13 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             state.can_create_directory(draft),
             colors,
         ));
+    }
+    if let Some(file) = &state.remote_editor {
+        let connected = state.remote_editor_connected();
+        layers = layers.push(remote_editor::dialog(file, connected, colors));
+        if let Some(confirmation) = file.confirmation {
+            layers = layers.push(remote_editor::confirmation(confirmation, connected, colors));
+        }
     }
     if let Some(task) = &state.file_task
         && !task.choosing_destination()

@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod editor_caret;
 #[cfg(windows)]
 mod file_dialog;
 #[cfg(windows)]
@@ -29,8 +30,8 @@ use iced::window::settings::platform::CornerPreference;
 use iced::{Event, Point, Size, Task, event, window};
 use model::{
     AuthChoice, ConnectionFilter, Field, FileAction, FileMenuAction, GroupChoice, Password,
-    PasteAction, SearchChange, SearchNavigation, TabAction, TerminalMenuAction, TreeAction,
-    TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
+    PasteAction, RemoteEditorAction, SearchChange, SearchNavigation, TabAction, TerminalMenuAction,
+    TreeAction, TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
 };
 use uuid::Uuid;
 
@@ -47,6 +48,7 @@ const GROUP_NAME: &str = "group-name";
 const DIRECTORY_NAME: &str = "directory-name";
 const DIRECTORY_PERMISSIONS: &str = "directory-permissions";
 const FILE_TASK_VALUE: &str = "file-task-value";
+const REMOTE_EDITOR_TEXT: &str = "remote-editor-text";
 const TAB_STRIP: &str = "session-tabs";
 const INITIAL_WINDOW_SIZE: Size = Size::new(1273.0, 827.0);
 
@@ -149,6 +151,7 @@ pub(crate) enum Message {
     },
     ResizeSidebar(f32),
     Files(FileAction),
+    RemoteEditor(RemoteEditorAction),
     OpenFileMenu {
         listing: Uuid,
         entry: usize,
@@ -500,6 +503,10 @@ impl Workspace {
                 return self.focus_selected_tab();
             }
             Message::Window(action) => {
+                if matches!(action, WindowAction::Close) && self.remote_editor_blocks_window_close()
+                {
+                    return Task::none();
+                }
                 if matches!(action, WindowAction::Close)
                     && let Err(error) = self.save_group_expansion()
                 {
@@ -554,6 +561,7 @@ impl Workspace {
             }
             Message::ResizeSidebar(width) => self.resize_sidebar(width),
             Message::Files(action) => self.file_action(action),
+            Message::RemoteEditor(action) => return self.remote_editor_action(action),
             Message::OpenFileMenu { listing, entry } => {
                 if self.open_file_menu(listing, entry) {
                     return operation::focus(TERMINAL_FOCUS);
@@ -575,7 +583,7 @@ impl Workspace {
             #[cfg(windows)]
             Message::DownloadDestinationChosen { request, result } => {
                 if self.download_destination_chosen(request, result) {
-                    return operation::focus(TERMINAL_FOCUS);
+                    return self.focus_after_file_dialog();
                 }
             }
             #[cfg(windows)]
@@ -594,7 +602,7 @@ impl Workspace {
             }
             Message::CloseFileTask => {
                 if self.close_file_task() {
-                    return operation::focus(TERMINAL_FOCUS);
+                    return self.focus_after_file_dialog();
                 }
             }
             Message::OpenDirectoryEditor => {
@@ -804,6 +812,7 @@ impl Workspace {
             }
             Message::Ssh(event) => {
                 let file_dialog_open = self.directory_draft.is_some() || self.file_task.is_some();
+                let remote_editor_open = self.remote_editor.is_some();
                 let redraw = matches!(&event, ssh::Event::Redraw(_));
                 self.ssh_event(event);
                 self.check_terminal_paste();
@@ -813,12 +822,11 @@ impl Workspace {
                 } else {
                     Task::none()
                 };
-                if file_dialog_open
-                    && self.directory_draft.is_none()
-                    && self.file_task.is_none()
-                    && self.trust.is_empty()
-                {
-                    return Task::batch([operation::focus(TERMINAL_FOCUS), search]);
+                let file_dialog_closed =
+                    file_dialog_open && self.directory_draft.is_none() && self.file_task.is_none();
+                let remote_editor_closed = remote_editor_open && self.remote_editor.is_none();
+                if (file_dialog_closed || remote_editor_closed) && self.trust.is_empty() {
+                    return Task::batch([self.focus_after_file_dialog(), search]);
                 }
                 return search;
             }
@@ -1092,6 +1100,24 @@ impl Workspace {
             } else {
                 Task::none()
             };
+        }
+        if let Some(editor) = &self.remote_editor {
+            let action = if key == Key::Named(Named::Escape) && modifiers.is_empty() {
+                if editor.confirmation.is_some() {
+                    Some(RemoteEditorAction::Cancel)
+                } else {
+                    Some(RemoteEditorAction::Close)
+                }
+            } else if modifiers == keyboard::Modifiers::CTRL
+                && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("s"))
+            {
+                Some(RemoteEditorAction::Save)
+            } else {
+                None
+            };
+            return action.map_or_else(Task::none, |action| {
+                Task::done(Message::RemoteEditor(action))
+            });
         }
         if self.tree_menu.is_some() || self.management.is_some() {
             return if key == Key::Named(Named::Escape) {

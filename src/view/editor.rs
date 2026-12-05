@@ -892,7 +892,7 @@ pub(super) fn terminal_paste_dialog<'a>(
     )
 }
 
-fn dialog<'a>(
+pub(super) fn dialog<'a>(
     title: &'static str,
     content: Column<'a, Message>,
     width: u32,

@@ -280,6 +280,7 @@ impl Workspace {
             && self.file_menu.is_none()
             && self.directory_draft.is_none()
             && self.file_task.is_none()
+            && self.remote_editor.is_none()
     }
 
     pub fn check_terminal_paste(&mut self) {

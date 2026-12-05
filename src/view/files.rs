@@ -36,6 +36,7 @@ const MIN_WORKSPACE_HEIGHT: f32 = 112.0;
 pub(super) fn context_menu(menu: &FileMenu, colors: &'static Colors) -> Element<'static, Message> {
     use FileMenuAction::{Copy, Run};
     let actions = [
+        (Icon::File, "Open", FileMenuAction::Open),
         (Icon::Trash, "Delete…", Run(FileCommand::Delete)),
         (Icon::Edit, "Rename…", Run(FileCommand::Rename)),
         (Icon::Move, "Move to…", Run(FileCommand::Move)),
@@ -79,6 +80,7 @@ pub(super) fn context_menu(menu: &FileMenu, colors: &'static Colors) -> Element<
         actions
             .into_iter()
             .filter(|(_, _, action)| match action {
+                FileMenuAction::Open => menu.can_open(),
                 Run(FileCommand::Rename) => !menu.is_multiple(),
                 Run(FileCommand::Upload) => menu.can_upload(),
                 _ => true,
@@ -441,7 +443,7 @@ fn directory<'a>(
         } else {
             item
         };
-        let item = if entry.kind.can_open() {
+        let item = if entry.kind.can_open() || entry.kind == Kind::File {
             item.on_double_click(Message::Files(FileAction::Open {
                 listing: id,
                 entry: index,

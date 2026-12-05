@@ -31,6 +31,7 @@ impl FileCommand {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FileMenuAction {
+    Open,
     Run(FileCommand),
     Copy { path: bool, terminal: bool },
 }
@@ -48,15 +49,24 @@ impl FileMenu {
     pub fn can_upload(&self) -> bool {
         self.target.can_upload()
     }
+
+    pub fn can_open(&self) -> bool {
+        self.target.can_open()
+    }
 }
 
+#[derive(Clone)]
 pub(crate) struct FileTarget {
-    tab: Uuid,
-    parent: Vec<u8>,
+    pub(super) tab: Uuid,
+    pub(super) parent: Vec<u8>,
     pub items: Vec<FileItem>,
 }
 
 impl FileTarget {
+    pub(super) fn can_open(&self) -> bool {
+        matches!(self.items.as_slice(), [item] if item.kind == files::Kind::File)
+    }
+
     fn can_upload(&self) -> bool {
         cfg!(windows)
             && matches!(self.items.as_slice(), [item] if item.kind == files::Kind::Directory)
@@ -274,36 +284,16 @@ impl Workspace {
             return operation::focus(TERMINAL_FOCUS);
         }
         match action {
+            FileMenuAction::Open => {
+                self.open_remote_editor(target);
+                Task::none()
+            }
             FileMenuAction::Run(command) => {
                 if command == FileCommand::Upload && !target.can_upload() {
                     self.terminal_focused = self.active.is_some();
                     return operation::focus(TERMINAL_FOCUS);
                 }
-                let value = match command {
-                    FileCommand::Delete | FileCommand::Upload => String::new(),
-                    FileCommand::Rename => {
-                        String::from_utf8_lossy(&target.items[0].name).into_owned()
-                    }
-                    FileCommand::Move => String::from_utf8_lossy(&target.parent).into_owned(),
-                    #[cfg(windows)]
-                    FileCommand::Download => String::new(),
-                    #[cfg(not(windows))]
-                    FileCommand::Download => default_download_directory(),
-                };
-                self.file_task = Some(FileTask::new(target, command, value));
-                #[cfg(windows)]
-                if command == FileCommand::Download {
-                    return self.choose_download_destination();
-                }
-                #[cfg(windows)]
-                if command == FileCommand::Upload {
-                    return self.choose_upload_sources();
-                }
-                if command == FileCommand::Delete {
-                    Task::none()
-                } else {
-                    operation::focus(FILE_TASK_VALUE)
-                }
+                self.start_file_task(target, command)
             }
             FileMenuAction::Copy { path, terminal } => {
                 let separator = if terminal { b' ' } else { b'\n' };
@@ -345,6 +335,36 @@ impl Workspace {
                 }
                 focus
             }
+        }
+    }
+
+    pub(super) fn start_file_task(
+        &mut self,
+        target: FileTarget,
+        command: FileCommand,
+    ) -> Task<Message> {
+        let value = match command {
+            FileCommand::Delete | FileCommand::Upload => String::new(),
+            FileCommand::Rename => String::from_utf8_lossy(&target.items[0].name).into_owned(),
+            FileCommand::Move => String::from_utf8_lossy(&target.parent).into_owned(),
+            #[cfg(windows)]
+            FileCommand::Download => String::new(),
+            #[cfg(not(windows))]
+            FileCommand::Download => default_download_directory(),
+        };
+        self.file_task = Some(FileTask::new(target, command, value));
+        #[cfg(windows)]
+        if command == FileCommand::Download {
+            return self.choose_download_destination();
+        }
+        #[cfg(windows)]
+        if command == FileCommand::Upload {
+            return self.choose_upload_sources();
+        }
+        if command == FileCommand::Delete {
+            Task::none()
+        } else {
+            operation::focus(FILE_TASK_VALUE)
         }
     }
 
@@ -521,7 +541,7 @@ impl Workspace {
         }
         if self.file_task.as_ref().is_some_and(FileTask::can_close) {
             self.file_task = None;
-            self.terminal_focused = self.active.is_some();
+            self.terminal_focused = self.active.is_some() && self.remote_editor.is_none();
             return true;
         }
         false
@@ -606,6 +626,7 @@ impl Workspace {
     }
 
     pub(super) fn check_file_connection(&mut self) {
+        self.check_remote_editor_connection();
         if self
             .file_menu
             .as_ref()
