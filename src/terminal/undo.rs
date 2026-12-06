@@ -253,6 +253,15 @@ impl History {
         self.target.is_some()
     }
 
+    pub fn expected_line(&self, prompt: SelectionPoint) -> Option<&Line> {
+        self.line.as_ref().filter(|line| {
+            line.prompt == prompt
+                && self
+                    .wait_since
+                    .is_some_and(|since| since.elapsed() < ECHO_TIMEOUT)
+        })
+    }
+
     pub fn has_edits(&self) -> bool {
         !self.edits.is_empty()
     }

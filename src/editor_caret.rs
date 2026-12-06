@@ -13,8 +13,34 @@ use iced::{
 };
 
 use crate::Message;
+use crate::style::{TERMINAL_FONT, TERMINAL_FONT_SIZE};
+use crate::terminal::{CELL_HEIGHT, CELL_WIDTH};
 
 pub(crate) type EditorContent = text_editor::Content<EditorRenderer>;
+
+pub(crate) fn perform_editor_action(content: &mut EditorContent, action: text_editor::Action) {
+    use text_editor::{Action, Motion};
+
+    let boundary = match &action {
+        Action::Select(Motion::Up) => {
+            let position = content.cursor().position;
+            (position.line == 0 && position.column != 0)
+                .then_some((position, Motion::DocumentStart))
+        }
+        Action::Select(Motion::Down) => {
+            let position = content.cursor().position;
+            (position.line + 1 == content.line_count()).then_some((position, Motion::DocumentEnd))
+        }
+        _ => None,
+    };
+    content.perform(action);
+    // Let Iced try the visual line first, including within a wrapped line.
+    if let Some((position, motion)) = boundary
+        && content.cursor().position == position
+    {
+        content.perform(Action::Select(motion));
+    }
+}
 
 pub(crate) fn with_selection_caret<'a>(
     editor: impl Into<Element<'a, Message, Theme, EditorRenderer>>,
@@ -25,6 +51,19 @@ pub(crate) fn with_selection_caret<'a>(
         editor: editor.into(),
         enabled,
         color,
+        continuation_prompt: false,
+    })
+}
+
+pub(crate) fn with_continuation_prompt<'a>(
+    editor: impl Into<Element<'a, Message, Theme, EditorRenderer>>,
+    color: Color,
+) -> Element<'a, Message> {
+    Element::new(SelectionCaret {
+        editor: editor.into(),
+        enabled: true,
+        color,
+        continuation_prompt: true,
     })
 }
 
@@ -32,6 +71,7 @@ struct SelectionCaret<'a> {
     editor: Element<'a, Message, Theme, EditorRenderer>,
     enabled: bool,
     color: Color,
+    continuation_prompt: bool,
 }
 
 #[derive(Default)]
@@ -157,6 +197,7 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
     ) {
         let show = self.enabled && tree.state.downcast_ref::<EditorFocus>().0;
         let mut paint = EditorRenderer::new(renderer, show);
+        paint.continuation_prompt = self.continuation_prompt;
         self.editor.as_widget().draw(
             &tree.children[0],
             &mut paint,
@@ -171,6 +212,25 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
                 Draw::Quad(quad, background) => renderer.fill_quad(quad, background),
                 Draw::Other(draw) => draw(renderer),
             }
+        }
+        let prompt_x = (layout.bounds().x - 2.0 * CELL_WIDTH).max(viewport.x);
+        for y in paint.continuation_rows {
+            renderer.fill_text(
+                text::Text {
+                    content: String::from(">"),
+                    bounds: Size::new(CELL_WIDTH * 2.0, CELL_HEIGHT),
+                    size: Pixels(TERMINAL_FONT_SIZE),
+                    line_height: text::LineHeight::Absolute(Pixels(CELL_HEIGHT)),
+                    font: TERMINAL_FONT,
+                    align_x: text::Alignment::Default,
+                    align_y: iced::alignment::Vertical::Top,
+                    shaping: text::Shaping::Basic,
+                    wrapping: text::Wrapping::None,
+                },
+                Point::new(prompt_x, y),
+                self.color,
+                *viewport,
+            );
         }
         if let Some(bounds) = paint.caret.and_then(|caret| caret.intersection(viewport)) {
             renderer.with_layer(bounds, |renderer| {
@@ -199,6 +259,8 @@ pub(crate) struct EditorRenderer {
     commands: Vec<Draw>,
     show_caret: bool,
     caret: Option<Rectangle>,
+    continuation_prompt: bool,
+    continuation_rows: Vec<f32>,
 }
 
 impl EditorRenderer {
@@ -209,6 +271,8 @@ impl EditorRenderer {
             commands: Vec::new(),
             show_caret,
             caret: None,
+            continuation_prompt: false,
+            continuation_rows: Vec::new(),
         }
     }
 
@@ -241,6 +305,7 @@ impl renderer::Renderer for EditorRenderer {
     fn reset(&mut self, _new_bounds: Rectangle) {
         self.commands.clear();
         self.caret = None;
+        self.continuation_rows.clear();
     }
 
     fn allocate_image(
@@ -297,6 +362,15 @@ impl text::Renderer for EditorRenderer {
         color: Color,
         clip_bounds: Rectangle,
     ) {
+        if self.continuation_prompt {
+            let mut previous = None;
+            for run in editor.buffer().layout_runs() {
+                if run.line_i > 0 && previous != Some(run.line_i) {
+                    self.continuation_rows.push(position.y + run.line_top);
+                }
+                previous = Some(run.line_i);
+            }
+        }
         if self.show_caret {
             self.caret = selection_caret(editor).and_then(|caret| {
                 (caret + Vector::new(position.x, position.y)).intersection(&clip_bounds)

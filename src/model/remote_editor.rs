@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::file_menu::FileTarget;
 use super::{FileCommand, SessionStatus, Workspace};
-use crate::editor_caret::EditorContent;
+use crate::editor_caret::{EditorContent, perform_editor_action};
 use crate::files::{self, MAX_EDIT_BYTES, RemoteFile, RemoteFileOperation, RemoteFileResult};
 use crate::{Message, REMOTE_EDITOR_TEXT, TERMINAL_FOCUS, WindowAction};
 
@@ -204,29 +204,10 @@ impl RemoteDocument {
     }
 
     fn apply(&mut self, action: text_editor::Action) -> Result<(), &'static str> {
-        use text_editor::{Action, Edit, Motion};
+        use text_editor::{Action, Edit};
         let Action::Edit(edit) = action else {
             self.group = None;
-            let boundary = match &action {
-                Action::Select(Motion::Up) => {
-                    let position = self.content.cursor().position;
-                    (position.line == 0 && position.column != 0)
-                        .then_some((position, Motion::DocumentStart))
-                }
-                Action::Select(Motion::Down) => {
-                    let position = self.content.cursor().position;
-                    (position.line + 1 == self.content.line_count())
-                        .then_some((position, Motion::DocumentEnd))
-                }
-                _ => None,
-            };
-            self.content.perform(action);
-            // Let Iced try the visual line first, including within a wrapped line.
-            if let Some((position, motion)) = boundary
-                && self.content.cursor().position == position
-            {
-                self.content.perform(Action::Select(motion));
-            }
+            perform_editor_action(&mut self.content, action);
             return Ok(());
         };
         const TOO_LARGE: &str = "The editor supports files up to 2 MiB.";

@@ -10,6 +10,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use iced::keyboard::key::Physical;
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -23,7 +24,11 @@ pub(crate) use file_menu::{FileCommand, FileMenu, FileMenuAction, FileTask};
 use files::{Browser, FilePanelHeight};
 pub(crate) use files::{DirectoryDraft, FileAction, FileColumns, FileSelection};
 pub(crate) use remote_editor::{EditorConfirmation, RemoteEditor, RemoteEditorAction};
-pub(crate) use terminal_input::{PasteAction, PasteDialog, TerminalMenu, TerminalMenuAction};
+use terminal_input::{PressedTerminalKey, TerminalContinuation};
+pub(crate) use terminal_input::{
+    TerminalContinuationAction, TerminalMenu, TerminalMenuAction, TerminalSendAction,
+    TerminalSendDialog,
+};
 pub(crate) use terminal_search::{SearchChange, SearchNavigation, TerminalSearch};
 use tree::GroupTree;
 pub(crate) use tree::{
@@ -111,7 +116,11 @@ pub(crate) struct Session {
     local_tab: Option<crate::local::Tab>,
     pub status: SessionStatus,
     pub input_error: Option<&'static str>,
+    pub continuation: Option<TerminalContinuation>,
     paste_lines: VecDeque<String>,
+    paste_cmd_continuation: bool,
+    #[cfg(windows)]
+    local_multiline: HashSet<crate::terminal::WindowsShell>,
     pub files: Browser,
 }
 
@@ -127,7 +136,11 @@ impl Session {
             local_tab: None,
             status: SessionStatus::Offline("Disconnected".into()),
             input_error: None,
+            continuation: None,
             paste_lines: VecDeque::new(),
+            paste_cmd_continuation: false,
+            #[cfg(windows)]
+            local_multiline: HashSet::new(),
             files: Browser::default(),
         }
     }
@@ -403,7 +416,8 @@ pub(crate) struct Workspace {
     pub window_state_request: u64,
     pub terminal_focused: bool,
     pub terminal_menu: Option<TerminalMenu>,
-    pub paste_dialog: Option<PasteDialog>,
+    pub terminal_send_dialog: Option<TerminalSendDialog>,
+    pressed_terminal_keys: HashMap<Physical, PressedTerminalKey>,
     preferred_sidebar_width: f32,
     sidebar_width_limit: f32,
     pub files_expanded: bool,
@@ -473,7 +487,8 @@ impl Workspace {
             window_state_request: 0,
             terminal_focused: false,
             terminal_menu: None,
-            paste_dialog: None,
+            terminal_send_dialog: None,
+            pressed_terminal_keys: HashMap::new(),
             preferred_sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_width_limit: f32::INFINITY,
             files_expanded: true,
@@ -583,7 +598,7 @@ impl Workspace {
 
     fn activate(&mut self, active: Option<usize>) {
         if self.active != active {
-            self.paste_dialog = None;
+            self.terminal_send_dialog = None;
             self.terminal_menu = None;
         }
         if let Some(screen) = self
@@ -750,6 +765,12 @@ impl Workspace {
     }
 
     fn reconcile_session_closures(&mut self) {
+        self.pressed_terminal_keys.retain(|_, pressed| {
+            self.sessions
+                .get(&pressed.session)
+                .and_then(Session::terminal_id)
+                == Some(pressed.tab)
+        });
         self.trust.retain(|prompt| {
             self.test.as_ref().is_some_and(|(id, _)| *id == prompt.id)
                 || self.sessions.values().any(|session| {
@@ -824,12 +845,13 @@ impl Workspace {
             ssh::Event::TransportClosed(id, result) => {
                 self.trust.retain(|prompt| prompt.id != id);
                 for session in self.sessions.values_mut() {
-                    if session
-                        .tab
-                        .as_ref()
-                        .is_some_and(|tab| tab.transport_id() == id)
+                    if let Some(tab) = &session.tab
+                        && tab.transport_id() == id
                     {
+                        self.pressed_terminal_keys
+                            .retain(|_, pressed| pressed.tab != tab.id);
                         session.tab = None;
+                        session.clear_terminal_continuation();
                         session.cancel_terminal_paste();
                         session.clear_terminal_undo();
                         session.files = Browser::default();
@@ -855,8 +877,14 @@ impl Workspace {
                     }
                     session.advance_command_history();
                     session.advance_terminal_paste();
+                    session.advance_paste_setup(None);
                 }
                 self.refresh_active_files();
+            }
+            ssh::Event::PasteSetupTimedOut(tab, request) => {
+                if let Some(session) = self.live_session(tab) {
+                    session.advance_paste_setup(Some(request));
+                }
             }
             ssh::Event::Directory(tab, id, result) => {
                 if let Some(session) = self.live_session(tab) {
@@ -876,13 +904,17 @@ impl Workspace {
                 self.finish_remote_edit(tab, id, result);
             }
             ssh::Event::Closed(id, result) => {
+                self.pressed_terminal_keys
+                    .retain(|_, pressed| pressed.tab != id);
                 if let Some(session) = self.live_session(id) {
                     session.tab = None;
+                    session.clear_terminal_continuation();
                     session.cancel_terminal_paste();
                     session.clear_terminal_undo();
                     #[cfg(windows)]
                     {
                         session.local_tab = None;
+                        session.local_multiline.clear();
                     }
                     session.files = Browser::default();
                     let reason = if session.ssh_profile().is_some() {

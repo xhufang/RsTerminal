@@ -1,6 +1,7 @@
+use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::{
     Column, Row, button, checkbox, column, container, opaque, pick_list, progress_bar, row,
-    scrollable, space, text, text_input,
+    scrollable, space, text, text_editor, text_input,
 };
 use iced::{Alignment, Color, Element, Length, Theme, alignment, border};
 
@@ -8,18 +9,20 @@ use super::{
     clipped_text,
     files::{permissions_label, size_label},
 };
+use crate::editor_caret::with_selection_caret;
 use crate::files::{TransferTotal, path_label};
 use crate::icons::Icon;
 use crate::model::{
     AuthChoice, ConnectionDraft, DeleteDraft, DirectoryDraft, Field, FileCommand, FileTask,
-    GroupChoice, GroupDraft, GroupPicker, MoveDraft, Password, PasteAction, PasteDialog,
-    TreeTarget, Workspace,
+    GroupChoice, GroupDraft, GroupPicker, MoveDraft, Password, TerminalSendAction,
+    TerminalSendDialog, TreeTarget, Workspace,
 };
 use crate::ssh::TrustPrompt;
 use crate::style::*;
 use crate::{
     CONNECTION_HOST, CONNECTION_KEY_PATH, CONNECTION_NAME, CONNECTION_PASSWORD, CONNECTION_PORT,
     CONNECTION_USER, DIRECTORY_NAME, DIRECTORY_PERMISSIONS, FILE_TASK_VALUE, GROUP_NAME, Message,
+    TERMINAL_SEND_TEXT,
 };
 
 const GROUP_PICKER_ROW_HEIGHT: u32 = 28;
@@ -833,39 +836,59 @@ pub(super) fn host_verification<'a>(
     )
 }
 
-pub(super) fn terminal_paste_dialog<'a>(
-    paste: &'a PasteDialog,
+pub(super) fn terminal_send_dialog<'a>(
+    draft: &'a TerminalSendDialog,
     bracketed_paste: bool,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
-    let preview = container(
-        scrollable(
-            container(
-                text(paste.text.as_str())
-                    .font(TERMINAL_FONT)
-                    .size(TERMINAL_FONT_SIZE)
-                    .color(colors.terminal_foreground)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            )
-            .width(Length::Fill)
-            .padding(10),
-        )
+    use text_editor::{Binding, Status};
+
+    let text = draft.content.text();
+    let can_send = !text.is_empty();
+    let can_run = text.lines().any(|line| !line.trim().is_empty());
+    let editor = text_editor(&draft.content)
+        .id(TERMINAL_SEND_TEXT)
         .height(Length::Fixed(200.0))
-        .width(Length::Fill)
-        .style(scroll_thumb),
-    )
-    .style(move |_| surface(colors.terminal));
-    let mut body = column![preview].spacing(12);
-    if !bracketed_paste {
+        .font(TERMINAL_FONT)
+        .size(TERMINAL_FONT_SIZE)
+        .padding(8)
+        .style(move |_, _| text_editor::Style {
+            background: colors.terminal.into(),
+            border: border::rounded(5).width(1).color(colors.rule),
+            placeholder: colors.secondary,
+            value: colors.terminal_foreground,
+            selection: colors.selected,
+        })
+        .on_action(|action| Message::TerminalSend(TerminalSendAction::Edit(action)))
+        .key_binding(move |key| {
+            if matches!(key.status, Status::Focused { .. })
+                && key.key.as_ref() == Key::Named(Named::Enter)
+                && key.modifiers == Modifiers::ALT
+            {
+                return can_send.then_some(Binding::Custom(Message::TerminalSend(
+                    TerminalSendAction::Block,
+                )));
+            }
+            Binding::from_key_press(key)
+        });
+    let mut body = column![with_selection_caret(
+        editor,
+        true,
+        colors.terminal_foreground
+    )]
+    .spacing(12);
+    if !bracketed_paste && text.contains(['\r', '\n']) {
         body = body.push(
             interface_text("This shell may execute lines immediately when pasted as a block.")
                 .color(colors.secondary),
         );
     }
-    let can_run = paste.text.lines().any(|line| !line.trim().is_empty());
-    let cancel = Message::TerminalPasteAction(PasteAction::Cancel);
+    if let Some(error) = draft.error {
+        body = body.push(interface_text(error).color(colors.error));
+    }
+    let cancel = Message::TerminalSend(TerminalSendAction::Cancel);
     dialog(
-        "Paste multiple lines",
+        "Send Text",
         body.push(
             row![
                 space().width(Length::Fill),
@@ -873,15 +896,17 @@ pub(super) fn terminal_paste_dialog<'a>(
                     .padding([7, 10])
                     .style(quiet)
                     .on_press(cancel.clone()),
-                button(interface_text("Paste as a block"))
+                button(interface_text("Run line by line"))
                     .padding([7, 10])
                     .style(quiet)
-                    .on_press(Message::TerminalPasteAction(PasteAction::Block)),
-                button(interface_text("Run line by line"))
+                    .on_press_maybe(
+                        can_run.then_some(Message::TerminalSend(TerminalSendAction::RunLines))
+                    ),
+                button(interface_text("Paste as a block"))
                     .padding([7, 10])
                     .style(accent)
                     .on_press_maybe(
-                        can_run.then_some(Message::TerminalPasteAction(PasteAction::RunLines))
+                        can_send.then_some(Message::TerminalSend(TerminalSendAction::Block))
                     ),
             ]
             .spacing(8),

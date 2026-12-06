@@ -216,6 +216,31 @@ pub(crate) fn save_appearance(appearance: Appearance) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn local_multiline_setting(shell: crate::terminal::WindowsShell) -> &'static str {
+    use crate::terminal::WindowsShell;
+    match shell {
+        WindowsShell::Cmd => "multiline-cmd",
+        WindowsShell::PowerShell => "multiline-powershell",
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn local_multiline_enabled(shell: crate::terminal::WindowsShell) -> bool {
+    config_dir()
+        .ok()
+        .and_then(|dir| fs::read_to_string(dir.join(local_multiline_setting(shell))).ok())
+        .is_some_and(|value| value.trim() == "enabled")
+}
+
+#[cfg(windows)]
+pub(crate) fn enable_local_multiline(shell: crate::terminal::WindowsShell) -> Result<(), String> {
+    let dir = config_dir()?;
+    fs::create_dir_all(&dir)
+        .and_then(|()| replace(&dir.join(local_multiline_setting(shell)), b"enabled\n"))
+        .map_err(|error| format!("Could not save multiline input: {error}"))
+}
+
+#[cfg(windows)]
 pub(crate) mod credentials {
     use std::{io, ptr, slice};
 

@@ -3,6 +3,7 @@ mod editor;
 mod files;
 mod remote_editor;
 mod resize;
+mod terminal_continuation;
 mod terminal_scrollbar;
 mod terminal_selection;
 mod tree_menu;
@@ -10,15 +11,15 @@ mod tree_menu;
 use std::{fmt::Write, time::Duration};
 
 use iced::widget::{
-    Column, button, column, container, keyed_column, mouse_area, row, scrollable, sensor, space,
-    stack, text, text_input, tooltip,
+    Column, button, column, container, keyed_column, mouse_area, opaque, row, scrollable, sensor,
+    space, stack, text, text_input, tooltip,
 };
 use iced::{Alignment, Color, Element, Length, Padding, Theme, border, mouse};
 
 use crate::icons::Icon;
 use crate::model::{
     ConnectionFilter, Management, SearchChange, SearchNavigation, Session, SessionStatus,
-    SessionTarget, TerminalSearch, TreeTarget, Workspace,
+    SessionTarget, TerminalContinuationAction, TerminalSearch, TreeTarget, Workspace,
 };
 use crate::storage::Connection;
 use crate::style::*;
@@ -149,9 +150,9 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             colors,
         ));
     }
-    if let Some(paste) = &state.paste_dialog {
-        layers = layers.push(editor::terminal_paste_dialog(
-            paste,
+    if let Some(draft) = &state.terminal_send_dialog {
+        layers = layers.push(editor::terminal_send_dialog(
+            draft,
             session.is_some_and(|(_, session)| session.supports_bracketed_paste()),
             colors,
         ));
@@ -651,16 +652,68 @@ fn terminal(
         }
         SessionStatus::Connected => {}
     }
-    if let Some(error) = session.input_error {
-        layout = layout.push(container(text(error).size(12).color(colors.error)).padding(8));
-    }
+    let notice: Option<Element<'_, Message>> = if session
+        .continuation
+        .as_ref()
+        .is_some_and(|draft| draft.setting_up_paste())
+    {
+        Some(
+            container(
+                text("Enabling bracketed paste…")
+                    .size(12)
+                    .color(colors.secondary),
+            )
+            .padding(8)
+            .into(),
+        )
+    } else if let Some((error, tab)) = session.multiline_enable_prompt() {
+        let action = |label, permanent| {
+            button(interface_text(label).size(12))
+                .padding([2, 6])
+                .style(move |_, status| button::Style {
+                    text_color: if status == button::Status::Active {
+                        colors.ink
+                    } else {
+                        colors.accent
+                    },
+                    ..Default::default()
+                })
+                .on_press(Message::TerminalContinuation {
+                    session: id,
+                    tab,
+                    action: TerminalContinuationAction::EnableMultiline { permanent },
+                })
+        };
+        Some(
+            container(
+                row![
+                    text(error).size(12).color(colors.error).width(Length::Fill),
+                    action("Enable temporarily", false),
+                    action("Enable permanently", true),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(8)
+            .into(),
+        )
+    } else {
+        session.input_error.map(|error| {
+            container(text(error).size(12).color(colors.error))
+                .padding(8)
+                .into()
+        })
+    };
     let queued = session.remaining_paste_lines();
+    let has_feedback = notice.is_some() || queued > 0;
+    let mut feedback = column(notice).width(Length::Fill);
     if queued > 0 {
         let cancel = button(interface_text("Cancel remaining"))
             .padding([4, 8])
             .style(quiet)
             .on_press(Message::CancelTerminalPaste(id));
-        layout = layout.push(
+        feedback = feedback.push(
             container(
                 row![
                     text(format!("Waiting for the shell prompt · {queued} queued"))
@@ -686,7 +739,11 @@ fn terminal(
                     .as_ref()
                     .map(|result| (result, search.current))
             });
-            screen.screen(appearance, matches)
+            screen.screen(
+                appearance,
+                matches,
+                session.continuation.as_ref().map(|draft| &draft.origin),
+            )
         },
     );
     if screen.searchable
@@ -699,6 +756,10 @@ fn terminal(
             colors,
         ));
     }
+    let feedback_at_bottom = screen
+        .continuation_position
+        .or(screen.cursor)
+        .is_some_and(|(row, _)| row < 2);
     let gutter = terminal_gutter(id, &screen.rows, colors);
     let background = screen.background;
     let content = Element::new(TerminalSurface {
@@ -717,9 +778,31 @@ fn terminal(
         foreground: screen.foreground,
         cursor: screen
             .cursor
-            .filter(|_| focused && session.is_connected())
+            .filter(|_| focused && session.is_connected() && session.continuation.is_none())
             .map(|(line, column)| (line, column, screen.cursor_color)),
     });
+    let content = if let (Some(draft), Some(tab), Some(position)) = (
+        &session.continuation,
+        session.terminal_id(),
+        screen.continuation_position,
+    ) {
+        Element::new(terminal_continuation::TerminalContinuation {
+            grid: content,
+            editor: terminal_continuation::editor(
+                id,
+                tab,
+                &draft.content,
+                screen.foreground,
+                background,
+                colors.selected,
+            ),
+            position,
+            command_rows: draft.origin.command_rows,
+            background,
+        })
+    } else {
+        content
+    };
     let grid = container(content)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -750,7 +833,23 @@ fn terminal(
         };
         Message::ScrollTerminal(id, lines.round() as i32)
     });
-    layout.push(terminal).into()
+    // Input feedback is drawn over the terminal so showing or clearing it
+    // cannot resize the PTY while a draft is still anchored to the shell.
+    let mut layers = stack![terminal];
+    if has_feedback {
+        let feedback = opaque(container(feedback).style(move |_| surface(background)));
+        layers = layers.push(
+            container(feedback)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(if feedback_at_bottom {
+                    Alignment::End
+                } else {
+                    Alignment::Start
+                }),
+        );
+    }
+    layout.push(layers).into()
 }
 
 fn terminal_search_bar<'a>(

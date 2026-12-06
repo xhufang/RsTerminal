@@ -30,12 +30,15 @@ use iced::window::settings::platform::CornerPreference;
 use iced::{Event, Point, Size, Task, event, window};
 use model::{
     AuthChoice, ConnectionFilter, Field, FileAction, FileMenuAction, GroupChoice, Password,
-    PasteAction, RemoteEditorAction, SearchChange, SearchNavigation, TabAction, TerminalMenuAction,
-    TreeAction, TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
+    RemoteEditorAction, SearchChange, SearchNavigation, TabAction, TerminalContinuationAction,
+    TerminalMenuAction, TerminalSendAction, TreeAction, TreeIndex, TreeMenu, TreeTarget,
+    WindowState, Workspace,
 };
+use terminal::keyboard::{ENHANCED_KEYS, KeyEvent, KeyInput};
 use uuid::Uuid;
 
 const TERMINAL_FOCUS: &str = "terminal-surface";
+const TERMINAL_SEND_TEXT: &str = "terminal-send-text";
 const TERMINAL_SEARCH: &str = "terminal-search";
 const TERMINAL_SEARCH_POSITION: &str = "terminal-search-position";
 const CONNECTION_NAME: &str = "connection-name";
@@ -273,11 +276,12 @@ pub(crate) enum Message {
         session: usize,
         line: i64,
     },
-    KeyPressed {
-        key: Key,
+    KeyPressed(KeyInput),
+    KeyReleased {
+        physical_key: keyboard::key::Physical,
         modifiers: keyboard::Modifiers,
-        text: Option<String>,
     },
+    ReleaseTerminalKeys,
     ModifiersChanged(keyboard::Modifiers),
     PasteTerminal {
         session: usize,
@@ -286,7 +290,12 @@ pub(crate) enum Message {
         fallback: bool,
         selection: Option<terminal::CommandSelection>,
     },
-    TerminalPasteAction(PasteAction),
+    TerminalSend(TerminalSendAction),
+    TerminalContinuation {
+        session: usize,
+        tab: Uuid,
+        action: TerminalContinuationAction,
+    },
     CancelTerminalPaste(usize),
 }
 
@@ -383,20 +392,40 @@ fn event_message(event: Event, status: event::Status, id: window::Id) -> Option<
             Some(Message::RefreshWindowState(id))
         }
         Event::Window(window::Event::CloseRequested) => Some(Message::Window(WindowAction::Close)),
+        Event::Window(window::Event::Unfocused) => Some(Message::ReleaseTerminalKeys),
         Event::Keyboard(keyboard::Event::KeyPressed {
             key,
+            modified_key,
+            physical_key,
+            location,
             modifiers,
             text,
-            ..
+            repeat,
         }) if status == event::Status::Ignored
             || (key.as_ref() == Key::Named(Named::Escape) && modifiers.is_empty()) =>
         {
-            Some(Message::KeyPressed {
+            Some(Message::KeyPressed(KeyInput {
                 key,
+                modified_key,
+                physical_key,
+                location,
                 modifiers,
                 text: text.map(|text| text.to_string()),
-            })
+                event: if repeat {
+                    KeyEvent::Repeat
+                } else {
+                    KeyEvent::Press
+                },
+            }))
         }
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            physical_key,
+            modifiers,
+            ..
+        }) => Some(Message::KeyReleased {
+            physical_key,
+            modifiers,
+        }),
         _ => None,
     }
 }
@@ -815,7 +844,7 @@ impl Workspace {
                 let remote_editor_open = self.remote_editor.is_some();
                 let redraw = matches!(&event, ssh::Event::Redraw(_));
                 self.ssh_event(event);
-                self.check_terminal_paste();
+                self.check_terminal_send_dialog();
                 self.check_terminal_menu();
                 let search = if redraw {
                     self.refresh_terminal_search()
@@ -884,7 +913,7 @@ impl Workspace {
                 point,
                 extend,
             } => {
-                if self.paste_dialog.is_none()
+                if self.terminal_send_dialog.is_none()
                     && self.terminal_menu.is_none()
                     && self.active == Some(session)
                     && let Some(session) = self.sessions.get(&session)
@@ -918,6 +947,7 @@ impl Workspace {
                     if let Some(screen) = self
                         .sessions
                         .get(&id)
+                        .filter(|session| session.continuation.is_none())
                         .and_then(|session| session.screen.as_ref())
                     {
                         screen.scroll(Scroll::Delta(lines));
@@ -932,6 +962,7 @@ impl Workspace {
                 if self.active == Some(session)
                     && let Some(session) = self.sessions.get(&session)
                     && session.terminal_id() == tab
+                    && session.continuation.is_none()
                     && let Some(screen) = &session.screen
                 {
                     screen.seek_scroll(fraction);
@@ -949,13 +980,12 @@ impl Workspace {
                     return operation::focus(TERMINAL_FOCUS);
                 }
             }
-            Message::KeyPressed {
-                key,
+            Message::KeyPressed(key) => return self.key_pressed(&key),
+            Message::KeyReleased {
+                physical_key,
                 modifiers,
-                text,
-            } => {
-                return self.key_pressed(key.as_ref(), modifiers, text.as_deref());
-            }
+            } => self.release_terminal_key(physical_key, modifiers),
+            Message::ReleaseTerminalKeys => self.release_all_terminal_keys(),
             Message::ModifiersChanged(modifiers) => self.keyboard_modifiers = modifiers,
             Message::PasteTerminal {
                 session,
@@ -963,12 +993,14 @@ impl Workspace {
                 value,
                 fallback,
                 selection,
+            } => return self.terminal_clipboard(session, tab, value, fallback, selection),
+            Message::TerminalSend(action) => return self.terminal_send_action(action),
+            Message::TerminalContinuation {
+                session,
+                tab,
+                action,
             } => {
-                self.terminal_clipboard(session, tab, value, fallback, selection);
-            }
-            Message::TerminalPasteAction(action) => {
-                self.terminal_paste_action(action);
-                return operation::focus(TERMINAL_FOCUS);
+                return self.terminal_continuation_action(session, tab, action);
             }
             Message::CancelTerminalPaste(id) => {
                 if self.active == Some(id)
@@ -1026,12 +1058,10 @@ impl Workspace {
         }
     }
 
-    fn key_pressed(
-        &mut self,
-        key: Key<&str>,
-        modifiers: keyboard::Modifiers,
-        text: Option<&str>,
-    ) -> Task<Message> {
+    fn key_pressed(&mut self, input: &KeyInput) -> Task<Message> {
+        let key = input.key.as_ref();
+        let modifiers = input.modifiers;
+        let text = input.text.as_deref();
         if let Some(prompt) = self.trust.front() {
             return if key == Key::Named(Named::Escape) {
                 Task::done(Message::TrustHost {
@@ -1050,9 +1080,9 @@ impl Workspace {
                 Task::none()
             };
         }
-        if self.paste_dialog.is_some() {
+        if self.terminal_send_dialog.is_some() {
             return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
-                Task::done(Message::TerminalPasteAction(PasteAction::Cancel))
+                Task::done(Message::TerminalSend(TerminalSendAction::Cancel))
             } else {
                 Task::none()
             };
@@ -1149,10 +1179,22 @@ impl Workspace {
             };
         }
         if let Some(id) = self.active {
-            let searching = self
-                .sessions
-                .get(&id)
-                .is_some_and(|session| session.search.is_some());
+            let session = self.sessions.get(&id);
+            if self.terminal_focused
+                && let Some(tab) = session
+                    .filter(|session| session.continuation.is_some())
+                    .and_then(|session| session.terminal_id())
+            {
+                if key == Key::Named(Named::Escape) && modifiers.is_empty() {
+                    return self.terminal_continuation_action(
+                        id,
+                        tab,
+                        TerminalContinuationAction::Cancel,
+                    );
+                }
+                return operation::focus(TERMINAL_FOCUS);
+            }
+            let searching = session.is_some_and(|session| session.search.is_some());
             if searching && key == Key::Named(Named::Escape) && modifiers.is_empty() {
                 return self
                     .cancel_terminal_search_position(id)
@@ -1186,6 +1228,11 @@ impl Workspace {
                 Task::none()
             };
         };
+        let continuation_shortcut =
+            key == Key::Named(Named::Enter) && modifiers == keyboard::Modifiers::SHIFT;
+        if continuation_shortcut && let Some(task) = self.start_terminal_continuation(id) {
+            return task;
+        }
         let Some(session) = self.sessions.get_mut(&id) else {
             return Task::none();
         };
@@ -1208,6 +1255,23 @@ impl Workspace {
         let Some(tab) = session.terminal_id().filter(|_| session.is_connected()) else {
             return Task::none();
         };
+        if session
+            .screen
+            .as_ref()
+            .is_some_and(|screen| screen.modes().intersects(ENHANCED_KEYS))
+        {
+            if clipboard_shortcut
+                && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("v"))
+            {
+                return session.paste_from_clipboard(id, tab, !modifiers.shift());
+            }
+            self.send_protocol_key(id, tab, input);
+            return Task::none();
+        }
+        if continuation_shortcut {
+            session.input_error = Some("Multiline editing is unavailable at the current prompt.");
+            return Task::none();
+        }
         if clipboard_shortcut
             && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("z"))
         {

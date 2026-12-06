@@ -12,12 +12,16 @@ use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::{ClearMode, CursorShape, Handler, NamedPrivateMode, Processor};
 use alacritty_terminal::vte::{Params, Parser, Perform};
 use iced::Color;
+use iced::keyboard::Modifiers;
 use iced::widget::text::Span;
+use uuid::Uuid;
 
 mod directory;
 mod highlight;
 mod history;
+pub(crate) mod keyboard;
 mod paint;
+pub(crate) mod paste_setup;
 mod search;
 mod selection;
 mod undo;
@@ -58,9 +62,28 @@ pub(crate) enum Input<'a> {
         text: &'a str,
         selection: Option<CommandSelection>,
     },
+    SubmitContinuation {
+        origin: &'a ContinuationOrigin,
+        text: &'a str,
+        windows_shell: Option<WindowsShell>,
+    },
+    ClearContinuation(&'a ContinuationOrigin),
+    RestoreContinuation {
+        origin: &'a ContinuationOrigin,
+        text: &'a str,
+    },
+    ProtocolKey {
+        key: &'a keyboard::KeyInput,
+        report_release: &'a mut bool,
+    },
+    ReleaseProtocolKey {
+        key: &'a keyboard::KeyInput,
+        modifiers: Modifiers,
+    },
     Command {
         text: &'a str,
         has_next: bool,
+        cmd_continuation: bool,
     },
     ExtendSelection {
         revision: u64,
@@ -98,6 +121,7 @@ pub(crate) struct Screen {
     pub cursor_color: Color,
     pub rows: Vec<ScreenRow>,
     pub cursor: Option<(usize, usize)>,
+    pub continuation_position: Option<(usize, usize)>,
     pub columns: usize,
     pub selection_revision: u64,
     pub scroll_position: Option<ScrollPosition>,
@@ -114,6 +138,7 @@ impl Screen {
             cursor_color: colors.terminal_cursor,
             rows: Vec::new(),
             cursor: None,
+            continuation_position: None,
             columns: 0,
             selection_revision: 0,
             scroll_position: None,
@@ -223,10 +248,28 @@ struct Emulator {
     undo: undo::History,
     directory: Option<Directory>,
     awaiting_prompt: bool,
+    prompt_revision: u64,
+    paste_setup: Option<(Uuid, Option<paste_setup::Reply>)>,
     clear_input: ClearInput,
     clear_requested_at: Option<i64>,
     completed_commands: u64,
     completed_mkdirs: u64,
+}
+
+pub(crate) struct ContinuationOrigin {
+    pub command: String,
+    pub cursor: usize,
+    pub selection: Option<usize>,
+    pub command_rows: usize,
+    start: SelectionPoint,
+    pub prompt_revision: u64,
+    pub windows_shell: Option<WindowsShell>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum WindowsShell {
+    Cmd,
+    PowerShell,
 }
 
 pub(crate) struct ShellState {
@@ -251,6 +294,7 @@ impl Terminal {
         let replies = Replies::default();
         let config = Config {
             scrolling_history: GRID_HISTORY_LIMIT,
+            kitty_keyboard: true,
             ..Config::default()
         };
         Self {
@@ -266,6 +310,8 @@ impl Terminal {
                 undo: undo::History::default(),
                 directory: None,
                 awaiting_prompt: false,
+                prompt_revision: 0,
+                paste_setup: None,
                 clear_input: ClearInput::default(),
                 clear_requested_at: None,
                 completed_commands: 0,
@@ -462,8 +508,56 @@ impl Terminal {
         self.emulator.lock().unwrap().editable_input().is_some()
     }
 
+    pub fn continuation_origin(&self) -> Option<ContinuationOrigin> {
+        let terminal = self.emulator.lock().unwrap();
+        let input = terminal.command_input()?;
+        let (command, cursor, selection) =
+            if let Some((_, selection)) = terminal.editable_selection() {
+                (
+                    input.text(input.start, input.end),
+                    input.text(input.start, selection.end).len(),
+                    Some(input.text(input.start, selection.start).len()),
+                )
+            } else if let Some(expected) = terminal.undo.expected_line(input.start) {
+                let cursor = expected
+                    .text
+                    .char_indices()
+                    .nth(expected.cursor)
+                    .map_or(expected.text.len(), |(index, _)| index);
+                (expected.text.clone(), cursor, None)
+            } else {
+                (
+                    input.text(input.start, input.end),
+                    input.text(input.start, input.cursor).len(),
+                    None,
+                )
+            };
+        Some(ContinuationOrigin {
+            command,
+            cursor,
+            selection,
+            command_rows: (input.end.line - input.start.line + 1) as usize,
+            start: input.start,
+            prompt_revision: terminal.prompt_revision,
+            windows_shell: terminal.history.windows_shell(),
+        })
+    }
+
     pub fn command_history_pending(&self) -> bool {
         self.emulator.lock().unwrap().undo.pending()
+    }
+
+    pub fn watch_paste_setup(&self, id: Option<Uuid>) {
+        self.emulator.lock().unwrap().paste_setup = id.map(|id| (id, None));
+    }
+
+    pub fn paste_setup_reply(&self, id: Uuid) -> Option<paste_setup::Reply> {
+        self.emulator
+            .lock()
+            .unwrap()
+            .paste_setup
+            .filter(|(current, _)| *current == id)
+            .and_then(|(_, reply)| reply)
     }
 
     pub fn clear_command_undo(&self) {
@@ -490,8 +584,33 @@ impl Terminal {
         let mut undo_update = undo::Update::Invalidate;
         let mut grouped_edit = false;
         let mut pasted_command = false;
+        let mut submit_key = false;
+        let mut continues_cmd = false;
+        let mut cmd_start = None;
+        let mut release_report = None;
         let (bytes, command) = match input {
             Input::Bytes(bytes) => (bytes, None),
+            Input::ProtocolKey {
+                key,
+                report_release,
+            } => {
+                let Some(bytes) = key.encode(mode) else {
+                    return Ok(false);
+                };
+                submit_key = key.is_unmodified_enter();
+                release_report = Some((
+                    report_release,
+                    key.event == keyboard::KeyEvent::Press && key.reports_release(mode),
+                ));
+                (bytes, None)
+            }
+            Input::ReleaseProtocolKey { key, modifiers } => {
+                let Some(bytes) = key.encode_release(mode, modifiers) else {
+                    return Ok(false);
+                };
+                send(bytes)?;
+                return Ok(true);
+            }
             Input::Key(bytes) => {
                 let delete = bytes.as_slice() == b"\x7f" || bytes.as_slice() == DELETE_KEY;
                 let text = std::str::from_utf8(&bytes)
@@ -581,6 +700,64 @@ impl Terminal {
                 };
                 (bytes, None)
             }
+            Input::ClearContinuation(origin) => {
+                let input = terminal.continuation_input(origin)?;
+                if input.is_empty() {
+                    return Ok(false);
+                }
+                (erase_command(&input, mode), None)
+            }
+            Input::RestoreContinuation { origin, text } => {
+                let input = terminal.continuation_input(origin)?;
+                if input.text(input.start, input.end) == text {
+                    return Ok(false);
+                }
+                if !input.is_empty() || text.chars().any(char::is_control) {
+                    return Err("The original command could not be restored.");
+                }
+                (paste_bytes(text, mode), None)
+            }
+            Input::SubmitContinuation {
+                origin,
+                text,
+                windows_shell,
+            } => {
+                if text
+                    .chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+                {
+                    return Err("The continuation contains a control character.");
+                }
+                let input = terminal.continuation_input(origin)?;
+                if let Some(shell) = windows_shell
+                    && terminal.history.windows_shell() != Some(shell)
+                {
+                    return Err("The terminal input changed. The continuation was kept.");
+                }
+                if windows_shell == Some(WindowsShell::Cmd) {
+                    cmd_start = Some(input.start.line);
+                }
+                let mut bytes = Vec::new();
+                if origin.command != text {
+                    if !mode.contains(TermMode::BRACKETED_PASTE) && text.contains(['\n', '\t']) {
+                        return Err(paste_setup::REQUIRED);
+                    }
+                    if !input.is_empty() {
+                        bytes = erase_command(&input, mode);
+                    }
+                    if !text.is_empty() {
+                        bytes.extend(paste_bytes(text, mode));
+                    }
+                    pasted_command = true;
+                }
+                if mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+                    bytes.extend_from_slice(b"\x1b[13u");
+                } else {
+                    bytes.push(b'\r');
+                }
+                submit_key = true;
+                (bytes, None)
+            }
             Input::ExtendSelection { revision, point } => {
                 if revision != terminal.selection.revision
                     || self.paste_waiting.load(Ordering::Acquire)
@@ -589,8 +766,16 @@ impl Terminal {
                 }
                 return terminal.select_in_command(CommandSelectionTarget::Point(point), send);
             }
-            Input::Command { text, has_next } => {
-                if !terminal.at_prompt() {
+            Input::Command {
+                text,
+                has_next,
+                cmd_continuation,
+            } => {
+                continues_cmd = cmd_continuation && terminal.at_cmd_continuation();
+                let at_prompt = terminal.at_prompt()
+                    && (!cmd_continuation
+                        || terminal.history.windows_shell() == Some(WindowsShell::Cmd));
+                if !at_prompt && !continues_cmd {
                     return Ok(false);
                 }
                 let mut bytes = paste_bytes(text, mode);
@@ -598,8 +783,10 @@ impl Terminal {
                 (bytes, Some((text, has_next)))
             }
         };
-        let submit =
-            command.is_some() || pasted_command || matches!(bytes.as_slice(), b"\r" | b"\n");
+        let submit = submit_key
+            || command.is_some()
+            || pasted_command
+            || matches!(bytes.as_slice(), b"\r" | b"\n");
         let cancel = bytes.as_slice() == b"\x03";
         let cancel_clear = cancel || bytes.as_slice() == b"\x0c";
         let mut clear_input = terminal.clear_input;
@@ -610,6 +797,9 @@ impl Terminal {
             clear_input.advance(&bytes);
         }
         send(bytes)?;
+        if let Some((report_release, value)) = release_report {
+            *report_release = value;
+        }
         if let Some((clipboard, text)) = cut {
             *clipboard = Some(text);
         }
@@ -630,7 +820,15 @@ impl Terminal {
             terminal.clear_input = ClearInput::default();
             terminal.awaiting_prompt = true;
             let Emulator { grid, history, .. } = &mut *terminal;
-            history.submit(grid.grid(), command.is_some_and(|(_, has_next)| has_next));
+            if continues_cmd {
+                history.continue_cmd(grid.grid());
+            } else {
+                history.submit(
+                    grid.grid(),
+                    command.is_some_and(|(_, has_next)| has_next),
+                    cmd_start,
+                );
+            }
         } else {
             terminal.clear_input = clear_input;
             if cancel_clear {
@@ -666,8 +864,10 @@ impl Terminal {
         // Echo can finish a pending undo or allow the next pasted command in an inactive tab.
         let notify = self.visible.load(Ordering::Relaxed) || {
             let terminal = self.emulator.lock().unwrap();
-            terminal.undo.pending()
-                || (self.paste_waiting.load(Ordering::Acquire) && terminal.at_prompt())
+            terminal.paste_setup.is_some()
+                || terminal.undo.pending()
+                || (self.paste_waiting.load(Ordering::Acquire)
+                    && (terminal.at_prompt() || terminal.at_cmd_continuation()))
         };
         notify && !self.redraw_pending.swap(true, Ordering::AcqRel)
     }
@@ -680,11 +880,21 @@ impl Terminal {
         &self,
         appearance: Appearance,
         search: Option<(&SearchResult, Option<usize>)>,
+        continuation: Option<&ContinuationOrigin>,
     ) -> Screen {
         let terminal = self.emulator.lock().unwrap();
         let content = terminal.grid.renderable_content();
         let grid = terminal.grid.grid();
         let alternate = content.mode.contains(TermMode::ALT_SCREEN);
+        let continuation_start = continuation.map(|origin| {
+            if origin.prompt_revision == terminal.prompt_revision
+                && let Some(input) = terminal.command_input()
+            {
+                input.start
+            } else {
+                origin.start
+            }
+        });
         let (mut matches, active_match) = search
             .filter(|(result, _)| !alternate && result.revision == terminal.search_revision)
             .map_or((&[][..], None), |(result, active)| {
@@ -803,6 +1013,15 @@ impl Terminal {
             }
         }
         screen.content = painter.finish();
+        if let Some(start) = continuation_start {
+            let row = screen
+                .rows
+                .iter()
+                .position(|row| row.line == start.line)
+                .or_else(|| screen.cursor.map(|(row, _)| row))
+                .unwrap_or_else(|| screen.rows.len().saturating_sub(1));
+            screen.continuation_position = Some((row, start.column));
+        }
         screen
     }
 }
@@ -817,6 +1036,12 @@ fn command_position_keys(offset: usize, mode: TermMode) -> Vec<u8> {
     // Position relative to the prompt even if a previous cursor move has not echoed yet.
     let mut bytes = cursor_key(b'H', application_cursor).to_vec();
     bytes.extend(std::iter::repeat_n(cursor_key(b'C', application_cursor), offset).flatten());
+    bytes
+}
+
+fn erase_command(input: &EditableInput<'_>, mode: TermMode) -> Vec<u8> {
+    let mut bytes = command_position_keys(0, mode);
+    bytes.extend(std::iter::repeat_n(DELETE_KEY, input.offset(input.end)).flatten());
     bytes
 }
 
@@ -846,6 +1071,15 @@ impl Emulator {
         !self.grid.mode().contains(TermMode::ALT_SCREEN) && self.history.at_prompt(self.grid.grid())
     }
 
+    fn at_cmd_continuation(&self) -> bool {
+        self.awaiting_prompt
+            && !self
+                .grid
+                .mode()
+                .intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
+            && self.history.at_cmd_continuation(self.grid.grid())
+    }
+
     fn editable_input(&self) -> Option<EditableInput<'_>> {
         self.command_input().filter(|input| !input.is_empty())
     }
@@ -860,6 +1094,18 @@ impl Emulator {
         }
         self.history
             .editable_input(self.grid.grid(), self.selection.command_input_end)
+    }
+
+    fn continuation_input(
+        &self,
+        origin: &ContinuationOrigin,
+    ) -> Result<EditableInput<'_>, &'static str> {
+        self.command_input()
+            .filter(|input| {
+                self.prompt_revision == origin.prompt_revision
+                    && input.text(input.start, input.end) == origin.command
+            })
+            .ok_or("The terminal input changed. The continuation was kept.")
     }
 
     fn prepare_undo_edit(&mut self, change: undo::Change<'_>) -> undo::Update {
@@ -1126,6 +1372,12 @@ impl Emulator {
                 directory.record(&mut self.directory);
                 self.complete_command();
             }
+            if let Some((id, reply)) = sequences.paste_setup
+                && let Some((pending, result)) = &mut self.paste_setup
+                && id == *pending
+            {
+                *result = Some(reply);
+            }
         }
     }
 
@@ -1190,6 +1442,7 @@ impl Emulator {
         let Some(prompt) = self.history.observe_prompt(self.grid.grid()) else {
             return;
         };
+        self.prompt_revision = self.prompt_revision.wrapping_add(1);
         self.undo = undo::History::default();
         let line = self.history.origin + self.grid.grid().cursor.point.line.0 as i64;
         if self
@@ -1269,6 +1522,7 @@ struct TerminalSequences {
     clear: ScreenClear,
     alternate: Option<bool>,
     directory: Option<Directory>,
+    paste_setup: Option<(Uuid, paste_setup::Reply)>,
 }
 
 impl Perform for TerminalSequences {
@@ -1299,6 +1553,9 @@ impl Perform for TerminalSequences {
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
         if let Some(directory) = Directory::osc(params) {
             directory.record(&mut self.directory);
+        }
+        if let Some(reply) = paste_setup::parse(params) {
+            self.paste_setup = Some(reply);
         }
     }
 

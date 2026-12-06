@@ -125,6 +125,12 @@ pub(super) fn terminal_menu(
             menu.can_paste,
         ),
         (
+            Icon::Terminal,
+            "Send Text…",
+            TerminalMenuAction::SendText,
+            menu.can_paste,
+        ),
+        (
             Icon::SelectAll,
             "Select Command",
             TerminalMenuAction::SelectCommand,

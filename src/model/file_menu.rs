@@ -1,11 +1,13 @@
 #[cfg(not(windows))]
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(windows)]
 use std::sync::Arc;
 
 use alacritty_terminal::term::TermMode;
-use iced::{Point, Task, clipboard, widget::operation};
+use iced::{
+    Point, Task, clipboard,
+    widget::{operation, text_editor},
+};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -325,6 +327,18 @@ impl Workspace {
                 if let Some(session) = self.live_session(target.tab)
                     && let Some(tab) = &session.tab
                 {
+                    if let Some(continuation) = &mut session.continuation {
+                        match String::from_utf8(text) {
+                            Ok(text) => continuation.content.perform(text_editor::Action::Edit(
+                                text_editor::Edit::Paste(Arc::new(text)),
+                            )),
+                            Err(_) => {
+                                session.input_error =
+                                    Some("The path cannot be inserted as continuation text.")
+                            }
+                        }
+                        return focus;
+                    }
                     let bytes = if tab.screen.modes().contains(TermMode::BRACKETED_PASTE) {
                         [b"\x1b[200~".as_slice(), &text, b"\x1b[201~"].concat()
                     } else {
