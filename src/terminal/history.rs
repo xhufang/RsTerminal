@@ -6,7 +6,7 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 
 use super::undo;
 use super::{
-    GRID_HISTORY_LIMIT, ScrollPosition, SelectionPoint,
+    GRID_HISTORY_LIMIT, ScrollPosition, SelectionPoint, WindowsShell,
     paint::{append_cell, content_end},
 };
 
@@ -344,6 +344,40 @@ impl History {
             })
     }
 
+    pub fn windows_shell(&self) -> Option<WindowsShell> {
+        match &self.prompt.as_ref()?.style {
+            PromptStyle::Windows(false) => Some(WindowsShell::Cmd),
+            PromptStyle::Windows(true) => Some(WindowsShell::PowerShell),
+            _ => None,
+        }
+    }
+
+    pub fn at_cmd_continuation(&self, grid: &Grid<Cell>) -> bool {
+        const PROMPT: &str = "More?";
+        let Some(command) = &self.pending else {
+            return false;
+        };
+        let cursor = grid.cursor.point;
+        let line = self.origin + i64::from(cursor.line.0);
+        if !matches!(command.prompt.style, PromptStyle::Windows(false))
+            || line <= command.last_input
+            || command.last_input < self.first(grid)
+            || (cursor.column.0 != PROMPT.len() && cursor.column.0 != PROMPT.len() + 1)
+        {
+            return false;
+        }
+        let first_unwrapped = (command.last_input..line).find(|&row| !wraps(self.cells(grid, row)));
+        if first_unwrapped != Some(line - 1) {
+            return false;
+        }
+        let row = &grid[cursor.line][..];
+        row.get(..PROMPT.len())
+            .is_some_and(|cells| cells.iter().map(|cell| cell.c).eq(PROMPT.chars()))
+            && row[PROMPT.len()..]
+                .iter()
+                .all(|cell| cell.c == ' ' && cell.zerowidth().is_none_or(|marks| marks.is_empty()))
+    }
+
     pub fn editable_input<'a>(
         &'a self,
         grid: &'a Grid<Cell>,
@@ -408,17 +442,23 @@ impl History {
         self.paste_prompt = None;
     }
 
-    pub fn submit(&mut self, grid: &Grid<Cell>, wait_for_paste: bool) {
+    pub fn submit(&mut self, grid: &Grid<Cell>, wait_for_paste: bool, cmd_start: Option<i64>) {
         self.paste_prompt = None;
         if let Some(prompt) = self.prompt.take() {
             // The submitted line can leave scrollback before a long-running command finishes.
             if wait_for_paste {
                 self.paste_prompt = Some(prompt.style.clone());
             }
-            let last_input = self.origin + grid.cursor.point.line.0 as i64;
+            let last_input = cmd_start.unwrap_or(self.origin + grid.cursor.point.line.0 as i64);
             if last_input >= prompt.line {
                 self.pending = Some(Command { prompt, last_input });
             }
+        }
+    }
+
+    pub fn continue_cmd(&mut self, grid: &Grid<Cell>) {
+        if let Some(command) = &mut self.pending {
+            command.last_input = self.origin + i64::from(grid.cursor.point.line.0);
         }
     }
 
@@ -879,9 +919,15 @@ impl PromptStyle {
             let (powershell, path) = prefix
                 .strip_prefix("PS ")
                 .map_or((false, prefix), |path| (true, path));
-            if matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
-                || (powershell && path.starts_with("\\\\"))
-            {
+            let drive_path = path.split_once(':').is_some_and(|(drive, path)| {
+                !drive.is_empty()
+                    && drive
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    && (powershell || drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic())
+                    && path.starts_with(['\\', '/'])
+            });
+            if drive_path || (powershell && path.starts_with("\\\\")) {
                 return Some(Self::Windows(powershell));
             }
         }

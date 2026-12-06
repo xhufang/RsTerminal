@@ -1,27 +1,85 @@
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
+use iced::keyboard::{Modifiers, key::Physical};
+use iced::widget::{operation, text_editor};
 use iced::{Point, Task, clipboard};
 use uuid::Uuid;
 
 use super::{Session, Workspace};
-use crate::Message;
+use crate::editor_caret::{EditorContent, perform_editor_action};
 use crate::ssh::MAX_INPUT_BYTES;
+use crate::terminal::keyboard::KeyInput;
+use crate::terminal::paste_setup::{self, Reply};
 use crate::terminal::{
-    CommandSelection, CommandSelectionTarget, Input, MouseSelection, SelectionPoint,
+    CommandSelection, CommandSelectionTarget, ContinuationOrigin, Input, MouseSelection,
+    SelectionPoint,
 };
+use crate::{Message, TERMINAL_FOCUS, TERMINAL_SEND_TEXT};
+#[cfg(windows)]
+use crate::{storage, terminal::WindowsShell};
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum PasteAction {
+const LOCAL_MULTILINE_REQUIRED: &str = "Enable multiline input for this local shell.";
+const PASTE_SETUP_WAITING_PROMPT: &str =
+    "Bracketed paste setup timed out. Waiting for the shell prompt.";
+const CONTINUATION_RESTORE_FAILED: &str =
+    "The original command could not be restored. Press Esc again to discard the draft.";
+
+#[derive(Clone, Debug)]
+pub(crate) enum TerminalSendAction {
+    Edit(text_editor::Action),
     Cancel,
     Block,
     RunLines,
 }
 
-pub(crate) struct PasteDialog {
+pub(crate) struct TerminalSendDialog {
     session: usize,
     tab: Uuid,
     selection: Option<CommandSelection>,
-    pub text: String,
+    pub content: EditorContent,
+    pub error: Option<&'static str>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum TerminalContinuationAction {
+    Edit(text_editor::Action),
+    EnableMultiline { permanent: bool },
+    Submit,
+    Cancel,
+}
+
+pub(crate) struct TerminalContinuation {
+    pub origin: ContinuationOrigin,
+    pub content: EditorContent,
+    setup: Option<PasteSetup>,
+    original_command: Option<String>,
+}
+
+impl TerminalContinuation {
+    pub fn setting_up_paste(&self) -> bool {
+        self.setup.is_some_and(|setup| !setup.timed_out)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PasteSetup {
+    id: Uuid,
+    permanent: bool,
+    phase: PasteSetupPhase,
+    timed_out: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasteSetupPhase {
+    Clearing,
+    Probing,
+    Applying,
+}
+
+pub(super) struct PressedTerminalKey {
+    pub session: usize,
+    pub tab: Uuid,
+    key: KeyInput,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -29,6 +87,7 @@ pub(crate) enum TerminalMenuAction {
     Copy,
     Cut,
     Paste,
+    SendText,
     SelectCommand,
     Find,
 }
@@ -105,6 +164,9 @@ impl Workspace {
             TerminalMenuAction::Paste => tab.map_or_else(Task::none, |tab| {
                 session.paste_from_clipboard(menu.session, tab, false)
             }),
+            TerminalMenuAction::SendText => tab.map_or_else(Task::none, |tab| {
+                self.open_terminal_send_dialog(menu.session, tab)
+            }),
             TerminalMenuAction::SelectCommand if tab.is_some() => {
                 session.handle_command_input(Input::SelectCommand(CommandSelectionTarget::All));
                 Task::none()
@@ -135,70 +197,246 @@ impl Workspace {
         value: Option<String>,
         fallback: bool,
         selection: Option<CommandSelection>,
-    ) {
+    ) -> Task<Message> {
         if !self.terminal_input_target(id, tab) {
-            return;
+            return Task::none();
         }
         let Some(session) = self.sessions.get_mut(&id) else {
-            return;
+            return Task::none();
         };
         let Some(value) = value.filter(|value| !value.is_empty()) else {
             if fallback {
                 session.send_user_input(Input::Bytes(vec![0x16]));
             }
-            return;
+            return Task::none();
         };
         let value = value.replace("\r\n", "\n").replace('\r', "\n");
         if value.len() > MAX_INPUT_BYTES {
             session.input_error = Some("Paste is too large (64 KiB maximum)");
         } else if value.contains('\n') {
-            self.paste_dialog = Some(PasteDialog {
-                session: id,
-                tab,
-                selection,
-                text: value,
-            });
+            return self.show_terminal_send_dialog(id, tab, selection, &value);
         } else {
             session.send_user_input(Input::Paste {
                 text: &value,
                 selection,
             });
         }
+        Task::none()
     }
 
-    pub fn terminal_paste_action(&mut self, action: PasteAction) {
-        let Some(dialog) = self.paste_dialog.take() else {
-            return;
+    pub fn open_terminal_send_dialog(&mut self, id: usize, tab: Uuid) -> Task<Message> {
+        if !self.terminal_input_target(id, tab) {
+            return Task::none();
+        }
+        let selection = self
+            .sessions
+            .get(&id)
+            .and_then(|session| session.screen.as_ref())
+            .and_then(|screen| screen.command_selection());
+        self.show_terminal_send_dialog(id, tab, selection, "")
+    }
+
+    fn show_terminal_send_dialog(
+        &mut self,
+        id: usize,
+        tab: Uuid,
+        selection: Option<CommandSelection>,
+        text: &str,
+    ) -> Task<Message> {
+        self.terminal_send_dialog = Some(TerminalSendDialog {
+            session: id,
+            tab,
+            selection,
+            content: EditorContent::with_text(text),
+            error: None,
+        });
+        operation::focus(TERMINAL_SEND_TEXT)
+    }
+
+    pub fn terminal_send_action(&mut self, action: TerminalSendAction) -> Task<Message> {
+        let run_lines = match action {
+            TerminalSendAction::Edit(action) => {
+                if let Some(dialog) = &mut self.terminal_send_dialog {
+                    if action.is_edit() {
+                        dialog.error = None;
+                    }
+                    perform_editor_action(&mut dialog.content, action);
+                }
+                return Task::none();
+            }
+            TerminalSendAction::Cancel => {
+                self.terminal_send_dialog = None;
+                return operation::focus(TERMINAL_FOCUS);
+            }
+            TerminalSendAction::Block => false,
+            TerminalSendAction::RunLines => true,
         };
-        if matches!(action, PasteAction::Cancel)
-            || !self.terminal_input_target(dialog.session, dialog.tab)
-        {
-            return;
+        let Some(mut dialog) = self.terminal_send_dialog.take() else {
+            return Task::none();
+        };
+        if !self.terminal_input_target(dialog.session, dialog.tab) {
+            return operation::focus(TERMINAL_FOCUS);
+        }
+        let text = dialog
+            .content
+            .text()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        if text.is_empty() || (run_lines && !text.lines().any(|line| !line.trim().is_empty())) {
+            self.terminal_send_dialog = Some(dialog);
+            return Task::none();
+        }
+        if text.len() > MAX_INPUT_BYTES {
+            dialog.error = Some("Text is too large (64 KiB maximum).");
+            self.terminal_send_dialog = Some(dialog);
+            return operation::focus(TERMINAL_SEND_TEXT);
         }
         let Some(session) = self.sessions.get_mut(&dialog.session) else {
-            return;
+            return operation::focus(TERMINAL_FOCUS);
         };
-        match action {
-            PasteAction::Cancel => {}
-            PasteAction::Block => session.send_user_input(Input::Paste {
-                text: &dialog.text,
+        if run_lines {
+            session.cancel_terminal_paste();
+            session.paste_lines = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(str::to_owned)
+                .collect();
+            session.input_error = None;
+            if let Some(screen) = &session.screen {
+                screen.set_paste_waiting(true);
+                screen.scroll(Scroll::Bottom);
+            }
+            session.advance_terminal_paste();
+        } else {
+            session.send_user_input(Input::Paste {
+                text: &text,
                 selection: dialog.selection,
-            }),
-            PasteAction::RunLines => {
-                session.paste_lines = dialog
-                    .text
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                session.input_error = None;
-                if let Some(screen) = &session.screen {
-                    screen.set_paste_waiting(!session.paste_lines.is_empty());
-                    screen.scroll(Scroll::Bottom);
+            });
+        }
+        if let Some(error) = session.input_error.take() {
+            dialog.error = Some(error);
+            self.terminal_send_dialog = Some(dialog);
+            return operation::focus(TERMINAL_SEND_TEXT);
+        }
+        operation::focus(TERMINAL_FOCUS)
+    }
+
+    pub fn start_terminal_continuation(&mut self, id: usize) -> Option<Task<Message>> {
+        let tab = self.sessions.get(&id)?.terminal_id()?;
+        if !self.terminal_input_target(id, tab) {
+            return None;
+        }
+        let session = self.sessions.get_mut(&id)?;
+        let screen = session.screen.as_ref()?;
+        let origin = screen.continuation_origin()?;
+        screen.scroll(Scroll::Bottom);
+        session.cancel_terminal_paste();
+        let mut content = EditorContent::with_text(&origin.command);
+        let position = |column| text_editor::Position { line: 0, column };
+        content.move_to(text_editor::Cursor {
+            position: position(origin.cursor),
+            selection: origin.selection.map(position),
+        });
+        perform_editor_action(
+            &mut content,
+            text_editor::Action::Edit(text_editor::Edit::Enter),
+        );
+        session.input_error = None;
+        session.continuation = Some(TerminalContinuation {
+            origin,
+            content,
+            setup: None,
+            original_command: None,
+        });
+        Some(operation::focus(TERMINAL_FOCUS))
+    }
+
+    pub fn terminal_continuation_action(
+        &mut self,
+        id: usize,
+        tab: Uuid,
+        action: TerminalContinuationAction,
+    ) -> Task<Message> {
+        if !self.terminal_available(id) {
+            return Task::none();
+        }
+        let Some(session) = self.sessions.get_mut(&id).filter(|session| {
+            session.is_connected()
+                && session.terminal_id() == Some(tab)
+                && session.continuation.is_some()
+        }) else {
+            return Task::none();
+        };
+        if !matches!(&action, TerminalContinuationAction::Edit(_)) {
+            if session
+                .continuation
+                .as_ref()
+                .is_some_and(TerminalContinuation::setting_up_paste)
+            {
+                return operation::focus(TERMINAL_FOCUS);
+            }
+            session.advance_paste_setup(None);
+        }
+        match action {
+            TerminalContinuationAction::Edit(action) => {
+                if let Some(continuation) = &mut session.continuation {
+                    if action.is_edit() {
+                        session.input_error = None;
+                    }
+                    perform_editor_action(&mut continuation.content, action);
                 }
-                session.advance_terminal_paste();
+                self.terminal_focused = true;
+                return Task::none();
+            }
+            TerminalContinuationAction::EnableMultiline { permanent } => {
+                #[cfg(windows)]
+                if session.input_error == Some(LOCAL_MULTILINE_REQUIRED)
+                    && let Some(shell) = session.local_continuation_shell()
+                {
+                    if permanent && storage::enable_local_multiline(shell).is_err() {
+                        session.input_error = Some("Could not save the local multiline setting.");
+                    } else {
+                        session.local_multiline.insert(shell);
+                        session.input_error = None;
+                    }
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+                if let Some(ssh) = &self.ssh
+                    && session.tab.is_some()
+                    && session.input_error == Some(paste_setup::REQUIRED)
+                    && let Some(request) = session.start_paste_setup(permanent)
+                {
+                    ssh.watch_paste_setup(tab, request, &self.events);
+                    session.advance_paste_setup(None);
+                }
+                return operation::focus(TERMINAL_FOCUS);
+            }
+            TerminalContinuationAction::Submit => {
+                session.input_error = session.submit_continuation().err();
+                if session.input_error.is_some() {
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            TerminalContinuationAction::Cancel => {
+                if let Some(draft) = &session.continuation
+                    && let Some(text) = &draft.original_command
+                    && (draft.setup.is_some()
+                        || session
+                            .send_terminal(Input::RestoreContinuation {
+                                origin: &draft.origin,
+                                text,
+                            })
+                            .is_err())
+                    && session.input_error != Some(CONTINUATION_RESTORE_FAILED)
+                {
+                    session.input_error = Some(CONTINUATION_RESTORE_FAILED);
+                    return operation::focus(TERMINAL_FOCUS);
+                }
             }
         }
+        session.clear_terminal_continuation();
+        self.terminal_focused = true;
+        operation::focus(TERMINAL_FOCUS)
     }
 
     pub fn extend_terminal_selection(
@@ -257,10 +495,56 @@ impl Workspace {
     fn terminal_input_target(&self, id: usize, tab: Uuid) -> bool {
         self.terminal_focused
             && self.terminal_available(id)
-            && self
-                .sessions
-                .get(&id)
-                .is_some_and(|session| session.is_connected() && session.terminal_id() == Some(tab))
+            && self.sessions.get(&id).is_some_and(|session| {
+                session.is_connected()
+                    && session.terminal_id() == Some(tab)
+                    && session.continuation.is_none()
+            })
+    }
+
+    pub(crate) fn send_protocol_key(&mut self, id: usize, tab: Uuid, key: &KeyInput) {
+        if let Some(session) = self.sessions.get_mut(&id) {
+            let mut report_release = false;
+            session.send_user_input(Input::ProtocolKey {
+                key,
+                report_release: &mut report_release,
+            });
+            if report_release {
+                self.pressed_terminal_keys.insert(
+                    key.physical_key,
+                    PressedTerminalKey {
+                        session: id,
+                        tab,
+                        key: key.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn release_terminal_key(&mut self, physical_key: Physical, modifiers: Modifiers) {
+        if let Some(pressed) = self.pressed_terminal_keys.remove(&physical_key) {
+            self.send_terminal_key_release(pressed, modifiers);
+        }
+    }
+
+    pub(crate) fn release_all_terminal_keys(&mut self) {
+        for (_, pressed) in std::mem::take(&mut self.pressed_terminal_keys) {
+            self.send_terminal_key_release(pressed, Modifiers::empty());
+        }
+    }
+
+    fn send_terminal_key_release(&mut self, pressed: PressedTerminalKey, modifiers: Modifiers) {
+        if let Some(session) = self.sessions.get_mut(&pressed.session)
+            && session.is_connected()
+            && session.terminal_id() == Some(pressed.tab)
+            && let Err(error) = session.send_terminal(Input::ReleaseProtocolKey {
+                key: &pressed.key,
+                modifiers,
+            })
+        {
+            session.input_error = Some(error);
+        }
     }
 
     pub(super) fn terminal_available(&self, id: usize) -> bool {
@@ -269,7 +553,7 @@ impl Workspace {
             return false;
         }
         self.active == Some(id)
-            && self.paste_dialog.is_none()
+            && self.terminal_send_dialog.is_none()
             && self.terminal_menu.is_none()
             && self.trust.is_empty()
             && self.group_draft.is_none()
@@ -283,18 +567,274 @@ impl Workspace {
             && self.remote_editor.is_none()
     }
 
-    pub fn check_terminal_paste(&mut self) {
-        if self.paste_dialog.as_ref().is_some_and(|dialog| {
+    pub fn check_terminal_send_dialog(&mut self) {
+        if self.terminal_send_dialog.as_ref().is_some_and(|dialog| {
             self.sessions.get(&dialog.session).is_none_or(|session| {
                 !session.is_connected() || session.terminal_id() != Some(dialog.tab)
             })
         }) {
-            self.paste_dialog = None;
+            self.terminal_send_dialog = None;
         }
     }
 }
 
 impl Session {
+    pub fn multiline_enable_prompt(&self) -> Option<(&'static str, Uuid)> {
+        self.continuation.as_ref()?;
+        let error = self.input_error?;
+        let tab = match error {
+            LOCAL_MULTILINE_REQUIRED => self.terminal_id()?,
+            paste_setup::REQUIRED => self.tab.as_ref()?.id,
+            _ => return None,
+        };
+        Some((error, tab))
+    }
+
+    fn submit_continuation(&mut self) -> Result<bool, &'static str> {
+        let Some(draft) = &self.continuation else {
+            return Ok(false);
+        };
+        if draft.setup.is_some() {
+            return Err(PASTE_SETUP_WAITING_PROMPT);
+        }
+        let text = draft
+            .content
+            .text()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        #[cfg(windows)]
+        if text.contains(['\n', '\t'])
+            && !self.supports_bracketed_paste()
+            && let Some(shell) = self.local_continuation_shell()
+        {
+            if !self.local_multiline.contains(&shell) && !storage::local_multiline_enabled(shell) {
+                return Err(LOCAL_MULTILINE_REQUIRED);
+            }
+            return self.submit_local_continuation(shell, &text);
+        }
+        self.send_terminal(Input::SubmitContinuation {
+            origin: &draft.origin,
+            text: &text,
+            windows_shell: None,
+        })
+    }
+
+    #[cfg(windows)]
+    fn local_continuation_shell(&self) -> Option<WindowsShell> {
+        self.local_tab.as_ref()?;
+        self.continuation.as_ref()?.origin.windows_shell
+    }
+
+    #[cfg(windows)]
+    fn submit_local_continuation(
+        &mut self,
+        shell: WindowsShell,
+        text: &str,
+    ) -> Result<bool, &'static str> {
+        let Some(draft) = &self.continuation else {
+            return Ok(false);
+        };
+        if text.len() > MAX_INPUT_BYTES {
+            return Err("Text is too large (64 KiB maximum).");
+        }
+        if text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+        {
+            return Err("The continuation contains a control character.");
+        }
+        match shell {
+            WindowsShell::PowerShell => self.send_terminal(Input::SubmitContinuation {
+                origin: &draft.origin,
+                text: &powershell_continuation(text),
+                windows_shell: Some(shell),
+            }),
+            WindowsShell::Cmd => {
+                if text.contains('\t') {
+                    return Err("Use spaces in place of tabs in Command Prompt input.");
+                }
+                let mut lines = text.split_terminator('\n');
+                if lines.clone().any(|line| line.encode_utf16().count() > 8191) {
+                    return Err("A Command Prompt line exceeds 8191 characters.");
+                }
+                let first = lines.next().unwrap_or_default();
+                if !self.send_terminal(Input::SubmitContinuation {
+                    origin: &draft.origin,
+                    text: first,
+                    windows_shell: Some(shell),
+                })? {
+                    return Ok(false);
+                }
+                self.paste_lines = lines.map(str::to_owned).collect();
+                self.paste_cmd_continuation = !self.paste_lines.is_empty();
+                if let Some(screen) = &self.screen {
+                    screen.set_paste_waiting(self.paste_cmd_continuation);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn start_paste_setup(&mut self, permanent: bool) -> Option<Uuid> {
+        let draft = self.continuation.as_ref()?;
+        let screen = self.screen.as_ref()?;
+        let id = Uuid::new_v4();
+        screen.watch_paste_setup(Some(id));
+        if let Err(error) = self.send_terminal(Input::ClearContinuation(&draft.origin)) {
+            screen.watch_paste_setup(None);
+            self.input_error = Some(error);
+            return None;
+        }
+        let draft = self.continuation.as_mut()?;
+        if draft.original_command.is_none() && !draft.origin.command.is_empty() {
+            draft.original_command = Some(draft.origin.command.clone());
+        }
+        draft.setup = Some(PasteSetup {
+            id,
+            permanent,
+            phase: PasteSetupPhase::Clearing,
+            timed_out: false,
+        });
+        self.input_error = None;
+        Some(id)
+    }
+
+    pub(super) fn advance_paste_setup(&mut self, timeout: Option<Uuid>) {
+        let Some(draft) = &mut self.continuation else {
+            return;
+        };
+        let Some(setup) = &mut draft.setup else {
+            return;
+        };
+        if timeout.is_some_and(|id| setup.id != id) {
+            return;
+        }
+        let Some(screen) = &self.screen else {
+            return;
+        };
+        setup.timed_out |= timeout.is_some();
+        let setup = *setup;
+        let revision = draft.origin.prompt_revision;
+        let expected_revision = match setup.phase {
+            PasteSetupPhase::Clearing => revision,
+            PasteSetupPhase::Probing | PasteSetupPhase::Applying => revision.wrapping_add(1),
+        };
+        let origin = screen.continuation_origin().filter(|origin| {
+            origin.command.is_empty() && origin.prompt_revision == expected_revision
+        });
+        let Some(origin) = origin else {
+            // The command already sent can return a prompt after the deadline.
+            if timeout.is_some() {
+                self.input_error = Some(PASTE_SETUP_WAITING_PROMPT);
+            }
+            return;
+        };
+        let reply = screen.paste_setup_reply(setup.id);
+        let (phase, command) = match (setup.phase, reply) {
+            (PasteSetupPhase::Clearing, _) => {
+                (PasteSetupPhase::Probing, paste_setup::probe(setup.id))
+            }
+            (PasteSetupPhase::Probing, Some(Reply::Detected(shell))) => (
+                PasteSetupPhase::Applying,
+                paste_setup::enable(setup.id, shell, setup.permanent),
+            ),
+            (PasteSetupPhase::Probing, Some(Reply::Unsupported)) => {
+                self.finish_paste_setup(
+                    Some(origin),
+                    Some("Automatic setup is available for Bash and Zsh."),
+                );
+                return;
+            }
+            (PasteSetupPhase::Probing, _) => {
+                if setup.timed_out {
+                    self.finish_paste_setup(
+                        Some(origin),
+                        Some("The shell could not be identified for automatic setup."),
+                    );
+                }
+                return;
+            }
+            (PasteSetupPhase::Applying, Some(Reply::SaveFailed)) => {
+                self.finish_paste_setup(
+                    Some(origin),
+                    Some("Could not save bracketed paste to the remote user configuration."),
+                );
+                return;
+            }
+            (PasteSetupPhase::Applying, Some(Reply::Enabled))
+                if self.supports_bracketed_paste() =>
+            {
+                self.finish_paste_setup(Some(origin), None);
+                return;
+            }
+            (PasteSetupPhase::Applying, Some(Reply::Enabled)) if setup.timed_out => {
+                let error = if setup.permanent {
+                    "The setting was saved, but the shell did not confirm bracketed paste."
+                } else {
+                    "The shell did not confirm bracketed paste."
+                };
+                self.finish_paste_setup(Some(origin), Some(error));
+                return;
+            }
+            (PasteSetupPhase::Applying, Some(Reply::Unsupported)) => {
+                self.finish_paste_setup(
+                    Some(origin),
+                    Some("This shell version could not enable bracketed paste."),
+                );
+                return;
+            }
+            (PasteSetupPhase::Applying, _) => {
+                if setup.timed_out {
+                    self.finish_paste_setup(
+                        Some(origin),
+                        Some("The shell did not confirm bracketed paste."),
+                    );
+                }
+                return;
+            }
+        };
+        if setup.timed_out {
+            self.finish_paste_setup(Some(origin), Some("Bracketed paste setup timed out."));
+            return;
+        }
+        let result = self.send_terminal(Input::SubmitContinuation {
+            origin: &origin,
+            text: &command,
+            windows_shell: None,
+        });
+        if let Err(error) = result {
+            self.finish_paste_setup(Some(origin), Some(error));
+        } else if let Some(draft) = &mut self.continuation {
+            draft.origin = origin;
+            draft.setup = Some(PasteSetup { phase, ..setup });
+        }
+    }
+
+    fn finish_paste_setup(
+        &mut self,
+        origin: Option<ContinuationOrigin>,
+        error: Option<&'static str>,
+    ) {
+        if let Some(draft) = &mut self.continuation {
+            if draft.setup.take().is_some()
+                && let Some(screen) = &self.screen
+            {
+                screen.watch_paste_setup(None);
+            }
+            if let Some(origin) = origin {
+                draft.origin = origin;
+            }
+        }
+        self.input_error = error;
+    }
+
+    pub(super) fn clear_terminal_continuation(&mut self) {
+        if self.continuation.is_some() {
+            self.finish_paste_setup(None, None);
+            self.continuation = None;
+        }
+    }
+
     pub fn copy_terminal_selection(&self) -> Option<Task<Message>> {
         self.screen.as_ref()?.selected_text().map(clipboard::write)
     }
@@ -374,6 +914,7 @@ impl Session {
             screen.set_paste_waiting(false);
         }
         self.paste_lines.clear();
+        self.paste_cmd_continuation = false;
     }
 
     pub(super) fn advance_terminal_paste(&mut self) {
@@ -383,20 +924,46 @@ impl Session {
         match self.send_terminal(Input::Command {
             text: line,
             has_next: self.paste_lines.len() > 1,
+            cmd_continuation: self.paste_cmd_continuation,
         }) {
             Ok(true) => {
+                if self.paste_cmd_continuation {
+                    self.input_error = None;
+                }
                 self.paste_lines.pop_front();
-                if self.paste_lines.is_empty()
-                    && let Some(screen) = &self.screen
-                {
-                    screen.set_paste_waiting(false);
+                if self.paste_lines.is_empty() {
+                    self.paste_cmd_continuation = false;
+                    if let Some(screen) = &self.screen {
+                        screen.set_paste_waiting(false);
+                    }
                 }
             }
             Ok(false) => {}
             Err(error) => {
-                self.cancel_terminal_paste();
+                if !self.paste_cmd_continuation {
+                    self.cancel_terminal_paste();
+                }
                 self.input_error = Some(error);
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn powershell_continuation(text: &str) -> String {
+    use std::fmt::Write as _;
+
+    // Pass the entire draft to the parser and run it in the current shell scope.
+    let mut command = String::from(". ([scriptblock]::Create('");
+    for character in text.chars() {
+        match character {
+            '\'' => command.push_str("''"),
+            '\n' | '\t' | '\u{2018}'..='\u{201b}' | '\u{2028}' | '\u{2029}' => {
+                let _ = write!(command, "'+[char]{}+'", character as u32);
+            }
+            _ => command.push(character),
+        }
+    }
+    command.push_str("'))");
+    command
 }

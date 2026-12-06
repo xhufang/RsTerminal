@@ -41,6 +41,7 @@ pub(crate) enum Event {
     TransportClosed(Uuid, Result<(), String>),
     Ready(Uuid),
     Redraw(Uuid),
+    PasteSetupTimedOut(Uuid, Uuid),
     Directory(Uuid, Uuid, Result<Arc<Listing>, String>),
     DirectoryCreated(Uuid, Uuid, Result<(), String>),
     TransferProgress(Uuid, Uuid, TransferProgress),
@@ -120,6 +121,14 @@ impl Runtime {
                     .unbounded_send(Event::TestFinished(id, result.map_err(|e| e.to_string())));
             })
             .abort_handle()
+    }
+
+    pub fn watch_paste_setup(&self, tab: Uuid, request: Uuid, events: &Events) {
+        let events = events.clone();
+        self.handle.spawn(async move {
+            tokio::time::sleep(NETWORK_TIMEOUT).await;
+            let _ = events.unbounded_send(Event::PasteSetupTimedOut(tab, request));
+        });
     }
 
     pub fn open(
