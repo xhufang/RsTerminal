@@ -11,10 +11,10 @@ use iced::{
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::Workspace;
+use super::{FileAction, Session, Workspace};
 use crate::files::{self, DownloadDestination, FileItem, FileOperation, TransferProgress};
 use crate::terminal::Input;
-use crate::{FILE_TASK_VALUE, Message, TERMINAL_FOCUS};
+use crate::{DIRECTORY_NAME, FILE_TASK_VALUE, Message, TERMINAL_FOCUS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileCommand {
@@ -34,6 +34,8 @@ impl FileCommand {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FileMenuAction {
     Open,
+    Refresh,
+    NewDirectory,
     Run(FileCommand),
     Copy { path: bool, terminal: bool },
 }
@@ -44,6 +46,10 @@ pub(crate) struct FileMenu {
 }
 
 impl FileMenu {
+    pub fn is_background(&self) -> bool {
+        self.target.items.is_empty()
+    }
+
     pub fn is_multiple(&self) -> bool {
         self.target.items.len() > 1
     }
@@ -54,6 +60,21 @@ impl FileMenu {
 
     pub fn can_open(&self) -> bool {
         self.target.can_open()
+    }
+
+    pub fn is_current_directory(&self, session: Option<&Session>) -> bool {
+        session.is_some_and(|session| {
+            session.is_connected()
+                && session
+                    .tab
+                    .as_ref()
+                    .is_some_and(|tab| tab.id == self.target.tab)
+                && session.files.current_path() == self.target.parent.as_slice()
+        })
+    }
+
+    pub fn can_refresh(&self, session: Option<&Session>) -> bool {
+        self.is_current_directory(session) && session.is_some_and(Session::can_refresh_files)
     }
 }
 
@@ -71,7 +92,8 @@ impl FileTarget {
 
     fn can_upload(&self) -> bool {
         cfg!(windows)
-            && matches!(self.items.as_slice(), [item] if item.kind == files::Kind::Directory)
+            && (self.items.is_empty()
+                || matches!(self.items.as_slice(), [item] if item.kind == files::Kind::Directory))
     }
 
     pub fn label(&self) -> String {
@@ -222,7 +244,7 @@ impl FileTask {
 }
 
 impl Workspace {
-    pub fn open_file_menu(&mut self, listing: Uuid, entry: usize) -> bool {
+    pub fn open_file_menu(&mut self, listing: Uuid, entry: Option<usize>) -> bool {
         if !self.files_expanded || !self.can_manage_tree() || self.tree_menu.is_some() {
             return false;
         }
@@ -241,20 +263,24 @@ impl Workspace {
         else {
             return false;
         };
-        if entry >= directory.entries.len() {
-            return false;
-        }
-        let items = session
-            .files
-            .select_for_menu(entry)
-            .map(|index| {
-                let entry = &directory.entries[index];
-                FileItem {
-                    name: entry.name.clone(),
-                    kind: entry.kind,
-                }
-            })
-            .collect();
+        let items = if let Some(entry) = entry {
+            if entry >= directory.entries.len() {
+                return false;
+            }
+            session
+                .files
+                .select_for_menu(entry)
+                .map(|index| {
+                    let entry = &directory.entries[index];
+                    FileItem {
+                        name: entry.name.clone(),
+                        kind: entry.kind,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.file_menu = Some(FileMenu {
             position: self.tree_click,
             target: FileTarget {
@@ -280,42 +306,67 @@ impl Workspace {
         let Some(menu) = self.file_menu.take() else {
             return Task::none();
         };
-        let target = menu.target;
-        if Self::directory_tab(&self.sessions, target.tab).is_none() {
-            self.terminal_focused = self.active.is_some();
-            return operation::focus(TERMINAL_FOCUS);
+        let target = &menu.target;
+        let session = self.active.and_then(|id| self.sessions.get(&id));
+        if Self::directory_tab(&self.sessions, target.tab).is_none()
+            || (menu.is_background() && !menu.is_current_directory(session))
+        {
+            return self.focus_terminal();
         }
         match action {
             FileMenuAction::Open => {
-                self.open_remote_editor(target);
+                self.open_remote_editor(menu.target);
                 Task::none()
             }
-            FileMenuAction::Run(command) => {
-                if command == FileCommand::Upload && !target.can_upload() {
-                    self.terminal_focused = self.active.is_some();
-                    return operation::focus(TERMINAL_FOCUS);
+            FileMenuAction::Refresh => {
+                if menu.can_refresh(session) {
+                    self.file_action(FileAction::Refresh);
                 }
-                self.start_file_task(target, command)
+                self.focus_terminal()
+            }
+            FileMenuAction::NewDirectory => {
+                if menu.is_background() && self.open_directory_editor() {
+                    operation::focus(DIRECTORY_NAME)
+                } else {
+                    self.focus_terminal()
+                }
+            }
+            FileMenuAction::Run(command) => {
+                let valid = if command == FileCommand::Upload {
+                    target.can_upload()
+                } else {
+                    !menu.is_background()
+                };
+                if !valid {
+                    return self.focus_terminal();
+                }
+                self.start_file_task(menu.target, command)
             }
             FileMenuAction::Copy { path, terminal } => {
-                let separator = if terminal { b' ' } else { b'\n' };
-                let text = target
-                    .items
-                    .iter()
-                    .map(|item| {
-                        let value = if path {
-                            files::join(&target.parent, &item.name)
-                        } else {
-                            item.name.clone()
-                        };
-                        if terminal {
-                            quote_for_terminal(&value)
-                        } else {
-                            value
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(&separator);
+                let format = |value: Vec<u8>| {
+                    if terminal {
+                        quote_for_terminal(&value)
+                    } else {
+                        value
+                    }
+                };
+                let text = if menu.is_background() {
+                    format(target.parent.clone())
+                } else {
+                    let separator = if terminal { b' ' } else { b'\n' };
+                    target
+                        .items
+                        .iter()
+                        .map(|item| {
+                            format(if path {
+                                files::join(&target.parent, &item.name)
+                            } else {
+                                item.name.clone()
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                        .join(&separator)
+                };
                 self.terminal_focused = self.active.is_some();
                 let focus = operation::focus(TERMINAL_FOCUS);
                 if !terminal {

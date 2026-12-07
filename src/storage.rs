@@ -13,6 +13,7 @@ const VERSION: u32 = 1;
 const CONNECTIONS: &str = "connections.json";
 const COLLAPSED_GROUPS: &str = "collapsed-groups.json";
 const CONNECTION_SIDEBAR: &str = "connection-sidebar";
+const FILE_PANEL: &str = "file-panel.json";
 const THEME: &str = "theme";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +234,28 @@ pub(crate) fn save_sidebar_expanded(expanded: bool) -> Result<(), String> {
     fs::create_dir_all(&dir)
         .and_then(|()| replace(&dir.join(CONNECTION_SIDEBAR), value))
         .map_err(|error| format!("Could not save the connection sidebar state: {error}"))
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct FilePanelState {
+    pub expanded: bool,
+    pub height: f32,
+}
+
+pub(crate) fn load_file_panel_state() -> Option<FilePanelState> {
+    let dir = config_dir().ok()?;
+    let bytes = fs::read(dir.join(FILE_PANEL)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn save_file_panel_state(expanded: bool, height: f32) -> Result<(), String> {
+    let dir = config_dir()?;
+    let save = || -> io::Result<()> {
+        let bytes = serde_json::to_vec(&FilePanelState { expanded, height })?;
+        fs::create_dir_all(&dir)?;
+        replace(&dir.join(FILE_PANEL), &bytes)
+    };
+    save().map_err(|error| format!("Could not save the file panel state: {error}"))
 }
 
 #[cfg(windows)]
