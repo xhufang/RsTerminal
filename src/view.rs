@@ -1,4 +1,5 @@
 mod chrome;
+mod connection_rail;
 mod editor;
 mod files;
 mod remote_editor;
@@ -24,16 +25,18 @@ use crate::model::{
 use crate::storage::Connection;
 use crate::style::*;
 use crate::terminal::{CELL_HEIGHT, CELL_WIDTH, RowNumber, Screen, ScreenRow, Size};
-use crate::{Message, TAB_STRIP, TERMINAL_SEARCH, TERMINAL_SEARCH_POSITION};
+use crate::{CONNECTION_TREE, Message, TAB_STRIP, TERMINAL_SEARCH, TERMINAL_SEARCH_POSITION};
 use resize::{ResizeEdge, ResizeTarget};
 use terminal_scrollbar::TerminalScrollbar;
 use terminal_selection::TerminalSurface;
 
 const TREE_ICON_SIZE: u32 = 16;
+const SIDEBAR_RAIL_WIDTH: f32 = 40.0;
 pub(crate) const TAB_WIDTH: f32 = 180.0;
 
 pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     let colors = state.appearance.colors();
+    let connections = ConnectionTree::new(state);
     let session = state.active.map(|id| (id, &state.sessions[&id]));
     let mut workspace = column![tab_bar(state)]
         .width(Length::Fill)
@@ -54,15 +57,15 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             state.appearance,
         ));
     }
-    let body = row![
-        sidebar(state),
+    let divider = if state.sidebar_expanded {
         Element::new(ResizeEdge {
             target: ResizeTarget::Sidebar(state.sidebar_width()),
             colors,
-        }),
-        workspace
-    ]
-    .height(Length::Fill);
+        })
+    } else {
+        vertical_rule(colors.rule, Length::Fill)
+    };
+    let body = row![sidebar(state, &connections), divider, workspace].height(Length::Fill);
     let mut body = column![
         container(body)
             .width(Length::Fill)
@@ -94,6 +97,17 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
         state.can_manage_tree() && state.tree_menu.is_none(),
     );
     let mut layers = stack![frame];
+    if !state.sidebar_expanded
+        && let Some(hover) = state.sidebar_group_hover
+    {
+        let popup = connection_rail::popup(state, &connections, hover).unwrap_or_else(|| {
+            sensor(space().width(Length::Fill).height(Length::Fill))
+                .key(hover.group)
+                .on_show(move |_| Message::DismissSidebarGroup(hover.group))
+                .into()
+        });
+        layers = layers.push(popup);
+    }
     if let Some(draft) = &state.group_draft {
         layers = layers.push(editor::group_dialog(
             draft,
@@ -167,16 +181,50 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     layers.push(tree_menu::click_position()).into()
 }
 
-fn sidebar(state: &Workspace) -> Element<'_, Message> {
+fn sidebar<'a>(state: &'a Workspace, connections: &ConnectionTree<'a>) -> Element<'a, Message> {
     let colors = state.appearance.colors();
-    container(connection_sidebar(state))
-        .width(state.sidebar_width())
+    let (width, content): (f32, Element<'_, Message>) = if state.sidebar_expanded {
+        (
+            state.sidebar_width(),
+            connection_sidebar(state, connections).into(),
+        )
+    } else {
+        let expand = container(sidebar_toggle(false, colors))
+            .center_x(Length::Fill)
+            .padding([8, 0]);
+        (
+            SIDEBAR_RAIL_WIDTH,
+            column![expand, connection_rail::tree(state, connections)].into(),
+        )
+    };
+    container(content)
+        .width(width)
         .height(Length::Fill)
         .style(move |_| surface(colors.sidebar))
         .into()
 }
 
-fn connection_sidebar(state: &Workspace) -> Column<'_, Message> {
+fn sidebar_toggle(expanded: bool, colors: &'static Colors) -> Element<'static, Message> {
+    let (icon, title) = if expanded {
+        (Icon::CollapseSidebar, "Collapse connections")
+    } else {
+        (Icon::ExpandSidebar, "Expand connections")
+    };
+    control(
+        icon,
+        colors.tool,
+        28,
+        32,
+        Message::ToggleSidebar,
+        title,
+        quiet,
+    )
+}
+
+fn connection_sidebar<'a>(
+    state: &'a Workspace,
+    connections: &ConnectionTree<'a>,
+) -> Column<'a, Message> {
     let colors = state.appearance.colors();
     let search = text_input("Search name or IP", &state.connection_query)
         .font(UI_FONT)
@@ -198,8 +246,12 @@ fn connection_sidebar(state: &Workspace) -> Column<'_, Message> {
             accent
         },
     );
-    let mut controls =
-        column![row![search, filter].spacing(8).align_y(Alignment::Center)].spacing(6);
+    let mut controls = column![
+        row![search, filter, sidebar_toggle(true, colors)]
+            .spacing(8)
+            .align_y(Alignment::Center)
+    ]
+    .spacing(6);
     if state.filter_menu_open {
         let option = |label: &'static str, filter| {
             button(interface_text(label))
@@ -221,81 +273,145 @@ fn connection_sidebar(state: &Workspace) -> Column<'_, Message> {
             .wrap(),
         );
     }
-    column![container(controls).padding([8, 12]), connection_tree(state)]
+    column![
+        container(controls).padding([8, 12]),
+        connection_tree(state, connections)
+    ]
 }
 
-fn connection_tree(state: &Workspace) -> Element<'_, Message> {
-    let colors = state.appearance.colors();
-    let query = state.connection_query.trim().to_lowercase();
-    let filter = state.connection_filter;
-    let filtering = !query.is_empty() || filter != ConnectionFilter::All;
-    let mut members = vec![Vec::new(); state.groups.len()];
-    let mut root_rows = keyed_column![].spacing(1);
-    let mut has_root_connections = false;
-    let mut connected_profiles = vec![false; state.profiles.len()];
-    for session in state.sessions.values() {
-        if let Some(profile) = session.ssh_profile() {
-            connected_profiles[profile] |= session.is_connected();
-        }
-    }
-    for (id, profile) in state.profiles.iter().enumerate() {
-        let connection = &profile.connection;
-        let connected = connected_profiles[id];
-        if filter.matches(connected)
-            && (query.is_empty()
-                || connection.name.to_lowercase().contains(query.as_str())
-                || connection.host.to_lowercase().contains(query.as_str()))
-        {
-            if let Some(group) = profile.group {
-                members[group].push((id, connection, connected));
-            } else {
-                root_rows = root_rows.push(
-                    connection.id,
-                    connection_row(id, connection, connected, state),
-                );
-                has_root_connections = true;
+type ConnectionItem<'a> = (usize, &'a Connection, bool);
+
+struct ConnectionTree<'a> {
+    filtering: bool,
+    roots: Vec<usize>,
+    children: Vec<Vec<usize>>,
+    counts: Vec<usize>,
+    root_connections: Vec<ConnectionItem<'a>>,
+    members: Vec<Vec<ConnectionItem<'a>>>,
+    #[cfg(windows)]
+    local_group: Option<usize>,
+    #[cfg(windows)]
+    local_shells: Vec<(crate::local::Shell, bool)>,
+}
+
+impl<'a> ConnectionTree<'a> {
+    fn new(state: &'a Workspace) -> Self {
+        let query = state.connection_query.trim().to_lowercase();
+        let filter = state.connection_filter;
+        let filtering = !query.is_empty() || filter != ConnectionFilter::All;
+        let mut members = vec![Vec::new(); state.groups.len()];
+        let mut root_connections = Vec::new();
+        let mut connected_profiles = vec![false; state.profiles.len()];
+        for session in state.sessions.values() {
+            if let Some(profile) = session.ssh_profile() {
+                connected_profiles[profile] |= session.is_connected();
             }
+        }
+        for (id, profile) in state.profiles.iter().enumerate() {
+            let connection = &profile.connection;
+            let connected = connected_profiles[id];
+            if filter.matches(connected)
+                && (query.is_empty()
+                    || connection.name.to_lowercase().contains(query.as_str())
+                    || connection.host.to_lowercase().contains(query.as_str()))
+            {
+                if let Some(group) = profile.group {
+                    members[group].push((id, connection, connected));
+                } else {
+                    root_connections.push((id, connection, connected));
+                }
+            }
+        }
+
+        let mut counts: Vec<_> = members.iter().map(Vec::len).collect();
+        let hierarchy = state.group_tree();
+        #[cfg(windows)]
+        let local_group = crate::model::Group::local_index(&state.groups);
+        #[cfg(windows)]
+        let local_shells: Vec<_> = crate::local::Shell::ALL
+            .into_iter()
+            .filter_map(|shell| {
+                let connected = state.sessions.values().any(|session| {
+                    session.target == SessionTarget::Local(shell) && session.is_connected()
+                });
+                (filter.matches(connected)
+                    && (shell.name().contains(query.as_str()) || "local".contains(query.as_str())))
+                .then_some((shell, connected))
+            })
+            .collect();
+        #[cfg(windows)]
+        if let Some(id) = local_group {
+            counts[id] += local_shells.len();
+        }
+        // Visit children before parents to include all descendants in each count.
+        for id in hierarchy.parent_order().into_iter().rev() {
+            if let Some(parent) = state.groups[id].parent {
+                let count = counts[id];
+                counts[parent] += count;
+            }
+        }
+
+        Self {
+            filtering,
+            roots: hierarchy.roots,
+            children: hierarchy.children,
+            counts,
+            root_connections,
+            members,
+            #[cfg(windows)]
+            local_group,
+            #[cfg(windows)]
+            local_shells,
         }
     }
 
-    let mut counts: Vec<_> = members.iter().map(Vec::len).collect();
-    let hierarchy = state.group_tree();
-    #[cfg(windows)]
-    let local_group = crate::model::Group::local_index(&state.groups);
-    #[cfg(windows)]
-    let local_shells: Vec<_> = crate::local::Shell::ALL
-        .into_iter()
-        .filter_map(|shell| {
-            let connected = state.sessions.values().any(|session| {
-                session.target == SessionTarget::Local(shell) && session.is_connected()
-            });
-            (filter.matches(connected)
-                && (shell.name().contains(query.as_str()) || "local".contains(query.as_str())))
-            .then_some((shell, connected))
+    fn visible_groups<'b>(
+        &'b self,
+        state: &'b Workspace,
+    ) -> impl Iterator<Item = (usize, u32, bool)> + 'b {
+        let mut pending: Vec<_> = self.roots.iter().rev().map(|&id| (id, 0u32)).collect();
+        std::iter::from_fn(move || {
+            while let Some((id, depth)) = pending.pop() {
+                if self.filtering && self.counts[id] == 0 {
+                    continue;
+                }
+                let expanded = self.filtering || state.groups[id].expanded;
+                if expanded {
+                    pending.extend(
+                        self.children[id]
+                            .iter()
+                            .rev()
+                            .map(|&child| (child, depth + 1)),
+                    );
+                }
+                return Some((id, depth, expanded));
+            }
+            None
         })
-        .collect();
+    }
+
     #[cfg(windows)]
-    if let Some(id) = local_group {
-        counts[id] += local_shells.len();
+    fn has_standalone_local_group(&self) -> bool {
+        self.local_group.is_none() && !self.local_shells.is_empty()
     }
-    let mut pending: Vec<_> = hierarchy.roots.iter().rev().map(|&id| (id, 0u32)).collect();
-    // Visit children before parents to include all descendants in each count.
-    for id in hierarchy.parent_order().into_iter().rev() {
-        if let Some(parent) = state.groups[id].parent {
-            let count = counts[id];
-            counts[parent] += count;
-        }
-    }
+}
+
+fn connection_tree<'a>(
+    state: &'a Workspace,
+    connections: &ConnectionTree<'a>,
+) -> Element<'a, Message> {
+    let colors = state.appearance.colors();
+    let filtering = connections.filtering;
 
     let mut tree = Column::new().width(Length::Fill);
     let mut has_entries = false;
     #[cfg(windows)]
-    if local_group.is_none() && !local_shells.is_empty() {
+    if connections.has_standalone_local_group() {
         let expanded = filtering || state.local_group_expanded;
         tree = tree.push(
             button(group_heading(
                 "local",
-                local_shells.len(),
+                connections.local_shells.len(),
                 0,
                 expanded,
                 colors,
@@ -306,18 +422,22 @@ fn connection_tree(state: &Workspace) -> Element<'_, Message> {
             .on_press(Message::ToggleLocalGroup),
         );
         if expanded {
-            tree = tree.push(local_shell_rows(state, &local_shells));
+            tree = tree.push(local_shell_rows(state, &connections.local_shells));
         }
         has_entries = true;
     }
-    if has_root_connections {
+    if !connections.root_connections.is_empty() {
+        let mut root_rows = keyed_column![].spacing(1);
+        for &(id, connection, connected) in &connections.root_connections {
+            root_rows = root_rows.push(
+                connection.id,
+                connection_row(id, connection, connected, state),
+            );
+        }
         tree = tree.push(root_rows);
         has_entries = true;
     }
-    while let Some((group_id, depth)) = pending.pop() {
-        if filtering && counts[group_id] == 0 {
-            continue;
-        }
+    for (group_id, depth, expanded) in connections.visible_groups(state) {
         if depth == 0 && has_entries {
             tree = tree.push(
                 container(horizontal_rule(colors.rule))
@@ -327,8 +447,13 @@ fn connection_tree(state: &Workspace) -> Element<'_, Message> {
         has_entries = true;
         let group = &state.groups[group_id];
         let indent = depth.min(7) * 20;
-        let expanded = filtering || group.expanded;
-        let heading = group_heading(&group.name, counts[group_id], indent, expanded, colors);
+        let heading = group_heading(
+            &group.name,
+            connections.counts[group_id],
+            indent,
+            expanded,
+            colors,
+        );
         let select = Message::SelectGroup(group_id);
         let heading = mouse_area(heading).on_press(select.clone());
         let heading = if filtering {
@@ -352,26 +477,20 @@ fn connection_tree(state: &Workspace) -> Element<'_, Message> {
         );
         if expanded {
             #[cfg(windows)]
-            if Some(group_id) == local_group && !local_shells.is_empty() {
-                tree = tree.push(local_shell_rows(state, &local_shells));
+            if Some(group_id) == connections.local_group && !connections.local_shells.is_empty() {
+                tree = tree.push(local_shell_rows(state, &connections.local_shells));
             }
             let mut rows = keyed_column![].spacing(1);
-            for &(id, connection, connected) in &members[group_id] {
+            for &(id, connection, connected) in &connections.members[group_id] {
                 rows = rows.push(
                     connection.id,
                     connection_row(id, connection, connected, state),
                 );
             }
-            if !members[group_id].is_empty() {
+            if !connections.members[group_id].is_empty() {
                 tree =
                     tree.push(container(rows).padding(Padding::default().top(3).left(32 + indent)));
             }
-            pending.extend(
-                hierarchy.children[group_id]
-                    .iter()
-                    .rev()
-                    .map(|&child| (child, depth + 1)),
-            );
         }
     }
     if filtering && !has_entries {
@@ -380,7 +499,10 @@ fn connection_tree(state: &Workspace) -> Element<'_, Message> {
                 .padding([10, 8]),
         );
     }
-    pane_scroll(container(tree).padding(Padding::default().left(8).right(8).bottom(8))).into()
+    pane_scroll(container(tree).padding(Padding::default().left(8).right(8).bottom(8)))
+        .id(CONNECTION_TREE)
+        .on_scroll(|viewport| Message::ScrollConnectionTree(viewport.absolute_offset().y))
+        .into()
 }
 
 fn group_heading<'a>(
@@ -416,36 +538,44 @@ fn local_shell_rows(
     state: &Workspace,
     shells: &[(crate::local::Shell, bool)],
 ) -> Element<'static, Message> {
-    let colors = state.appearance.colors();
-    let active = state.active.map(|id| state.sessions[&id].target);
     let mut rows = keyed_column![].spacing(1);
     for &(shell, connected) in shells {
-        let active = active == Some(SessionTarget::Local(shell));
-        let contents = connection_contents(
-            shell.name(),
-            interface_text("Windows"),
-            Icon::Terminal,
-            connected,
-            active,
-            colors,
-        );
-        let select = Message::SelectLocalSession(shell);
-        rows = rows.push(
-            shell.name(),
-            button(
-                mouse_area(contents)
-                    .on_press(select.clone())
-                    .on_double_click(Message::OpenLocalSession(shell)),
-            )
-            .width(Length::Fill)
-            .padding(0)
-            .style(if active { selected } else { quiet })
-            .on_press(select),
-        );
+        rows = rows.push(shell.name(), local_shell_row(shell, connected, state));
     }
     container(rows)
         .padding(Padding::default().top(3).left(32))
         .into()
+}
+
+#[cfg(windows)]
+fn local_shell_row(
+    shell: crate::local::Shell,
+    connected: bool,
+    state: &Workspace,
+) -> Element<'static, Message> {
+    let colors = state.appearance.colors();
+    let active = state
+        .active
+        .is_some_and(|id| state.sessions[&id].target == SessionTarget::Local(shell));
+    let contents = connection_contents(
+        shell.name(),
+        interface_text("Windows"),
+        Icon::Terminal,
+        connected,
+        active,
+        colors,
+    );
+    let select = Message::SelectLocalSession(shell);
+    button(
+        mouse_area(contents)
+            .on_press(select.clone())
+            .on_double_click(Message::OpenLocalSession(shell)),
+    )
+    .width(Length::Fill)
+    .padding(0)
+    .style(if active { selected } else { quiet })
+    .on_press(select)
+    .into()
 }
 
 fn clipped_text(value: text::Text<'_>) -> Element<'_, Message> {

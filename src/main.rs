@@ -30,9 +30,9 @@ use iced::window::settings::platform::CornerPreference;
 use iced::{Event, Point, Size, Task, event, window};
 use model::{
     AuthChoice, ConnectionFilter, Field, FileAction, FileMenuAction, GroupChoice, Password,
-    RemoteEditorAction, SearchChange, SearchNavigation, TabAction, TerminalContinuationAction,
-    TerminalMenuAction, TerminalSendAction, TreeAction, TreeIndex, TreeMenu, TreeTarget,
-    WindowState, Workspace,
+    RemoteEditorAction, SearchChange, SearchNavigation, SidebarGroup, SidebarGroupHover, TabAction,
+    TerminalContinuationAction, TerminalMenuAction, TerminalSendAction, TreeAction, TreeIndex,
+    TreeMenu, TreeTarget, WindowState, Workspace,
 };
 use terminal::keyboard::{ENHANCED_KEYS, KeyEvent, KeyInput};
 use uuid::Uuid;
@@ -53,6 +53,7 @@ const DIRECTORY_PERMISSIONS: &str = "directory-permissions";
 const FILE_TASK_VALUE: &str = "file-task-value";
 const REMOTE_EDITOR_TEXT: &str = "remote-editor-text";
 const TAB_STRIP: &str = "session-tabs";
+const CONNECTION_TREE: &str = "connection-tree";
 const INITIAL_WINDOW_SIZE: Size = Size::new(1273.0, 827.0);
 
 fn main() -> iced::Result {
@@ -153,6 +154,9 @@ pub(crate) enum Message {
         file_panel_height_limit: f32,
     },
     ResizeSidebar(f32),
+    ToggleSidebar,
+    HoverSidebarGroup(SidebarGroupHover),
+    DismissSidebarGroup(SidebarGroup),
     Files(FileAction),
     RemoteEditor(RemoteEditorAction),
     OpenFileMenu {
@@ -206,6 +210,7 @@ pub(crate) enum Message {
     ApplyManagement,
     CloseManagement,
     SearchConnections(String),
+    ScrollConnectionTree(f32),
     ToggleConnectionFilter,
     SetConnectionFilter(ConnectionFilter),
     OpenGroupEditor,
@@ -483,6 +488,7 @@ impl Workspace {
                 }
             }
             Message::DoubleClickConnection(profile) => {
+                self.sidebar_group_hover = None;
                 self.double_click_connection(profile);
                 return self.focus_selected_tab();
             }
@@ -496,6 +502,7 @@ impl Workspace {
             }
             #[cfg(windows)]
             Message::OpenLocalSession(shell) => {
+                self.sidebar_group_hover = None;
                 self.open_local_session(shell);
                 return self.focus_selected_tab();
             }
@@ -532,14 +539,16 @@ impl Workspace {
                 return self.focus_selected_tab();
             }
             Message::Window(action) => {
-                if matches!(action, WindowAction::Close) && self.remote_editor_blocks_window_close()
-                {
-                    return Task::none();
-                }
-                if matches!(action, WindowAction::Close)
-                    && let Err(error) = self.save_group_expansion()
-                {
-                    eprintln!("Could not save collapsed groups: {error}");
+                if matches!(action, WindowAction::Close) {
+                    if self.remote_editor_blocks_window_close() {
+                        return Task::none();
+                    }
+                    if let Err(error) = self.save_group_expansion() {
+                        eprintln!("Could not save collapsed groups: {error}");
+                    }
+                    if let Err(error) = storage::save_sidebar_expanded(self.sidebar_expanded) {
+                        eprintln!("{error}");
+                    }
                 }
                 return window::oldest().and_then(move |id| action.perform(id));
             }
@@ -589,6 +598,31 @@ impl Workspace {
                 self.files_height.set_limit(file_panel_height_limit);
             }
             Message::ResizeSidebar(width) => self.resize_sidebar(width),
+            Message::ToggleSidebar => {
+                self.sidebar_expanded = !self.sidebar_expanded;
+                self.sidebar_group_hover = None;
+                if self.sidebar_expanded {
+                    let offset = operation::AbsoluteOffset {
+                        x: None,
+                        y: Some(self.connection_tree_offset),
+                    };
+                    return operation::scroll_to(CONNECTION_TREE, offset);
+                }
+                self.filter_menu_open = false;
+            }
+            Message::HoverSidebarGroup(hover) => {
+                if !self.sidebar_expanded {
+                    self.sidebar_group_hover = Some(hover);
+                }
+            }
+            Message::DismissSidebarGroup(group) => {
+                if self
+                    .sidebar_group_hover
+                    .is_some_and(|hover| hover.group == group)
+                {
+                    self.sidebar_group_hover = None;
+                }
+            }
             Message::Files(action) => self.file_action(action),
             Message::RemoteEditor(action) => return self.remote_editor_action(action),
             Message::OpenFileMenu { listing, entry } => {
@@ -689,6 +723,7 @@ impl Workspace {
             Message::TreeClickPosition(position) => self.tree_click = position,
             Message::OpenTreeMenu(target) => {
                 if self.can_manage_tree() && self.tree_index(target).is_some() {
+                    self.sidebar_group_hover = None;
                     self.tree_menu = Some(TreeMenu {
                         target,
                         position: self.tree_click,
@@ -726,6 +761,7 @@ impl Workspace {
                 self.terminal_focused = false;
                 self.connection_query = query;
             }
+            Message::ScrollConnectionTree(offset) => self.connection_tree_offset = offset,
             Message::ToggleConnectionFilter => self.filter_menu_open = !self.filter_menu_open,
             Message::SetConnectionFilter(filter) => {
                 self.connection_filter = filter;

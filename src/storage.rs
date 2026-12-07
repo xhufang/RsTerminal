@@ -12,6 +12,7 @@ use crate::style::Appearance;
 const VERSION: u32 = 1;
 const CONNECTIONS: &str = "connections.json";
 const COLLAPSED_GROUPS: &str = "collapsed-groups.json";
+const CONNECTION_SIDEBAR: &str = "connection-sidebar";
 const THEME: &str = "theme";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +214,25 @@ pub(crate) fn save_appearance(appearance: Appearance) -> Result<(), String> {
     fs::create_dir_all(&dir)
         .and_then(|()| replace(&dir.join(THEME), value))
         .map_err(|error| format!("Could not save theme: {error}"))
+}
+
+pub(crate) fn load_sidebar_expanded() -> bool {
+    config_dir()
+        .ok()
+        .and_then(|dir| fs::read_to_string(dir.join(CONNECTION_SIDEBAR)).ok())
+        .is_none_or(|value| value.trim() != "collapsed")
+}
+
+pub(crate) fn save_sidebar_expanded(expanded: bool) -> Result<(), String> {
+    let dir = config_dir()?;
+    let value: &[u8] = if expanded {
+        b"expanded\n"
+    } else {
+        b"collapsed\n"
+    };
+    fs::create_dir_all(&dir)
+        .and_then(|()| replace(&dir.join(CONNECTION_SIDEBAR), value))
+        .map_err(|error| format!("Could not save the connection sidebar state: {error}"))
 }
 
 #[cfg(windows)]

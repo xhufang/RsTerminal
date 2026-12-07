@@ -406,6 +406,19 @@ pub(crate) enum WindowState {
     Fullscreen,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SidebarGroup {
+    Saved(Uuid),
+    #[cfg(windows)]
+    Local,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SidebarGroupHover {
+    pub group: SidebarGroup,
+    pub anchor: iced::Rectangle,
+}
+
 pub(crate) struct Workspace {
     pub groups: Vec<Group>,
     pub profiles: Vec<Profile>,
@@ -422,6 +435,7 @@ pub(crate) struct Workspace {
     pub connection_query: String,
     pub connection_filter: ConnectionFilter,
     pub filter_menu_open: bool,
+    pub connection_tree_offset: f32,
     #[cfg(windows)]
     pub local_group_expanded: bool,
     pub window_state: WindowState,
@@ -434,6 +448,8 @@ pub(crate) struct Workspace {
     pub terminal_menu: Option<TerminalMenu>,
     pub terminal_send_dialog: Option<TerminalSendDialog>,
     pressed_terminal_keys: HashMap<Physical, PressedTerminalKey>,
+    pub sidebar_expanded: bool,
+    pub sidebar_group_hover: Option<SidebarGroupHover>,
     preferred_sidebar_width: f32,
     sidebar_width_limit: f32,
     pub files_expanded: bool,
@@ -493,6 +509,7 @@ impl Workspace {
             connection_query: String::new(),
             connection_filter: ConnectionFilter::default(),
             filter_menu_open: false,
+            connection_tree_offset: 0.0,
             #[cfg(windows)]
             local_group_expanded: false,
             window_state: WindowState::default(),
@@ -505,6 +522,8 @@ impl Workspace {
             terminal_menu: None,
             terminal_send_dialog: None,
             pressed_terminal_keys: HashMap::new(),
+            sidebar_expanded: storage::load_sidebar_expanded(),
+            sidebar_group_hover: None,
             preferred_sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_width_limit: f32::INFINITY,
             files_expanded: true,
@@ -816,7 +835,9 @@ impl Workspace {
     }
 
     pub fn resize_sidebar(&mut self, width: f32) {
-        self.preferred_sidebar_width = width.clamp(MIN_SIDEBAR_WIDTH, self.sidebar_width_limit);
+        if self.sidebar_expanded {
+            self.preferred_sidebar_width = width.clamp(MIN_SIDEBAR_WIDTH, self.sidebar_width_limit);
+        }
     }
 
     pub fn resize_terminal(&mut self, id: usize, size: Size) {
