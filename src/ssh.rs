@@ -269,15 +269,25 @@ impl Tab {
         });
     }
 
-    pub fn send(&self, input: Input<'_>) -> Result<bool, &'static str> {
-        self.screen.send_input(input, |bytes| {
+    pub fn send(
+        &self,
+        input: Input<'_>,
+        before_submit: impl FnOnce(Arc<[u8]>),
+    ) -> Result<bool, &'static str> {
+        self.screen.send_input(input, |bytes, directory| {
             if bytes.len() > MAX_INPUT_BYTES {
                 return Err("Paste is too large (64 KiB maximum)");
             }
-            self.input.try_send(bytes).map_err(|error| match error {
+            // Check capacity before letting the file browser react to the submission.
+            let permit = self.input.try_reserve().map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => "SSH input buffer is full. Try again.",
                 mpsc::error::TrySendError::Closed(_) => "SSH session closed",
-            })
+            })?;
+            if let Some(directory) = directory {
+                before_submit(directory);
+            }
+            permit.send(bytes);
+            Ok(())
         })
     }
 }

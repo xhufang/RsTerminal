@@ -9,7 +9,6 @@ use uuid::Uuid;
 use super::Workspace;
 use crate::files::{self, Listing, ROOT};
 use crate::ssh::Tab;
-use crate::terminal::ShellDirectory;
 
 const MIN_LIST_HEIGHT: f32 = 48.0;
 const MIN_COLUMN_WIDTHS: [f32; 6] = [88.0, 148.0, 74.0, 64.0, 92.0, 72.0];
@@ -25,6 +24,7 @@ pub(crate) enum FileAction {
         available: f32,
     },
     ToggleFollow,
+    SyncTerminalDirectory,
     Root,
     Parent,
     Select {
@@ -150,7 +150,7 @@ pub(crate) struct Browser {
     pub pending: Option<Pending>,
     pub notice: Option<String>,
     pub follow_error: Option<String>,
-    last_shell_directory: Option<ShellDirectory>,
+    last_shell_directory: Option<Arc<[u8]>>,
     last_completed_mkdirs: u64,
     browsing_manually: bool,
 }
@@ -273,10 +273,6 @@ impl Browser {
         selection.ranges.iter().cloned().flatten()
     }
 
-    pub fn has_shell_path(&self) -> bool {
-        self.last_shell_directory.is_some()
-    }
-
     fn end_selection(&mut self) {
         if let Some(selection) = &mut self.selection {
             selection.drag_end = None;
@@ -392,27 +388,31 @@ impl Browser {
         }
     }
 
+    pub(super) fn resume_following(&mut self, tab: &Tab, directory: Arc<[u8]>) {
+        if self.browsing_manually {
+            self.browsing_manually = false;
+            self.request(tab, directory.to_vec(), true);
+            self.last_shell_directory = Some(directory);
+        }
+    }
+
     fn update_directory(&mut self, tab: &Tab, follow: bool) {
         let shell = tab.screen.shell_state();
         let refresh = self.last_completed_mkdirs != shell.completed_mkdirs;
         self.last_completed_mkdirs = shell.completed_mkdirs;
-        if follow && let Some(directory) = shell.directory {
-            let should_follow = self.last_shell_directory.as_ref().is_none_or(|previous| {
-                previous.path != directory.path
-                    || (self.browsing_manually
-                        && previous.completed_commands != directory.completed_commands)
-            });
-            let path = should_follow.then(|| directory.path.to_vec());
+        if follow
+            && let Some(directory) = shell.directory
+            && self.last_shell_directory.as_ref() != Some(&directory)
+        {
+            let path = directory.to_vec();
             self.last_shell_directory = Some(directory);
-            if let Some(path) = path {
-                self.browsing_manually = false;
-                if refresh {
-                    self.start_listing(tab, path, true);
-                } else {
-                    self.request(tab, path, true);
-                }
-                return;
+            self.browsing_manually = false;
+            if refresh {
+                self.start_listing(tab, path, true);
+            } else {
+                self.request(tab, path, true);
             }
+            return;
         }
         if refresh {
             // A pending navigation takes precedence over the rows still on screen.
@@ -650,6 +650,13 @@ impl Workspace {
         let files = &mut session.files;
         let current = files.listing.as_ref();
         let path = match action {
+            FileAction::SyncTerminalDirectory => {
+                if let Some(directory) = tab.screen.shell_state().directory {
+                    files.browsing_manually = false;
+                    files.request(tab, directory.to_vec(), false);
+                }
+                None
+            }
             FileAction::Root => Some(ROOT.to_vec()),
             FileAction::Parent => current
                 .and_then(|(_, listing)| files::parent(&listing.path))

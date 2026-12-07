@@ -344,7 +344,7 @@ impl Workspace {
                     } else {
                         text
                     };
-                    session.input_error = tab.send(Input::Bytes(bytes)).err();
+                    session.input_error = session.send_terminal(Input::Bytes(bytes)).err();
                     session.cancel_terminal_paste();
                 }
                 focus

@@ -83,6 +83,7 @@ pub(crate) enum Icon {
     LastMatch,
     Lock,
     Unlock,
+    Crosshair,
     #[cfg(windows)]
     Update,
 }
@@ -191,6 +192,10 @@ const GLYPHS: &[(u8, &str)] = &[
     (
         16,
         "<rect x='3' y='7' width='10' height='7' rx='1.5'/><path d='M5 7V5a3 3 0 0 1 5.7-1.3M8 10v1'/>",
+    ),
+    (
+        16,
+        "<circle cx='8' cy='8' r='5'/><path stroke-linecap='butt' d='M8 1v4m0 6v4M1 8h4m6 0h4'/>",
     ),
     #[cfg(windows)]
     (

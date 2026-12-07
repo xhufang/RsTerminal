@@ -250,6 +250,10 @@ fn footer(
     colors: &'static Colors,
 ) -> Element<'static, Message> {
     let mut bar = row![].spacing(8).padding([0, 10]).height(FOOTER_HEIGHT);
+    let can_sync = session
+        .filter(|session| session.is_connected())
+        .and_then(|session| session.tab.as_ref())
+        .is_some_and(|tab| tab.screen.shell_state().directory.is_some());
     if let Some(session) = session {
         let browser = &session.files;
         let (status, color) = if let Some(error) = &browser.follow_error {
@@ -264,7 +268,7 @@ fn footer(
                 format!("Loading {}…", files::path_label(&pending.path)),
                 colors.secondary,
             )
-        } else if session.is_connected() && follow && !browser.has_shell_path() {
+        } else if session.is_connected() && follow && !can_sync {
             (
                 "Waiting for the shell to report its directory".into(),
                 colors.secondary,
@@ -307,7 +311,21 @@ fn footer(
             .style(quiet),
         );
     }
-    bar.align_y(Alignment::Center).into()
+    bar.push(control(
+        Icon::Crosshair,
+        if can_sync {
+            colors.tool
+        } else {
+            colors.offline
+        },
+        32,
+        24,
+        can_sync.then_some(Message::Files(FileAction::SyncTerminalDirectory)),
+        "Go to terminal directory",
+        quiet,
+    ))
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn body<'a>(

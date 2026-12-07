@@ -252,7 +252,6 @@ struct Emulator {
     paste_setup: Option<(Uuid, Option<paste_setup::Reply>)>,
     clear_input: ClearInput,
     clear_requested_at: Option<i64>,
-    completed_commands: u64,
     completed_mkdirs: u64,
 }
 
@@ -273,13 +272,8 @@ pub(crate) enum WindowsShell {
 }
 
 pub(crate) struct ShellState {
-    pub directory: Option<ShellDirectory>,
+    pub directory: Option<Arc<[u8]>>,
     pub completed_mkdirs: u64,
-}
-
-pub(crate) struct ShellDirectory {
-    pub path: Arc<[u8]>,
-    pub completed_commands: u64,
 }
 
 pub(crate) struct Terminal {
@@ -314,7 +308,6 @@ impl Terminal {
                 paste_setup: None,
                 clear_input: ClearInput::default(),
                 clear_requested_at: None,
-                completed_commands: 0,
                 completed_mkdirs: 0,
             }),
             visible: AtomicBool::new(false),
@@ -574,7 +567,7 @@ impl Terminal {
     pub fn send_input(
         &self,
         input: Input<'_>,
-        send: impl FnOnce(Vec<u8>) -> Result<(), &'static str>,
+        send: impl FnOnce(Vec<u8>, Option<Arc<[u8]>>) -> Result<(), &'static str>,
     ) -> Result<bool, &'static str> {
         // Keep input tracking and queueing atomic with respect to incoming output.
         let mut terminal = self.emulator.lock().unwrap();
@@ -608,7 +601,7 @@ impl Terminal {
                 let Some(bytes) = key.encode_release(mode, modifiers) else {
                     return Ok(false);
                 };
-                send(bytes)?;
+                send(bytes, None)?;
                 return Ok(true);
             }
             Input::Key(bytes) => {
@@ -659,23 +652,29 @@ impl Terminal {
                 (replace_command_selection(selection, &[], mode), None)
             }
             Input::Undo => {
-                return terminal.apply_command_history(Some(undo::Direction::Undo), send);
+                return terminal
+                    .apply_command_history(Some(undo::Direction::Undo), |bytes| send(bytes, None));
             }
             Input::Redo => {
-                return terminal.apply_command_history(Some(undo::Direction::Redo), send);
+                return terminal
+                    .apply_command_history(Some(undo::Direction::Redo), |bytes| send(bytes, None));
             }
-            Input::FlushCommandHistory => return terminal.apply_command_history(None, send),
-            Input::SelectCommand(target) => return terminal.select_in_command(target, send),
+            Input::FlushCommandHistory => {
+                return terminal.apply_command_history(None, |bytes| send(bytes, None));
+            }
+            Input::SelectCommand(target) => {
+                return terminal.select_in_command(target, |bytes| send(bytes, None));
+            }
             Input::FinishSelection { revision } => {
                 if revision != terminal.selection.revision
                     || self.paste_waiting.load(Ordering::Acquire)
                 {
                     return Ok(false);
                 }
-                return terminal.finish_pointer_selection(send);
+                return terminal.finish_pointer_selection(|bytes| send(bytes, None));
             }
             Input::CollapseSelection(direction) => {
-                return terminal.collapse_selection(direction, send);
+                return terminal.collapse_selection(direction, |bytes| send(bytes, None));
             }
             Input::Paste { text, selection } => {
                 pasted_command = !mode.contains(TermMode::BRACKETED_PASTE) && text.contains('\n');
@@ -764,7 +763,9 @@ impl Terminal {
                 {
                     return Ok(false);
                 }
-                return terminal.select_in_command(CommandSelectionTarget::Point(point), send);
+                return terminal.select_in_command(CommandSelectionTarget::Point(point), |bytes| {
+                    send(bytes, None)
+                });
             }
             Input::Command {
                 text,
@@ -796,7 +797,15 @@ impl Terminal {
         } else if !submit {
             clear_input.advance(&bytes);
         }
-        send(bytes)?;
+        let directory = if submit && !alternate {
+            terminal
+                .directory
+                .as_ref()
+                .map(|directory| directory.path.clone())
+        } else {
+            None
+        };
+        send(bytes, directory)?;
         if let Some((report_release, value)) = release_report {
             *report_release = value;
         }
@@ -848,10 +857,10 @@ impl Terminal {
     pub fn shell_state(&self) -> ShellState {
         let terminal = self.emulator.lock().unwrap();
         ShellState {
-            directory: terminal.directory.as_ref().map(|directory| ShellDirectory {
-                path: directory.path.clone(),
-                completed_commands: terminal.completed_commands,
-            }),
+            directory: terminal
+                .directory
+                .as_ref()
+                .map(|directory| directory.path.clone()),
             completed_mkdirs: terminal.completed_mkdirs,
         }
     }
@@ -1370,7 +1379,7 @@ impl Emulator {
                 && !self.grid.mode().contains(TermMode::ALT_SCREEN)
             {
                 directory.record(&mut self.directory);
-                self.complete_command();
+                self.awaiting_prompt = false;
             }
             if let Some((id, reply)) = sequences.paste_setup
                 && let Some((pending, result)) = &mut self.paste_setup
@@ -1457,13 +1466,7 @@ impl Emulator {
         if prompt.ran_mkdir {
             self.completed_mkdirs = self.completed_mkdirs.wrapping_add(1);
         }
-        self.complete_command();
-    }
-
-    fn complete_command(&mut self) {
-        if std::mem::take(&mut self.awaiting_prompt) {
-            self.completed_commands = self.completed_commands.wrapping_add(1);
-        }
+        self.awaiting_prompt = false;
     }
 }
 
