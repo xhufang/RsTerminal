@@ -3,20 +3,21 @@ use std::borrow::Cow;
 use chrono::{DateTime, Local};
 use iced::widget::{
     Row, button, column, container, keyed_column, mouse_area, responsive, row, space, stack, text,
+    text_input,
 };
 use iced::{Alignment, Element, Length, Size};
 use uuid::Uuid;
 
 use super::resize::{COLUMN_GAP, ResizeEdge, ResizeTarget};
 use super::{control, horizontal_rule, pane_scroll, tree_menu};
-use crate::Message;
 use crate::files::{self, Entry, EntryLabels, Kind, Listing, ROOT};
 use crate::icons::Icon;
 use crate::model::{
     FileAction, FileColumns, FileCommand, FileMenu, FileMenuAction, FileSelection, Session,
     SessionStatus, Workspace,
 };
-use crate::style::{Colors, accent, interface_text, quiet, selected, surface};
+use crate::style::{Colors, accent, connection_input, interface_text, quiet, selected, surface};
+use crate::{FILE_PATH_INPUT, Message};
 
 const HEADER_HEIGHT: u32 = 32;
 const FOOTER_HEIGHT: u32 = 30;
@@ -108,15 +109,7 @@ pub(super) fn panel(state: &Workspace) -> Element<'_, Message> {
     let colors = state.appearance.colors();
     let session = state.active.and_then(|id| state.sessions.get(&id));
     let height = state.files_height.current();
-    let bar = column![
-        horizontal_rule(colors.rule),
-        header(
-            session,
-            state.files_expanded,
-            state.can_open_directory_editor(),
-            colors
-        )
-    ];
+    let bar = column![horizontal_rule(colors.rule), header(session, state, colors)];
     let bar: Element<'static, Message> = if state.files_expanded {
         stack![
             bar,
@@ -162,16 +155,13 @@ pub(super) fn panel(state: &Workspace) -> Element<'_, Message> {
 
 fn header(
     session: Option<&Session>,
-    expanded: bool,
-    can_create: bool,
+    state: &Workspace,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
-    let path = session
-        .and_then(|session| session.files.listing.as_ref())
-        .map_or(ROOT, |(_, listing)| listing.path.as_slice());
+    let path = session.map_or(ROOT, |session| session.files.current_path());
     let path_label = label(files::path_label(path), colors.ink);
     let toggle = Message::Files(FileAction::TogglePanel);
-    if !expanded {
+    if !state.files_expanded {
         let arrow = container(Icon::Right.draw(colors.tool))
             .center_x(24)
             .center_y(24);
@@ -187,6 +177,30 @@ fn header(
             .into();
     }
 
+    let path_field: Element<'static, Message> = if state.editable_file_path().is_some() {
+        if let Some(input) = &state.file_path_input {
+            text_input("Remote directory", input)
+                .id(FILE_PATH_INPUT)
+                .size(12)
+                .padding([3, 5])
+                .width(Length::Fill)
+                .style(connection_input)
+                .on_input(Message::ChangeFilePath)
+                .on_submit(Message::SubmitFilePath)
+                .into()
+        } else {
+            button(path_label)
+                .width(Length::Fill)
+                .height(24)
+                .padding([0, 5])
+                .style(quiet)
+                .on_press(Message::EditFilePath)
+                .into()
+        }
+    } else {
+        path_label
+    };
+    let can_create = state.can_open_directory_editor();
     let arrow = control(
         Icon::Down,
         colors.tool,
@@ -209,7 +223,7 @@ fn header(
         "New folder",
         quiet,
     );
-    let mut bar = row![arrow, path_label, create];
+    let mut bar = row![arrow, path_field, create];
     if path != ROOT {
         bar = bar
             .push(
@@ -256,13 +270,14 @@ fn footer(
         .is_some_and(|tab| tab.screen.shell_state().directory.is_some());
     if let Some(session) = session {
         let browser = &session.files;
-        let (status, color) = if let Some(error) = &browser.follow_error {
-            (error.clone(), colors.error)
-        } else if let Some(failure) = &browser.failure {
+        let failure = browser.visible_failure();
+        let (status, color) = if let Some(failure) = failure {
             (
-                format!("{} · {}", files::path_label(&failure.path), failure.message),
+                format!("{} · {}", failure.message, files::path_label(&failure.path)),
                 colors.error,
             )
+        } else if let Some(error) = &browser.follow_error {
+            (error.clone(), colors.error)
         } else if let Some(pending) = &browser.pending {
             (
                 format!("Loading {}…", files::path_label(&pending.path)),
@@ -279,13 +294,23 @@ fn footer(
             (String::new(), colors.secondary)
         };
         bar = bar.push(label(status, color));
-        if browser.failure.is_some() {
-            bar = bar.push(
-                button(interface_text("Retry"))
-                    .padding([2, 7])
-                    .style(accent)
-                    .on_press(Message::Files(FileAction::Retry)),
-            );
+        if failure.is_some() {
+            bar = bar
+                .push(
+                    button(interface_text("Retry"))
+                        .padding([2, 7])
+                        .style(accent)
+                        .on_press(Message::Files(FileAction::Retry)),
+                )
+                .push(control(
+                    Icon::Close,
+                    colors.tool,
+                    24,
+                    24,
+                    Message::Files(FileAction::DismissListingError),
+                    "Dismiss error",
+                    quiet,
+                ));
         }
         bar = bar.push(control(
             Icon::Locate,

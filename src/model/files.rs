@@ -14,7 +14,7 @@ const MIN_LIST_HEIGHT: f32 = 48.0;
 const MIN_COLUMN_WIDTHS: [f32; 6] = [88.0, 148.0, 74.0, 64.0, 92.0, 72.0];
 const DEFAULT_DIRECTORY_PERMISSIONS: &str = "0755";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum FileAction {
     TogglePanel,
     Resize(f32),
@@ -27,6 +27,7 @@ pub(crate) enum FileAction {
     SyncTerminalDirectory,
     Root,
     Parent,
+    GoToPath(String),
     Select {
         listing: Uuid,
         entry: usize,
@@ -47,6 +48,7 @@ pub(crate) enum FileAction {
         first_row: usize,
     },
     Retry,
+    DismissListingError,
 }
 
 pub(crate) struct FilePanelHeight {
@@ -144,7 +146,7 @@ impl DirectoryDraft {
 #[derive(Default)]
 pub(crate) struct Browser {
     pub listing: Option<(Uuid, Arc<Listing>)>,
-    pub failure: Option<Failure>,
+    failure: Option<Failure>,
     pub first_row: usize,
     pub selection: Option<FileSelection>,
     pub pending: Option<Pending>,
@@ -223,6 +225,7 @@ pub(crate) struct Failure {
     pub path: Vec<u8>,
     pub message: String,
     following: bool,
+    dismissed: bool,
 }
 
 pub(crate) struct Pending {
@@ -233,6 +236,17 @@ pub(crate) struct Pending {
 }
 
 impl Browser {
+    pub fn current_path(&self) -> &[u8] {
+        self.listing
+            .as_ref()
+            .map_or(ROOT, |(_, listing)| listing.path.as_slice())
+    }
+
+    pub fn visible_failure(&self) -> Option<&Failure> {
+        // Retain dismissed failures to suppress automatic retries of the initial listing.
+        self.failure.as_ref().filter(|failure| !failure.dismissed)
+    }
+
     fn select(&mut self, entry: usize, count: usize, dragging: bool, modifiers: Modifiers) {
         if entry == count && (modifiers.shift() || modifiers.control()) {
             return;
@@ -307,6 +321,7 @@ impl Browser {
                     path: pending.path,
                     message,
                     following: pending.following,
+                    dismissed: false,
                 });
             }
         }
@@ -364,6 +379,7 @@ impl Browser {
                     path,
                     message,
                     following,
+                    dismissed: false,
                 });
             }
         }
@@ -437,6 +453,24 @@ impl Browser {
 }
 
 impl Workspace {
+    pub fn editable_file_path(&self) -> Option<&[u8]> {
+        if !self.files_expanded
+            || !self.can_manage_tree()
+            || self.tree_menu.is_some()
+            || self.terminal_menu.is_some()
+            || self.terminal_send_dialog.is_some()
+        {
+            return None;
+        }
+        #[cfg(windows)]
+        if self.update_dialog.is_some() {
+            return None;
+        }
+        let session = self.active.and_then(|id| self.sessions.get(&id))?;
+        session.tab.as_ref().filter(|_| session.is_connected())?;
+        Some(session.files.current_path())
+    }
+
     pub(super) fn directory_target(&self) -> Option<(&Tab, &Arc<Listing>)> {
         if !self.files_expanded || !self.can_manage_tree() || self.tree_menu.is_some() {
             return None;
@@ -609,6 +643,7 @@ impl Workspace {
         match action {
             FileAction::TogglePanel => {
                 self.files_expanded = !self.files_expanded;
+                self.file_path_input = None;
                 if let Some(session) = self.active.and_then(|id| self.sessions.get_mut(&id)) {
                     session.files.reset_scroll();
                 }
@@ -652,6 +687,7 @@ impl Workspace {
         let path = match action {
             FileAction::SyncTerminalDirectory => {
                 if let Some(directory) = tab.screen.shell_state().directory {
+                    self.file_path_input = None;
                     files.browsing_manually = false;
                     files.request(tab, directory.to_vec(), false);
                 }
@@ -661,6 +697,14 @@ impl Workspace {
             FileAction::Parent => current
                 .and_then(|(_, listing)| files::parent(&listing.path))
                 .map(<[u8]>::to_vec),
+            FileAction::GoToPath(path) => {
+                let path = path.into_bytes();
+                if path.starts_with(ROOT) || path.as_slice() == b"~" || path.starts_with(b"~/") {
+                    Some(path)
+                } else {
+                    Some(files::join(files.current_path(), &path))
+                }
+            }
             FileAction::Select {
                 listing,
                 entry,
@@ -735,12 +779,19 @@ impl Workspace {
                 }
                 None
             }
+            FileAction::DismissListingError => {
+                if let Some(failure) = &mut files.failure {
+                    failure.dismissed = true;
+                }
+                None
+            }
             FileAction::TogglePanel
             | FileAction::Resize(_)
             | FileAction::ResizeColumn { .. }
             | FileAction::ToggleFollow => None,
         };
         if let Some(path) = path {
+            self.file_path_input = None;
             if self.profiles[profile].connection.follow_terminal_directory {
                 files.last_shell_directory = tab.screen.shell_state().directory;
                 files.browsing_manually = true;
