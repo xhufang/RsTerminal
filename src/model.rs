@@ -491,6 +491,7 @@ impl Workspace {
             Ok((store, groups, profiles)) => (Some(store), groups, profiles, None),
             Err(error) => (None, Vec::new(), Vec::new(), Some(error)),
         };
+        let file_panel = storage::load_file_panel_state();
         Self {
             groups,
             profiles,
@@ -527,8 +528,8 @@ impl Workspace {
             sidebar_group_hover: None,
             preferred_sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_width_limit: f32::INFINITY,
-            files_expanded: true,
-            files_height: FilePanelHeight::default(),
+            files_expanded: file_panel.as_ref().is_none_or(|panel| panel.expanded),
+            files_height: FilePanelHeight::new(file_panel.map(|panel| panel.height)),
             file_columns: FileColumns::default(),
             file_path_input: None,
             keyboard_modifiers: iced::keyboard::Modifiers::empty(),

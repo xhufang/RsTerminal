@@ -34,15 +34,49 @@ const COLUMNS: [(&str, Alignment); 6] = [
 ];
 const MIN_WORKSPACE_HEIGHT: f32 = 112.0;
 
-pub(super) fn context_menu(menu: &FileMenu, colors: &'static Colors) -> Element<'static, Message> {
+pub(super) fn context_menu(
+    menu: &FileMenu,
+    session: Option<&Session>,
+    colors: &'static Colors,
+) -> Element<'static, Message> {
     use FileMenuAction::{Copy, Run};
-    let actions = [
+    let refresh = (Icon::Refresh, "Refresh", FileMenuAction::Refresh);
+    let upload = (Icon::Upload, "Upload…", Run(FileCommand::Upload));
+    let copy_path = (
+        Icon::Link,
+        "Copy path",
+        Copy {
+            path: true,
+            terminal: false,
+        },
+    );
+    let copy_path_to_terminal = (
+        Icon::Terminal,
+        "Copy path to terminal",
+        Copy {
+            path: true,
+            terminal: true,
+        },
+    );
+    let background_actions = [
+        refresh,
+        upload,
+        (
+            Icon::FolderPlus,
+            "New folder…",
+            FileMenuAction::NewDirectory,
+        ),
+        copy_path,
+        copy_path_to_terminal,
+    ];
+    let item_actions = [
         (Icon::File, "Open", FileMenuAction::Open),
+        refresh,
         (Icon::Trash, "Delete…", Run(FileCommand::Delete)),
         (Icon::Edit, "Rename…", Run(FileCommand::Rename)),
         (Icon::Move, "Move to…", Run(FileCommand::Move)),
         (Icon::Download, "Download…", Run(FileCommand::Download)),
-        (Icon::Upload, "Upload…", Run(FileCommand::Upload)),
+        upload,
         (
             Icon::Copy,
             "Copy name",
@@ -59,38 +93,40 @@ pub(super) fn context_menu(menu: &FileMenu, colors: &'static Colors) -> Element<
                 terminal: true,
             },
         ),
-        (
-            Icon::Link,
-            "Copy path",
-            Copy {
-                path: true,
-                terminal: false,
-            },
-        ),
-        (
-            Icon::Terminal,
-            "Copy path to terminal",
-            Copy {
-                path: true,
-                terminal: true,
-            },
-        ),
+        copy_path,
+        copy_path_to_terminal,
     ];
+    let background = menu.is_background();
+    let actions = if background {
+        background_actions.as_slice()
+    } else {
+        item_actions.as_slice()
+    };
+    let current = !background || menu.is_current_directory(session);
     tree_menu::context_menu(
         menu.position,
         actions
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|(_, _, action)| match action {
                 FileMenuAction::Open => menu.can_open(),
                 Run(FileCommand::Rename) => !menu.is_multiple(),
-                Run(FileCommand::Upload) => menu.can_upload(),
+                Run(FileCommand::Upload) => background || menu.can_upload(),
                 _ => true,
             })
-            .map(|(icon, label, action)| tree_menu::MenuItem {
-                icon,
-                label,
-                action: Some(Message::RunFileMenuAction(action)),
-                danger: matches!(action, Run(FileCommand::Delete)),
+            .map(|(icon, label, action)| {
+                let enabled = current
+                    && match action {
+                        FileMenuAction::Refresh => menu.can_refresh(session),
+                        Run(FileCommand::Upload) => menu.can_upload(),
+                        _ => true,
+                    };
+                tree_menu::MenuItem {
+                    icon,
+                    label,
+                    action: enabled.then_some(Message::RunFileMenuAction(action)),
+                    danger: matches!(action, Run(FileCommand::Delete)),
+                }
             })
             .collect(),
         Message::CloseFileMenu,
@@ -159,7 +195,9 @@ fn header(
     colors: &'static Colors,
 ) -> Element<'static, Message> {
     let path = session.map_or(ROOT, |session| session.files.current_path());
-    let path_label = label(files::path_label(path), colors.ink);
+    let path_label = container(label(files::path_label(path), colors.ink))
+        .center_y(24)
+        .padding([0, 5]);
     let toggle = Message::Files(FileAction::TogglePanel);
     if !state.files_expanded {
         let arrow = container(Icon::Right.draw(colors.tool))
@@ -167,6 +205,7 @@ fn header(
             .center_y(24);
         let bar = row![arrow, path_label]
             .spacing(8)
+            .height(HEADER_HEIGHT)
             .align_y(Alignment::Center);
         return button(bar)
             .width(Length::Fill)
@@ -177,8 +216,9 @@ fn header(
             .into();
     }
 
-    let path_field: Element<'static, Message> = if state.editable_file_path().is_some() {
-        if let Some(input) = &state.file_path_input {
+    let can_edit_path = state.editable_file_path().is_some();
+    let path_field: Element<'static, Message> =
+        if let Some(input) = state.file_path_input.as_ref().filter(|_| can_edit_path) {
             text_input("Remote directory", input)
                 .id(FILE_PATH_INPUT)
                 .size(12)
@@ -191,15 +231,11 @@ fn header(
         } else {
             button(path_label)
                 .width(Length::Fill)
-                .height(24)
-                .padding([0, 5])
+                .padding(0)
                 .style(quiet)
-                .on_press(Message::EditFilePath)
+                .on_press_maybe(can_edit_path.then_some(Message::EditFilePath))
                 .into()
-        }
-    } else {
-        path_label
-    };
+        };
     let can_create = state.can_open_directory_editor();
     let arrow = control(
         Icon::Down,
@@ -242,7 +278,21 @@ fn header(
                 quiet,
             ));
     }
+    let can_refresh = session.is_some_and(Session::can_refresh_files);
     bar.push(control(
+        Icon::Refresh,
+        if can_refresh {
+            colors.tool
+        } else {
+            colors.offline
+        },
+        26,
+        24,
+        can_refresh.then_some(Message::Files(FileAction::Refresh)),
+        "Refresh file list",
+        quiet,
+    ))
+    .push(control(
         Icon::Minimize,
         colors.tool,
         32,
@@ -416,21 +466,34 @@ fn directory_body<'a>(
     let hint = match session {
         Some(session) if session.is_connected() => {
             if let Some((id, listing)) = &session.files.listing {
-                if !listing.entries.is_empty() {
-                    return directory(
-                        *id,
-                        listing,
-                        session.files.first_row,
-                        session.files.selection.as_ref(),
-                        height,
-                        widths,
-                        colors,
-                    );
+                if listing.entries.is_empty() {
+                    return mouse_area(
+                        container(
+                            text("This directory is empty")
+                                .size(12)
+                                .color(colors.secondary),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding([10, 14]),
+                    )
+                    .on_right_press(Message::OpenFileMenu {
+                        listing: *id,
+                        entry: None,
+                    })
+                    .into();
                 }
-                "This directory is empty"
-            } else {
-                ""
+                return directory(
+                    *id,
+                    listing,
+                    session.files.first_row,
+                    session.files.selection.as_ref(),
+                    height,
+                    widths,
+                    colors,
+                );
             }
+            ""
         }
         Some(session) if matches!(session.status, SessionStatus::Connecting) => {
             "Waiting for the SSH connection…"
@@ -510,7 +573,7 @@ fn directory<'a>(
             index,
             mouse_area(row).on_right_press(Message::OpenFileMenu {
                 listing: id,
-                entry: index,
+                entry: Some(index),
             }),
         );
     }
@@ -533,7 +596,11 @@ fn directory<'a>(
                 .on_enter(Message::Files(FileAction::ExtendSelection {
                     listing: id,
                     entry: count,
-                })),
+                }))
+                .on_right_press(Message::OpenFileMenu {
+                    listing: id,
+                    entry: None,
+                }),
         );
     }
     let list = pane_scroll(entries).on_scroll(move |viewport| {

@@ -165,7 +165,7 @@ pub(crate) enum Message {
     RemoteEditor(RemoteEditorAction),
     OpenFileMenu {
         listing: Uuid,
-        entry: usize,
+        entry: Option<usize>,
     },
     CloseFileMenu,
     RunFileMenuAction(FileMenuAction),
@@ -561,6 +561,12 @@ impl Workspace {
                         eprintln!("Could not save collapsed groups: {error}");
                     }
                     if let Err(error) = storage::save_sidebar_expanded(self.sidebar_expanded) {
+                        eprintln!("{error}");
+                    }
+                    if let Err(error) = storage::save_file_panel_state(
+                        self.files_expanded,
+                        self.files_height.preferred(),
+                    ) {
                         eprintln!("{error}");
                     }
                 }

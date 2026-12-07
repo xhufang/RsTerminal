@@ -6,7 +6,7 @@ use iced::keyboard::Modifiers;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::Workspace;
+use super::{Session, Workspace};
 use crate::files::{self, Listing, ROOT};
 use crate::ssh::Tab;
 
@@ -27,6 +27,7 @@ pub(crate) enum FileAction {
     SyncTerminalDirectory,
     Root,
     Parent,
+    Refresh,
     GoToPath(String),
     Select {
         listing: Uuid,
@@ -56,16 +57,21 @@ pub(crate) struct FilePanelHeight {
     limit: f32,
 }
 
-impl Default for FilePanelHeight {
-    fn default() -> Self {
+impl FilePanelHeight {
+    pub(super) fn new(preferred: Option<f32>) -> Self {
+        let preferred = preferred
+            .filter(|height| height.is_finite())
+            .map_or(120.0, |height| height.max(MIN_LIST_HEIGHT));
         Self {
-            preferred: 120.0,
+            preferred,
             limit: f32::INFINITY,
         }
     }
-}
 
-impl FilePanelHeight {
+    pub fn preferred(&self) -> f32 {
+        self.preferred
+    }
+
     pub fn current(&self) -> f32 {
         self.preferred.min(self.limit)
     }
@@ -452,6 +458,12 @@ impl Browser {
     }
 }
 
+impl Session {
+    pub fn can_refresh_files(&self) -> bool {
+        self.is_connected() && self.tab.is_some() && self.files.pending.is_none()
+    }
+}
+
 impl Workspace {
     pub fn editable_file_path(&self) -> Option<&[u8]> {
         if !self.files_expanded
@@ -697,6 +709,13 @@ impl Workspace {
             FileAction::Parent => current
                 .and_then(|(_, listing)| files::parent(&listing.path))
                 .map(<[u8]>::to_vec),
+            FileAction::Refresh => {
+                if files.pending.is_none() {
+                    self.file_path_input = None;
+                    files.start_listing(tab, files.current_path().to_vec(), false);
+                }
+                None
+            }
             FileAction::GoToPath(path) => {
                 let path = path.into_bytes();
                 if path.starts_with(ROOT) || path.as_slice() == b"~" || path.starts_with(b"~/") {

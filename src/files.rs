@@ -179,6 +179,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         } else {
             path.to_vec()
         };
+        if path
+            .split(|&byte| byte == b'/')
+            .any(|part| matches!(part, b"." | b".."))
+        {
+            if cancelled() {
+                return Ok(None);
+            }
+            // Resolve dot components on the server to preserve symlink semantics.
+            path = self.real_path(&path).await?;
+        }
         while path.len() > 1 && path.last() == Some(&b'/') {
             path.pop();
         }
@@ -198,22 +208,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
 
     async fn home_directory(&mut self) -> io::Result<&[u8]> {
         if self.home.is_none() {
-            let response = self.request(REAL_PATH, b".").await?;
-            let mut names = response.expect(NAME)?;
-            if names.number()? != 1 {
-                return Err(invalid(
-                    "Server did not return a single SFTP home directory",
-                ));
-            }
-            let home = names.string()?;
-            if !home.starts_with(ROOT) || home.contains(&0) {
-                return Err(invalid(
-                    "Server did not return an absolute SFTP home directory",
-                ));
-            }
-            self.home = Some(home.to_vec());
+            self.home = Some(self.real_path(b".").await?);
         }
         Ok(self.home.as_deref().unwrap())
+    }
+
+    async fn real_path(&mut self, path: &[u8]) -> io::Result<Vec<u8>> {
+        let response = self.request(REAL_PATH, path).await?;
+        let mut names = response.expect(NAME)?;
+        if names.number()? != 1 {
+            return Err(invalid("Server did not return a single SFTP path"));
+        }
+        let resolved = names.string()?;
+        if !resolved.starts_with(ROOT) || resolved.contains(&0) {
+            return Err(invalid("Server did not return an absolute SFTP path"));
+        }
+        Ok(resolved.to_vec())
     }
 
     async fn read_directory(&mut self, path: &[u8]) -> io::Result<Vec<Entry>> {

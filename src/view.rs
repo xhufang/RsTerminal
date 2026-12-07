@@ -133,7 +133,11 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
         layers = layers.push(tree_menu::terminal_menu(menu, colors));
     }
     if let Some(menu) = &state.file_menu {
-        layers = layers.push(files::context_menu(menu, colors));
+        layers = layers.push(files::context_menu(
+            menu,
+            session.map(|(_, session)| session),
+            colors,
+        ));
     }
     if let Some(management) = &state.management {
         layers = layers.push(match management {
