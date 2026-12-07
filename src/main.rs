@@ -50,6 +50,7 @@ const CONNECTION_KEY_PATH: &str = "connection-key-path";
 const GROUP_NAME: &str = "group-name";
 const DIRECTORY_NAME: &str = "directory-name";
 const DIRECTORY_PERMISSIONS: &str = "directory-permissions";
+const FILE_PATH_INPUT: &str = "file-path-input";
 const FILE_TASK_VALUE: &str = "file-task-value";
 const REMOTE_EDITOR_TEXT: &str = "remote-editor-text";
 const TAB_STRIP: &str = "session-tabs";
@@ -158,6 +159,9 @@ pub(crate) enum Message {
     HoverSidebarGroup(SidebarGroupHover),
     DismissSidebarGroup(SidebarGroup),
     Files(FileAction),
+    EditFilePath,
+    ChangeFilePath(String),
+    SubmitFilePath,
     RemoteEditor(RemoteEditorAction),
     OpenFileMenu {
         listing: Uuid,
@@ -481,6 +485,16 @@ impl Workspace {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle_message(message);
+        if self.file_path_input.is_some()
+            && (self.terminal_focused || self.editable_file_path().is_none())
+        {
+            self.file_path_input = None;
+        }
+        task
+    }
+
+    fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ClickConnection(profile) => {
                 if self.click_connection(profile) {
@@ -623,7 +637,43 @@ impl Workspace {
                     self.sidebar_group_hover = None;
                 }
             }
-            Message::Files(action) => self.file_action(action),
+            Message::Files(action) => {
+                let editing_path = self.file_path_input.is_some();
+                self.file_action(action);
+                if editing_path && self.file_path_input.is_none() {
+                    return self.focus_terminal();
+                }
+            }
+            Message::EditFilePath => {
+                if let Some(path) = self.editable_file_path() {
+                    self.file_path_input = Some(
+                        std::str::from_utf8(path)
+                            .ok()
+                            .filter(|path| !path.chars().any(char::is_control))
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
+                    self.terminal_focused = false;
+                    return operation::focus(FILE_PATH_INPUT)
+                        .chain(operation::select_all(FILE_PATH_INPUT));
+                }
+            }
+            Message::ChangeFilePath(path) => {
+                if let Some(input) = &mut self.file_path_input {
+                    *input = path;
+                }
+            }
+            Message::SubmitFilePath => {
+                if self
+                    .file_path_input
+                    .as_ref()
+                    .is_some_and(|path| !path.is_empty())
+                    && let Some(path) = self.file_path_input.take()
+                {
+                    self.file_action(FileAction::GoToPath(path));
+                    return self.focus_terminal();
+                }
+            }
             Message::RemoteEditor(action) => return self.remote_editor_action(action),
             Message::OpenFileMenu { listing, entry } => {
                 if self.open_file_menu(listing, entry) {
@@ -900,10 +950,7 @@ impl Workspace {
                     self.trust.pop_front().unwrap().respond(accept);
                 }
             }
-            Message::FocusTerminal => {
-                self.terminal_focused = self.active.is_some();
-                return operation::focus(TERMINAL_FOCUS);
-            }
+            Message::FocusTerminal => return self.focus_terminal(),
             Message::OpenTerminalMenu {
                 session,
                 tab,
@@ -1048,6 +1095,12 @@ impl Workspace {
             }
         }
         Task::none()
+    }
+
+    fn focus_terminal(&mut self) -> Task<Message> {
+        self.file_path_input = None;
+        self.terminal_focused = self.active.is_some();
+        operation::focus(TERMINAL_FOCUS)
     }
 
     fn run_tree_action(&mut self, action: TreeAction) -> Task<Message> {
@@ -1213,6 +1266,12 @@ impl Workspace {
                 }
                 _ => Task::none(),
             };
+        }
+        if key == Key::Named(Named::Escape)
+            && modifiers.is_empty()
+            && self.file_path_input.is_some()
+        {
+            return self.focus_terminal();
         }
         if let Some(id) = self.active {
             let session = self.sessions.get(&id);
