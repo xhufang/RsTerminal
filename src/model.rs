@@ -165,12 +165,28 @@ impl Session {
         self.tab.as_ref().map(|tab| tab.id)
     }
 
-    pub fn send_terminal(&self, input: Input<'_>) -> Result<bool, &'static str> {
+    pub fn send_terminal(&mut self, input: Input<'_>) -> Result<bool, &'static str> {
+        Self::send_to_terminal(
+            self.tab.as_ref(),
+            #[cfg(windows)]
+            self.local_tab.as_ref(),
+            &mut self.files,
+            input,
+        )
+    }
+
+    fn send_to_terminal(
+        tab: Option<&ssh::Tab>,
+        #[cfg(windows)] local_tab: Option<&crate::local::Tab>,
+        files: &mut Browser,
+        input: Input<'_>,
+    ) -> Result<bool, &'static str> {
         #[cfg(windows)]
-        if let Some(tab) = &self.local_tab {
+        if let Some(tab) = local_tab {
             return tab.send(input);
         }
-        self.tab.as_ref().ok_or("Terminal closed")?.send(input)
+        let tab = tab.ok_or("Terminal closed")?;
+        tab.send(input, |directory| files.resume_following(tab, directory))
     }
 
     fn resize_terminal(&self, size: Size) {

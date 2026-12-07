@@ -264,7 +264,7 @@ impl Tab {
     }
 
     pub fn send(&self, input: Input<'_>) -> Result<bool, &'static str> {
-        self.screen.send_input(input, |bytes| {
+        self.screen.send_input(input, |bytes, _| {
             if bytes.is_empty() {
                 return Ok(());
             }

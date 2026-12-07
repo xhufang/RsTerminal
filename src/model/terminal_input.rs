@@ -421,12 +421,17 @@ impl Workspace {
                 if let Some(draft) = &session.continuation
                     && let Some(text) = &draft.original_command
                     && (draft.setup.is_some()
-                        || session
-                            .send_terminal(Input::RestoreContinuation {
+                        || Session::send_to_terminal(
+                            session.tab.as_ref(),
+                            #[cfg(windows)]
+                            session.local_tab.as_ref(),
+                            &mut session.files,
+                            Input::RestoreContinuation {
                                 origin: &draft.origin,
                                 text,
-                            })
-                            .is_err())
+                            },
+                        )
+                        .is_err())
                     && session.input_error != Some(CONTINUATION_RESTORE_FAILED)
                 {
                     session.input_error = Some(CONTINUATION_RESTORE_FAILED);
@@ -612,11 +617,17 @@ impl Session {
             }
             return self.submit_local_continuation(shell, &text);
         }
-        self.send_terminal(Input::SubmitContinuation {
-            origin: &draft.origin,
-            text: &text,
-            windows_shell: None,
-        })
+        Self::send_to_terminal(
+            self.tab.as_ref(),
+            #[cfg(windows)]
+            self.local_tab.as_ref(),
+            &mut self.files,
+            Input::SubmitContinuation {
+                origin: &draft.origin,
+                text: &text,
+                windows_shell: None,
+            },
+        )
     }
 
     #[cfg(windows)]
@@ -643,8 +654,9 @@ impl Session {
         {
             return Err("The continuation contains a control character.");
         }
+        let tab = self.local_tab.as_ref().ok_or("Terminal closed")?;
         match shell {
-            WindowsShell::PowerShell => self.send_terminal(Input::SubmitContinuation {
+            WindowsShell::PowerShell => tab.send(Input::SubmitContinuation {
                 origin: &draft.origin,
                 text: &powershell_continuation(text),
                 windows_shell: Some(shell),
@@ -658,7 +670,7 @@ impl Session {
                     return Err("A Command Prompt line exceeds 8191 characters.");
                 }
                 let first = lines.next().unwrap_or_default();
-                if !self.send_terminal(Input::SubmitContinuation {
+                if !tab.send(Input::SubmitContinuation {
                     origin: &draft.origin,
                     text: first,
                     windows_shell: Some(shell),
@@ -680,7 +692,13 @@ impl Session {
         let screen = self.screen.as_ref()?;
         let id = Uuid::new_v4();
         screen.watch_paste_setup(Some(id));
-        if let Err(error) = self.send_terminal(Input::ClearContinuation(&draft.origin)) {
+        if let Err(error) = Self::send_to_terminal(
+            self.tab.as_ref(),
+            #[cfg(windows)]
+            self.local_tab.as_ref(),
+            &mut self.files,
+            Input::ClearContinuation(&draft.origin),
+        ) {
             screen.watch_paste_setup(None);
             self.input_error = Some(error);
             return None;
@@ -921,11 +939,17 @@ impl Session {
         let Some(line) = self.paste_lines.front() else {
             return;
         };
-        match self.send_terminal(Input::Command {
-            text: line,
-            has_next: self.paste_lines.len() > 1,
-            cmd_continuation: self.paste_cmd_continuation,
-        }) {
+        match Self::send_to_terminal(
+            self.tab.as_ref(),
+            #[cfg(windows)]
+            self.local_tab.as_ref(),
+            &mut self.files,
+            Input::Command {
+                text: line,
+                has_next: self.paste_lines.len() > 1,
+                cmd_continuation: self.paste_cmd_continuation,
+            },
+        ) {
             Ok(true) => {
                 if self.paste_cmd_continuation {
                     self.input_error = None;
