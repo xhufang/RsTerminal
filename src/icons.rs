@@ -84,6 +84,8 @@ pub(crate) enum Icon {
     Lock,
     Unlock,
     Crosshair,
+    CollapseSidebar,
+    ExpandSidebar,
     #[cfg(windows)]
     Update,
 }
@@ -197,6 +199,8 @@ const GLYPHS: &[(u8, &str)] = &[
         16,
         "<circle cx='8' cy='8' r='5'/><path stroke-linecap='butt' d='M8 1v4m0 6v4M1 8h4m6 0h4'/>",
     ),
+    (16, "<path d='M3 2v12M11 4l-4 4 4 4'/>"),
+    (16, "<path d='M3 2v12M7 4l4 4-4 4'/>"),
     #[cfg(windows)]
     (
         16,
