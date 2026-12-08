@@ -230,7 +230,7 @@ fn send_output(pipe: &mpsc::Sender<OutputFrame>, frame: OutputFrame) -> io::Resu
 impl Tab {
     pub fn open(shell: Shell, size: Size, events: Events) -> io::Result<Self> {
         let id = Uuid::new_v4();
-        let screen = Arc::new(Terminal::new(size));
+        let screen = Arc::new(Terminal::new(size, None));
         let elevated = is_elevated();
         if elevated {
             // SAFETY: Limit DLL lookup when starting a shell from an already elevated UI.

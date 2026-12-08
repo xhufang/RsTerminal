@@ -4,7 +4,7 @@ use iced::{Alignment, Element, Length, Padding, window};
 
 use super::{control, dot, horizontal_rule, vertical_rule};
 use crate::icons::Icon;
-use crate::model::WindowState;
+use crate::model::{CommandHistoryAction, WindowState};
 use crate::style::*;
 use crate::{Message, WindowAction};
 
@@ -14,12 +14,18 @@ pub(super) fn frame<'a>(
     window_state: WindowState,
     appearance: Appearance,
     can_create: bool,
+    can_manage_history: bool,
 ) -> Element<'a, Message> {
     let colors = appearance.colors();
     let layout = column![
-        container(title_bar(window_state, appearance, can_create))
-            .width(Length::Fill)
-            .style(move |_| surface(colors.title_bar)),
+        container(title_bar(
+            window_state,
+            appearance,
+            can_create,
+            can_manage_history
+        ))
+        .width(Length::Fill)
+        .style(move |_| surface(colors.title_bar)),
         horizontal_rule(colors.rule),
         body,
         horizontal_rule(colors.rule),
@@ -76,6 +82,7 @@ fn title_bar(
     window_state: WindowState,
     appearance: Appearance,
     can_create: bool,
+    can_manage_history: bool,
 ) -> Element<'static, Message> {
     const ACTION_ICON_SIZE: u32 = 17;
 
@@ -133,7 +140,20 @@ fn title_bar(
         Appearance::Light => (Icon::Moon, "Switch to dark theme"),
         Appearance::Dark => (Icon::Sun, "Switch to light theme"),
     };
-    let title = row![create_actions, drag_space];
+    let history = control(
+        Icon::Trash,
+        if can_manage_history {
+            colors.tool
+        } else {
+            colors.secondary
+        },
+        42,
+        36,
+        can_manage_history.then_some(Message::CommandHistory(CommandHistoryAction::Open)),
+        "Manage command history",
+        quiet,
+    );
+    let title = row![create_actions, drag_space, history];
     #[cfg(windows)]
     let title = title.push(control(
         Icon::Update,

@@ -924,6 +924,24 @@ pub(super) fn dialog<'a>(
     cancel: impl Into<Option<Message>>,
     palette: &'static Colors,
 ) -> Element<'a, Message> {
+    dialog_panel(
+        title,
+        scrollable(content)
+            .height(Length::Shrink)
+            .style(scroll_thumb),
+        width,
+        cancel,
+        palette,
+    )
+}
+
+pub(super) fn dialog_panel<'a>(
+    title: &'static str,
+    content: impl Into<Element<'a, Message>>,
+    width: u32,
+    cancel: impl Into<Option<Message>>,
+    palette: &'static Colors,
+) -> Element<'a, Message> {
     let cancel = cancel.into();
     let close_color = palette
         .secondary
@@ -936,21 +954,13 @@ pub(super) fn dialog<'a>(
             .on_press_maybe(cancel),
     ]
     .align_y(Alignment::Center);
-    let panel = container(
-        column![
-            header,
-            scrollable(content)
-                .height(Length::Shrink)
-                .style(scroll_thumb),
-        ]
-        .spacing(12),
-    )
-    .width(width)
-    .padding(20)
-    .style(|theme| container::Style {
-        border: border::rounded(10).width(1).color(colors(theme).rule),
-        ..surface(colors(theme).panel)
-    });
+    let panel = container(column![header].push(content).spacing(12))
+        .width(width)
+        .padding(20)
+        .style(|theme| container::Style {
+            border: border::rounded(10).width(1).color(colors(theme).rule),
+            ..surface(colors(theme).panel)
+        });
     opaque(
         container(panel)
             .padding(12)
@@ -967,7 +977,7 @@ pub(super) fn dialog<'a>(
     )
 }
 
-fn dialog_actions<'a>(
+pub(super) fn dialog_actions<'a>(
     label: &'static str,
     primary: Option<Message>,
     cancel: impl Into<Option<Message>>,

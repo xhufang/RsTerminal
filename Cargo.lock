@@ -3086,7 +3086,7 @@ checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
 name = "rs-terminal"
-version = "0.1.12"
+version = "0.2.1"
 dependencies = [
  "alacritty_terminal",
  "chrono",
@@ -3100,6 +3100,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "unicode-width",
  "uuid",
  "windows 0.62.2",
  "windows-core 0.62.2",

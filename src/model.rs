@@ -1,3 +1,4 @@
+mod command_history;
 mod file_menu;
 mod files;
 mod remote_editor;
@@ -18,16 +19,17 @@ use zeroize::Zeroize;
 use crate::ssh::{self, Endpoint};
 use crate::storage::{self, Auth, Config, Connection, Store, credentials};
 use crate::style::Appearance;
-use crate::terminal::{Input, Size, Terminal};
+use crate::terminal::{CommandHistoryStore, Input, Size, Terminal};
 
+pub(crate) use command_history::{CommandHistoryAction, CommandHistoryDialog};
 pub(crate) use file_menu::{FileCommand, FileMenu, FileMenuAction, FileTask};
 use files::{Browser, FilePanelHeight};
 pub(crate) use files::{DirectoryDraft, FileAction, FileColumns, FileSelection};
 pub(crate) use remote_editor::{EditorConfirmation, RemoteEditor, RemoteEditorAction};
 use terminal_input::{PressedTerminalKey, TerminalContinuation};
 pub(crate) use terminal_input::{
-    TerminalContinuationAction, TerminalMenu, TerminalMenuAction, TerminalSendAction,
-    TerminalSendDialog,
+    TerminalCompletion, TerminalContinuationAction, TerminalMenu, TerminalMenuAction,
+    TerminalSendAction, TerminalSendDialog,
 };
 pub(crate) use terminal_search::{SearchChange, SearchNavigation, TerminalSearch};
 use tree::GroupTree;
@@ -445,6 +447,10 @@ pub(crate) struct Workspace {
     pub update_dialog: Option<crate::update::State>,
     pub window_state_request: u64,
     pub terminal_focused: bool,
+    pub terminal_completion: Option<TerminalCompletion>,
+    pub command_history_dialog: Option<CommandHistoryDialog>,
+    pub command_history_cleanup_error: Option<String>,
+    pub(super) completion_enter: Option<Physical>,
     pub terminal_menu: Option<TerminalMenu>,
     pub terminal_send_dialog: Option<TerminalSendDialog>,
     pressed_terminal_keys: HashMap<Physical, PressedTerminalKey>,
@@ -467,6 +473,7 @@ pub(crate) struct Workspace {
     pub trust: VecDeque<ssh::TrustPrompt>,
     terminal_size: Size,
     store: Option<Store>,
+    command_history: Option<CommandHistoryStore>,
     ssh: Option<ssh::Runtime>,
     events: ssh::Events,
     test: Option<(Uuid, AbortHandle)>,
@@ -497,6 +504,7 @@ impl Workspace {
             profiles,
             sessions: HashMap::new(),
             store,
+            command_history: None,
             storage_error,
             events,
             tabs: Vec::new(),
@@ -521,6 +529,10 @@ impl Workspace {
             update_dialog: None,
             window_state_request: 0,
             terminal_focused: false,
+            terminal_completion: None,
+            command_history_dialog: None,
+            command_history_cleanup_error: None,
+            completion_enter: None,
             terminal_menu: None,
             terminal_send_dialog: None,
             pressed_terminal_keys: HashMap::new(),
@@ -558,6 +570,17 @@ impl Workspace {
             store.save_collapsed_groups(&collapsed_groups)?;
         }
         Ok(())
+    }
+
+    pub fn close_command_history(&mut self) {
+        drop(self.command_history.take());
+    }
+
+    fn command_history_store(&mut self) -> Option<&CommandHistoryStore> {
+        let store = self.store.as_ref()?;
+        Some(self.command_history.get_or_insert_with(|| {
+            CommandHistoryStore::for_program(store.root(), self.events.clone())
+        }))
     }
 
     pub fn toggle_appearance(&mut self) {
@@ -787,7 +810,17 @@ impl Workspace {
                 .expect("loaded profile has a store")
                 .root()
                 .to_owned();
-            runtime(&mut self.ssh)?.open(endpoint, root, self.events.clone(), self.terminal_size)
+            let commands = self
+                .command_history
+                .get_or_insert_with(|| CommandHistoryStore::for_program(&root, self.events.clone()))
+                .open(connection.id, connection.address());
+            runtime(&mut self.ssh)?.open(
+                endpoint,
+                root,
+                self.events.clone(),
+                self.terminal_size,
+                commands,
+            )
         };
         match start() {
             Ok(tab) => {
@@ -855,6 +888,18 @@ impl Workspace {
 
     pub fn ssh_event(&mut self, event: ssh::Event) {
         match event {
+            ssh::Event::CommandHistoryChanged(profile) => {
+                self.refresh_command_history_completion(profile);
+            }
+            ssh::Event::CommandHistoryCleanupDone => {
+                if self
+                    .command_history
+                    .as_ref()
+                    .is_some_and(|history| !history.has_pending_removals())
+                {
+                    self.command_history_cleanup_error = None;
+                }
+            }
             ssh::Event::Verify(prompt) => {
                 if self.test.as_ref().is_some_and(|(id, _)| *id == prompt.id)
                     || self.sessions.values().any(|session| {
