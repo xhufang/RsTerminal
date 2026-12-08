@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 
-use iced::Task;
 use iced::widget::operation;
+use iced::{Rectangle, Task};
 use uuid::Uuid;
 
 use super::Workspace;
@@ -12,45 +11,36 @@ use crate::{COMMAND_HISTORY_LIST, COMMAND_HISTORY_SEARCH, Message};
 #[derive(Clone, Debug)]
 pub(crate) enum CommandHistoryAction {
     Open,
+    Resize(Rectangle),
     Select(Uuid),
+    ToggleGroup(usize),
     Search(String),
     Toggle { profile: Uuid, key: String },
     Confirm,
     Cancel,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct HistoryConnection {
-    pub id: Uuid,
+struct HistoryConnection {
+    id: Uuid,
     label: String,
     endpoint: String,
 }
 
-impl fmt::Display for HistoryConnection {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.label)
-    }
-}
-
 pub(crate) struct CommandHistoryDialog {
-    pub connections: Vec<HistoryConnection>,
+    connections: Vec<HistoryConnection>,
+    pub bounds: Option<Rectangle>,
+    pub expanded_groups: HashSet<usize>,
     pub entries: Vec<SavedCommand>,
     pub search: String,
     pub error: Option<String>,
-    pub selected: Uuid,
+    pub selected: Option<Uuid>,
     marked: HashMap<Uuid, HashSet<String>>,
 }
 
 impl CommandHistoryDialog {
-    pub fn selection(&self) -> Option<&HistoryConnection> {
-        self.connections
-            .iter()
-            .find(|connection| connection.id == self.selected)
-    }
-
     pub fn is_marked(&self, key: &str) -> bool {
-        self.marked
-            .get(&self.selected)
+        self.selected
+            .and_then(|profile| self.marked.get(&profile))
             .is_some_and(|keys| keys.contains(key))
     }
 
@@ -66,18 +56,24 @@ impl CommandHistoryDialog {
         else {
             return;
         };
-        self.selected = id;
+        self.selected = Some(id);
         self.error = None;
         self.entries = history
-            .saved_commands(id, &connection.endpoint)
+            .flush_profile(id)
+            .map_err(|error| format!("Could not save pending command history. {error}"))
+            .and_then(|()| {
+                history
+                    .saved_commands(id, &connection.endpoint)
+                    .map_err(|error| format!("Could not read command history. {error}"))
+            })
             .unwrap_or_else(|error| {
-                self.error = Some(format!("Could not read command history. {error}"));
+                self.error = Some(error);
                 Vec::new()
             });
     }
 
     fn toggle(&mut self, profile: Uuid, key: String) {
-        if self.selected == profile && self.entries.iter().any(|entry| entry.key == key) {
+        if self.selected == Some(profile) && self.entries.iter().any(|entry| entry.key == key) {
             let marked = self.marked.entry(profile).or_default();
             if !marked.remove(&key) {
                 marked.insert(key);
@@ -110,9 +106,15 @@ impl Workspace {
         };
         match action {
             CommandHistoryAction::Open => unreachable!(),
+            CommandHistoryAction::Resize(bounds) => dialog.bounds = Some(bounds),
             CommandHistoryAction::Select(id) => {
                 dialog.select(id, history);
-                return scroll_to_start();
+                return Task::batch([scroll_to_start(), operation::focus(COMMAND_HISTORY_SEARCH)]);
+            }
+            CommandHistoryAction::ToggleGroup(id) => {
+                if !dialog.expanded_groups.remove(&id) {
+                    dialog.expanded_groups.insert(id);
+                }
             }
             CommandHistoryAction::Search(search) => {
                 dialog.search = search;
@@ -130,11 +132,12 @@ impl Workspace {
                     };
                     if let Err(error) = history.delete(connection.id, keys) {
                         dialog.error = Some(format!(
-                            "Could not delete history for {connection}. {error}"
+                            "Could not delete history for {}. {error}",
+                            connection.label
                         ));
                         return Task::none();
                     }
-                    if connection.id == dialog.selected {
+                    if dialog.selected == Some(connection.id) {
                         dialog.entries.retain(|entry| !keys.contains(&entry.key));
                     }
                     dialog.marked.remove(&connection.id);
@@ -154,9 +157,6 @@ impl Workspace {
         if !self.can_manage_command_history() {
             return Task::none();
         }
-        let active = self
-            .active_profile()
-            .map(|profile| self.profiles[profile].connection.id);
         let mut connections: Vec<_> = self
             .profiles
             .iter()
@@ -171,31 +171,28 @@ impl Workspace {
             })
             .collect();
         connections.sort_by(|left, right| left.label.cmp(&right.label));
-        let selected = active.unwrap_or(connections[0].id);
-        let Some(history) = self.command_history_store() else {
+        let expanded_groups = self
+            .groups
+            .iter()
+            .enumerate()
+            .filter_map(|(id, group)| group.expanded.then_some(id))
+            .collect();
+        if self.command_history_store().is_none() {
             return Task::none();
-        };
-        let mut dialog = CommandHistoryDialog {
-            connections,
-            entries: Vec::new(),
-            search: String::new(),
-            error: None,
-            selected,
-            marked: HashMap::new(),
-        };
-        match active
-            .map(|profile| history.flush_profile(profile))
-            .transpose()
-        {
-            Ok(_) => dialog.select(selected, history),
-            Err(error) => {
-                dialog.error = Some(format!("Could not save pending command history. {error}"))
-            }
         }
         self.terminal_focused = false;
         self.terminal_completion = None;
-        self.command_history_dialog = Some(dialog);
-        operation::focus(COMMAND_HISTORY_SEARCH)
+        self.command_history_dialog = Some(CommandHistoryDialog {
+            connections,
+            bounds: None,
+            expanded_groups,
+            entries: Vec::new(),
+            search: String::new(),
+            error: None,
+            selected: None,
+            marked: HashMap::new(),
+        });
+        Task::none()
     }
 }
 

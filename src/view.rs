@@ -21,9 +21,9 @@ use iced::{Alignment, Color, Element, Length, Padding, Theme, border, mouse};
 
 use crate::icons::Icon;
 use crate::model::{
-    ConnectionFilter, Management, SearchChange, SearchNavigation, Session, SessionStatus,
-    SessionTarget, TerminalCompletion, TerminalContinuationAction, TerminalSearch, TreeTarget,
-    Workspace,
+    CommandHistoryAction, CommandHistoryDialog, ConnectionFilter, Management, SearchChange,
+    SearchNavigation, Session, SessionStatus, SessionTarget, TerminalCompletion,
+    TerminalContinuationAction, TerminalSearch, TreeTarget, Workspace,
 };
 use crate::storage::Connection;
 use crate::style::*;
@@ -40,7 +40,7 @@ pub(crate) const TAB_WIDTH: f32 = 180.0;
 
 pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     let colors = state.appearance.colors();
-    let connections = ConnectionTree::new(state);
+    let connections = ConnectionTree::new(state, ConnectionTreeView::Sidebar);
     let session = state.active.map(|id| (id, &state.sessions[&id]));
     let mut workspace = column![tab_bar(state)]
         .width(Length::Fill)
@@ -186,7 +186,7 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
         ));
     }
     if let Some(dialog) = &state.command_history_dialog {
-        layers = layers.push(command_history::dialog(dialog, colors));
+        layers = layers.push(command_history::dialog(state, dialog, colors));
     }
     #[cfg(windows)]
     if let Some(update) = &state.update_dialog {
@@ -292,11 +292,17 @@ fn connection_sidebar<'a>(
     }
     column![
         container(controls).padding([8, 12]),
-        connection_tree(state, connections)
+        connection_tree(state, connections, ConnectionTreeView::Sidebar)
     ]
 }
 
 type ConnectionItem<'a> = (usize, &'a Connection, bool);
+
+#[derive(Clone, Copy)]
+enum ConnectionTreeView<'a> {
+    Sidebar,
+    History(&'a CommandHistoryDialog),
+}
 
 struct ConnectionTree<'a> {
     filtering: bool,
@@ -312,9 +318,14 @@ struct ConnectionTree<'a> {
 }
 
 impl<'a> ConnectionTree<'a> {
-    fn new(state: &'a Workspace) -> Self {
-        let query = state.connection_query.trim().to_lowercase();
-        let filter = state.connection_filter;
+    fn new(state: &'a Workspace, view: ConnectionTreeView<'_>) -> Self {
+        let (query, filter) = match view {
+            ConnectionTreeView::Sidebar => (
+                state.connection_query.trim().to_lowercase(),
+                state.connection_filter,
+            ),
+            ConnectionTreeView::History(_) => (String::new(), ConnectionFilter::All),
+        };
         let filtering = !query.is_empty() || filter != ConnectionFilter::All;
         let mut members = vec![Vec::new(); state.groups.len()];
         let mut root_connections = Vec::new();
@@ -345,17 +356,22 @@ impl<'a> ConnectionTree<'a> {
         #[cfg(windows)]
         let local_group = crate::model::Group::local_index(&state.groups);
         #[cfg(windows)]
-        let local_shells: Vec<_> = crate::local::Shell::ALL
-            .into_iter()
-            .filter_map(|shell| {
-                let connected = state.sessions.values().any(|session| {
-                    session.target == SessionTarget::Local(shell) && session.is_connected()
-                });
-                (filter.matches(connected)
-                    && (shell.name().contains(query.as_str()) || "local".contains(query.as_str())))
-                .then_some((shell, connected))
-            })
-            .collect();
+        let local_shells: Vec<_> = if matches!(view, ConnectionTreeView::Sidebar) {
+            crate::local::Shell::ALL
+                .into_iter()
+                .filter_map(|shell| {
+                    let connected = state.sessions.values().any(|session| {
+                        session.target == SessionTarget::Local(shell) && session.is_connected()
+                    });
+                    (filter.matches(connected)
+                        && (shell.name().contains(query.as_str())
+                            || "local".contains(query.as_str())))
+                    .then_some((shell, connected))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         #[cfg(windows)]
         if let Some(id) = local_group {
             counts[id] += local_shells.len();
@@ -384,7 +400,7 @@ impl<'a> ConnectionTree<'a> {
 
     fn visible_groups<'b>(
         &'b self,
-        state: &'b Workspace,
+        is_expanded: impl Fn(usize) -> bool + 'b,
     ) -> impl Iterator<Item = (usize, u32, bool)> + 'b {
         let mut pending: Vec<_> = self.roots.iter().rev().map(|&id| (id, 0u32)).collect();
         std::iter::from_fn(move || {
@@ -392,7 +408,7 @@ impl<'a> ConnectionTree<'a> {
                 if self.filtering && self.counts[id] == 0 {
                     continue;
                 }
-                let expanded = self.filtering || state.groups[id].expanded;
+                let expanded = self.filtering || is_expanded(id);
                 if expanded {
                     pending.extend(
                         self.children[id]
@@ -416,9 +432,38 @@ impl<'a> ConnectionTree<'a> {
 fn connection_tree<'a>(
     state: &'a Workspace,
     connections: &ConnectionTree<'a>,
+    view: ConnectionTreeView<'a>,
 ) -> Element<'a, Message> {
     let colors = state.appearance.colors();
     let filtering = connections.filtering;
+    let is_expanded = |id: usize| match view {
+        ConnectionTreeView::Sidebar => state.groups[id].expanded,
+        ConnectionTreeView::History(dialog) => dialog.expanded_groups.contains(&id),
+    };
+    let leaf = |id, connection: &'a Connection, connected| -> Element<'a, Message> {
+        match view {
+            ConnectionTreeView::Sidebar => connection_row(id, connection, connected, state),
+            ConnectionTreeView::History(dialog) => {
+                let active = dialog.selected == Some(connection.id);
+                let contents = connection_contents(
+                    &connection.name,
+                    interface_text(connection.address()).size(12),
+                    Icon::Server,
+                    None,
+                    active,
+                    colors,
+                );
+                button(contents)
+                    .width(Length::Fill)
+                    .padding(0)
+                    .style(if active { selected } else { quiet })
+                    .on_press(Message::CommandHistory(CommandHistoryAction::Select(
+                        connection.id,
+                    )))
+                    .into()
+            }
+        }
+    };
 
     let mut tree = Column::new().width(Length::Fill);
     let mut has_entries = false;
@@ -446,15 +491,12 @@ fn connection_tree<'a>(
     if !connections.root_connections.is_empty() {
         let mut root_rows = keyed_column![].spacing(1);
         for &(id, connection, connected) in &connections.root_connections {
-            root_rows = root_rows.push(
-                connection.id,
-                connection_row(id, connection, connected, state),
-            );
+            root_rows = root_rows.push(connection.id, leaf(id, connection, connected));
         }
         tree = tree.push(root_rows);
         has_entries = true;
     }
-    for (group_id, depth, expanded) in connections.visible_groups(state) {
+    for (group_id, depth, expanded) in connections.visible_groups(is_expanded) {
         if depth == 0 && has_entries {
             tree = tree.push(
                 container(horizontal_rule(colors.rule))
@@ -471,27 +513,39 @@ fn connection_tree<'a>(
             expanded,
             colors,
         );
-        let select = Message::SelectGroup(group_id);
-        let heading = mouse_area(heading).on_press(select.clone());
-        let heading = if filtering {
-            heading
-        } else {
-            heading.on_double_click(Message::ToggleGroup(group_id))
+        let heading: Element<'a, Message> = match view {
+            ConnectionTreeView::Sidebar => {
+                let select = Message::SelectGroup(group_id);
+                let heading = mouse_area(heading).on_press(select.clone());
+                let heading = if filtering {
+                    heading
+                } else {
+                    heading.on_double_click(Message::ToggleGroup(group_id))
+                };
+                mouse_area(
+                    button(heading)
+                        .width(Length::Fill)
+                        .padding(0)
+                        .on_press(select)
+                        .style(if state.selected_group == Some(group.id) {
+                            selected
+                        } else {
+                            quiet
+                        }),
+                )
+                .on_right_press(Message::OpenTreeMenu(TreeTarget::Group(group.id)))
+                .into()
+            }
+            ConnectionTreeView::History(_) => button(heading)
+                .width(Length::Fill)
+                .padding(0)
+                .style(quiet)
+                .on_press(Message::CommandHistory(CommandHistoryAction::ToggleGroup(
+                    group_id,
+                )))
+                .into(),
         };
-        tree = tree.push(
-            mouse_area(
-                button(heading)
-                    .width(Length::Fill)
-                    .padding(0)
-                    .on_press(select)
-                    .style(if state.selected_group == Some(group.id) {
-                        selected
-                    } else {
-                        quiet
-                    }),
-            )
-            .on_right_press(Message::OpenTreeMenu(TreeTarget::Group(group.id))),
-        );
+        tree = tree.push(heading);
         if expanded {
             #[cfg(windows)]
             if Some(group_id) == connections.local_group && !connections.local_shells.is_empty() {
@@ -499,10 +553,7 @@ fn connection_tree<'a>(
             }
             let mut rows = keyed_column![].spacing(1);
             for &(id, connection, connected) in &connections.members[group_id] {
-                rows = rows.push(
-                    connection.id,
-                    connection_row(id, connection, connected, state),
-                );
+                rows = rows.push(connection.id, leaf(id, connection, connected));
             }
             if !connections.members[group_id].is_empty() {
                 tree =
@@ -516,10 +567,14 @@ fn connection_tree<'a>(
                 .padding([10, 8]),
         );
     }
-    pane_scroll(container(tree).padding(Padding::default().left(8).right(8).bottom(8)))
-        .id(CONNECTION_TREE)
-        .on_scroll(|viewport| Message::ScrollConnectionTree(viewport.absolute_offset().y))
-        .into()
+    let tree = pane_scroll(container(tree).padding(Padding::default().left(8).right(8).bottom(8)));
+    match view {
+        ConnectionTreeView::Sidebar => tree
+            .id(CONNECTION_TREE)
+            .on_scroll(|viewport| Message::ScrollConnectionTree(viewport.absolute_offset().y))
+            .into(),
+        ConnectionTreeView::History(_) => tree.into(),
+    }
 }
 
 fn group_heading<'a>(
@@ -578,7 +633,7 @@ fn local_shell_row(
         shell.name(),
         interface_text("Windows"),
         Icon::Terminal,
-        connected,
+        Some(connected),
         active,
         colors,
     );
@@ -614,7 +669,7 @@ fn connection_row<'a>(
         &connection.name,
         interface_text(&connection.host).size(12),
         Icon::Server,
-        connected,
+        Some(connected),
         active,
         colors,
     );
@@ -637,7 +692,7 @@ fn connection_contents<'a>(
     name: &'a str,
     subtitle: text::Text<'a>,
     icon: Icon,
-    connected: bool,
+    connection_status: Option<bool>,
     active: bool,
     colors: &'static Colors,
 ) -> iced::widget::Row<'a, Message> {
@@ -659,17 +714,14 @@ fn connection_contents<'a>(
         .draw(if active { colors.accent } else { colors.tool })
         .width(TREE_ICON_SIZE)
         .height(TREE_ICON_SIZE);
-    row![
-        marker,
-        space().width(12),
-        icon,
-        space().width(8),
-        labels,
-        dot(connected, colors),
-        space().width(10),
-    ]
-    .align_y(Alignment::Center)
-    .height(36)
+    let mut content = row![marker, space().width(12), icon, space().width(8), labels];
+    if let Some(connected) = connection_status {
+        content = content.push(dot(connected, colors));
+    }
+    content
+        .push(space().width(10))
+        .align_y(Alignment::Center)
+        .height(36)
 }
 
 fn tab_bar(state: &Workspace) -> Element<'_, Message> {

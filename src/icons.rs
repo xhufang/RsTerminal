@@ -66,6 +66,7 @@ pub(crate) enum Icon {
     Link,
     Up,
     Refresh,
+    History,
     Locate,
     Trash,
     Move,
@@ -142,6 +143,10 @@ const GLYPHS: &[(u8, &str)] = &[
     (
         16,
         "<path d='M13.5 3v3.5H10m3.5 0a5.75 5.75 0 1 0 .25 3.5'/>",
+    ),
+    (
+        16,
+        "<path d='M2 3v3.5h3.5M2 6.5a6.2 6.2 0 1 1 1 5.2M8 5v3l2.5 1.5'/>",
     ),
     (
         16,
