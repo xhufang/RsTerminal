@@ -515,7 +515,8 @@ impl History {
         let mut ran_mkdir = false;
         if let Some(command) = self.pending.take() {
             if let Some(start) = self.prompt_end(command.prompt.line) {
-                ran_mkdir = command.ran_mkdir(grid, self, start, line);
+                let text = command.input(grid, self, start, line);
+                ran_mkdir = Command::ran_mkdir(&text);
             }
             let mut output = command.last_input + 1;
             while output < line && wraps(self.cells(grid, output - 1)) {
@@ -854,14 +855,7 @@ impl Command {
         text
     }
 
-    fn ran_mkdir(
-        &self,
-        grid: &Grid<Cell>,
-        history: &History,
-        start: usize,
-        next_prompt: i64,
-    ) -> bool {
-        let text = self.input(grid, history, start, next_prompt);
+    fn ran_mkdir(text: &str) -> bool {
         let mut words = text
             .split_ascii_whitespace()
             .map(|word| word.rsplit('/').next().unwrap_or(word));

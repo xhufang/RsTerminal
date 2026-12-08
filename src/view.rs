@@ -1,9 +1,11 @@
 mod chrome;
+mod command_history;
 mod connection_rail;
 mod editor;
 mod files;
 mod remote_editor;
 mod resize;
+mod terminal_completion;
 mod terminal_continuation;
 mod terminal_scrollbar;
 mod terminal_selection;
@@ -20,13 +22,15 @@ use iced::{Alignment, Color, Element, Length, Padding, Theme, border, mouse};
 use crate::icons::Icon;
 use crate::model::{
     ConnectionFilter, Management, SearchChange, SearchNavigation, Session, SessionStatus,
-    SessionTarget, TerminalContinuationAction, TerminalSearch, TreeTarget, Workspace,
+    SessionTarget, TerminalCompletion, TerminalContinuationAction, TerminalSearch, TreeTarget,
+    Workspace,
 };
 use crate::storage::Connection;
 use crate::style::*;
 use crate::terminal::{CELL_HEIGHT, CELL_WIDTH, RowNumber, Screen, ScreenRow, Size};
 use crate::{CONNECTION_TREE, Message, TAB_STRIP, TERMINAL_SEARCH, TERMINAL_SEARCH_POSITION};
 use resize::{ResizeEdge, ResizeTarget};
+pub(crate) use terminal_completion::reveal_terminal_completion;
 use terminal_scrollbar::TerminalScrollbar;
 use terminal_selection::TerminalSurface;
 
@@ -44,6 +48,7 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     if let Some(error) = state
         .storage_error
         .as_ref()
+        .or(state.command_history_cleanup_error.as_ref())
         .or(state.appearance_error.as_ref())
     {
         workspace = workspace.push(container(text(error).size(13).color(colors.error)).padding(12));
@@ -55,6 +60,10 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             state.terminal_focused,
             state.keyboard_modifiers.shift(),
             state.appearance,
+            state
+                .terminal_completion
+                .as_ref()
+                .filter(|completion| completion.session == id && !completion.dismissed),
         ));
     }
     let divider = if state.sidebar_expanded {
@@ -95,6 +104,7 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
         state.window_state,
         state.appearance,
         state.can_manage_tree() && state.tree_menu.is_none(),
+        state.can_manage_command_history(),
     );
     let mut layers = stack![frame];
     if !state.sidebar_expanded
@@ -174,6 +184,9 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             session.is_some_and(|(_, session)| session.supports_bracketed_paste()),
             colors,
         ));
+    }
+    if let Some(dialog) = &state.command_history_dialog {
+        layers = layers.push(command_history::dialog(dialog, colors));
     }
     #[cfg(windows)]
     if let Some(update) = &state.update_dialog {
@@ -731,13 +744,14 @@ fn tab_bar(state: &Workspace) -> Element<'_, Message> {
         .into()
 }
 
-fn terminal(
+fn terminal<'a>(
     id: usize,
-    session: &Session,
+    session: &'a Session,
     focused: bool,
     shift: bool,
     appearance: Appearance,
-) -> Element<'_, Message> {
+    completion: Option<&'a TerminalCompletion>,
+) -> Element<'a, Message> {
     let colors = appearance.colors();
     let mut layout = Column::new().width(Length::Fill).height(Length::Fill);
     match &session.status {
@@ -877,6 +891,7 @@ fn terminal(
                 appearance,
                 matches,
                 session.continuation.as_ref().map(|draft| &draft.origin),
+                completion.and_then(|menu| menu.suggestions.first()),
             )
         },
     );
@@ -937,7 +952,11 @@ fn terminal(
     } else {
         content
     };
-    let grid = container(content)
+    let mut grid_layers = stack![content];
+    if let (Some(menu), Some(position)) = (completion, screen.completion_position) {
+        grid_layers = grid_layers.push(terminal_completion::anchor(menu, position, colors));
+    }
+    let grid = container(grid_layers)
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true)

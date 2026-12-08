@@ -12,7 +12,7 @@ use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::{ClearMode, CursorShape, Handler, NamedPrivateMode, Processor};
 use alacritty_terminal::vte::{Params, Parser, Perform};
 use iced::Color;
-use iced::keyboard::Modifiers;
+use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::text::Span;
 use uuid::Uuid;
 
@@ -22,6 +22,7 @@ mod history;
 pub(crate) mod keyboard;
 mod paint;
 pub(crate) mod paste_setup;
+mod recommendation;
 mod search;
 mod selection;
 mod undo;
@@ -29,6 +30,7 @@ mod undo;
 use directory::Directory;
 use history::{EditableInput, History, LogicalRows};
 use paint::{Painter, Palette, content_end};
+pub(crate) use recommendation::{CommandHistory, CommandHistoryStore, SavedCommand, Suggestion};
 use search::SearchHighlights;
 pub(crate) use search::{SearchResult, SearchUpdate};
 pub(crate) use selection::{MouseSelection, SelectionPoint};
@@ -62,6 +64,7 @@ pub(crate) enum Input<'a> {
         text: &'a str,
         selection: Option<CommandSelection>,
     },
+    AcceptSuggestion(&'a Suggestion),
     SubmitContinuation {
         origin: &'a ContinuationOrigin,
         text: &'a str,
@@ -121,6 +124,7 @@ pub(crate) struct Screen {
     pub cursor_color: Color,
     pub rows: Vec<ScreenRow>,
     pub cursor: Option<(usize, usize)>,
+    pub completion_position: Option<(usize, usize)>,
     pub continuation_position: Option<(usize, usize)>,
     pub columns: usize,
     pub selection_revision: u64,
@@ -138,6 +142,7 @@ impl Screen {
             cursor_color: colors.terminal_cursor,
             rows: Vec::new(),
             cursor: None,
+            completion_position: None,
             continuation_position: None,
             columns: 0,
             selection_revision: 0,
@@ -242,6 +247,7 @@ struct Emulator {
     sequence_parser: Parser,
     replies: Replies,
     history: History,
+    recommendations: Option<recommendation::History>,
     search_revision: u64,
     output_revision: u64,
     selection: Selection,
@@ -284,7 +290,7 @@ pub(crate) struct Terminal {
 }
 
 impl Terminal {
-    pub fn new(size: Size) -> Self {
+    pub fn new(size: Size, commands: Option<CommandHistory>) -> Self {
         let replies = Replies::default();
         let config = Config {
             scrolling_history: GRID_HISTORY_LIMIT,
@@ -298,6 +304,7 @@ impl Terminal {
                 sequence_parser: Parser::new(),
                 replies,
                 history: History::default(),
+                recommendations: commands.map(recommendation::History::new),
                 search_revision: 0,
                 output_revision: 0,
                 selection: Selection::default(),
@@ -578,9 +585,11 @@ impl Terminal {
         let mut grouped_edit = false;
         let mut pasted_command = false;
         let mut submit_key = false;
+        let mut record_submission = false;
         let mut continues_cmd = false;
         let mut cmd_start = None;
         let mut release_report = None;
+        let filled_suggestion = matches!(&input, Input::AcceptSuggestion(_));
         let (bytes, command) = match input {
             Input::Bytes(bytes) => (bytes, None),
             Input::ProtocolKey {
@@ -591,6 +600,10 @@ impl Terminal {
                     return Ok(false);
                 };
                 submit_key = key.is_unmodified_enter();
+                record_submission = submit_key;
+                if !submit_key && terminal.recommendations.is_some() {
+                    undo_update = terminal.prepare_protocol_key_edit(key);
+                }
                 release_report = Some((
                     report_release,
                     key.event == keyboard::KeyEvent::Press && key.reports_release(mode),
@@ -605,6 +618,7 @@ impl Terminal {
                 return Ok(true);
             }
             Input::Key(bytes) => {
+                record_submission = bytes.as_slice() == b"\r";
                 let delete = bytes.as_slice() == b"\x7f" || bytes.as_slice() == DELETE_KEY;
                 let text = std::str::from_utf8(&bytes)
                     .ok()
@@ -698,6 +712,16 @@ impl Terminal {
                     bytes
                 };
                 (bytes, None)
+            }
+            Input::AcceptSuggestion(suggestion) => {
+                if self.paste_waiting.load(Ordering::Acquire)
+                    || !terminal.suggestion_is_current(suggestion)
+                {
+                    return Ok(false);
+                }
+                let suffix = suggestion.suffix();
+                undo_update = terminal.prepare_undo_edit(undo::Change::Paste(suffix));
+                (paste_bytes(suffix, mode), None)
             }
             Input::ClearContinuation(origin) => {
                 let input = terminal.continuation_input(origin)?;
@@ -805,7 +829,20 @@ impl Terminal {
         } else {
             None
         };
+        let recommendation = if record_submission && !self.paste_waiting.load(Ordering::Acquire) {
+            terminal.submitted_recommendation()
+        } else {
+            None
+        };
         send(bytes, directory)?;
+        let output_revision = terminal.output_revision;
+        if let Some(history) = &mut terminal.recommendations {
+            history.last_input_at = Some(output_revision);
+            history.filled_suggestion = filled_suggestion;
+            if let Some(entry) = recommendation {
+                history.record(entry);
+            }
+        }
         if let Some((report_release, value)) = release_report {
             *report_release = value;
         }
@@ -890,6 +927,7 @@ impl Terminal {
         appearance: Appearance,
         search: Option<(&SearchResult, Option<usize>)>,
         continuation: Option<&ContinuationOrigin>,
+        completion: Option<&Suggestion>,
     ) -> Screen {
         let terminal = self.emulator.lock().unwrap();
         let content = terminal.grid.renderable_content();
@@ -1022,6 +1060,12 @@ impl Terminal {
             }
         }
         screen.content = painter.finish();
+        if let Some(suggestion) = completion
+            && !self.paste_waiting.load(Ordering::Acquire)
+            && terminal.suggestion_is_current(suggestion)
+        {
+            screen.completion_position = screen.cursor;
+        }
         if let Some(start) = continuation_start {
             let row = screen
                 .rows
@@ -1032,6 +1076,53 @@ impl Terminal {
             screen.continuation_position = Some((row, start.column));
         }
         screen
+    }
+
+    pub fn command_suggestions(&self, history_only: bool) -> Vec<Suggestion> {
+        if self.paste_waiting.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let terminal = self.emulator.lock().unwrap();
+        let Some((prefix, origin)) = terminal.recommendation_context() else {
+            return Vec::new();
+        };
+        if !history_only
+            && (prefix.is_empty()
+                || terminal
+                    .recommendations
+                    .as_ref()
+                    .is_some_and(|history| history.filled_suggestion))
+        {
+            return Vec::new();
+        }
+        let prefix: Arc<str> = prefix.into();
+        let builtins = (!history_only)
+            .then(|| recommendation::builtins(&prefix))
+            .into_iter()
+            .flatten();
+        let history = terminal.matching_recommendations(&prefix);
+        let mut suggestions = Vec::<Suggestion>::new();
+        for command in history.into_iter().chain(builtins.map(Arc::from)) {
+            if !suggestions
+                .iter()
+                .any(|item| item.command() == command.as_ref())
+            {
+                suggestions.push(Suggestion::new(command, prefix.clone(), origin));
+                if suggestions.len() == recommendation::LIST_LIMIT {
+                    break;
+                }
+            }
+        }
+        suggestions
+    }
+
+    pub fn suggestion_is_current(&self, suggestion: &Suggestion) -> bool {
+        !self.paste_waiting.load(Ordering::Acquire)
+            && self
+                .emulator
+                .lock()
+                .unwrap()
+                .suggestion_is_current(suggestion)
     }
 }
 
@@ -1076,6 +1167,88 @@ fn paste_bytes(value: &str, mode: TermMode) -> Vec<u8> {
 }
 
 impl Emulator {
+    fn recommendation_input(&self) -> Option<EditableInput<'_>> {
+        if self.history.windows_shell().is_some() {
+            return None;
+        }
+        let input = self.command_input()?;
+        let rows = (input.end.line - input.start.line) as usize;
+        let columns = rows
+            .saturating_mul(self.grid.columns())
+            .saturating_add(input.end.column)
+            .saturating_sub(input.start.column);
+        (columns <= recommendation::MAX_COMMAND_BYTES).then_some(input)
+    }
+
+    fn submitted_recommendation(&self) -> Option<recommendation::Entry> {
+        let history = self.recommendations.as_ref()?;
+        let input = self.recommendation_input()?;
+        let line = input.undo_line()?;
+        let text = match self.undo.expected_line(input.start) {
+            Some(expected) => expected.text.as_str(),
+            // Without a predicted edit, the screen may still show the command before the last key.
+            None if history.last_input_at == Some(self.output_revision) => return None,
+            None => line.text.as_str(),
+        };
+        (!text.is_empty()
+            && text.len() <= recommendation::MAX_COMMAND_BYTES
+            && !text.starts_with(char::is_whitespace))
+        .then(|| recommendation::Entry {
+            command: Arc::from(text),
+        })
+    }
+
+    fn recommendation_context(&self) -> Option<(String, recommendation::Origin)> {
+        let history = self.recommendations.as_ref()?;
+        if history.last_input_at == Some(self.output_revision)
+            || self
+                .selection
+                .endpoints()
+                .is_some_and(|(start, end)| start != end)
+            || self.undo.pending()
+            || self.paste_setup.is_some()
+        {
+            return None;
+        }
+        let input = self.recommendation_input()?;
+        if input.start.line != input.end.line
+            || input.cursor != input.end
+            || input.end.column >= self.grid.columns()
+        {
+            return None;
+        }
+        let line = input.undo_line()?;
+        if line.text.len() > recommendation::MAX_COMMAND_BYTES
+            || self
+                .undo
+                .expected_line(input.start)
+                .is_some_and(|expected| {
+                    expected.text != line.text || expected.cursor != line.cursor
+                })
+        {
+            return None;
+        }
+        Some((
+            line.text,
+            recommendation::Origin {
+                cursor: input.cursor,
+                prompt_revision: self.prompt_revision,
+                selection_revision: self.selection.revision,
+            },
+        ))
+    }
+
+    fn matching_recommendations(&self, prefix: &str) -> Vec<Arc<str>> {
+        self.recommendations
+            .as_ref()
+            .map_or_else(Vec::new, |history| history.matching(prefix))
+    }
+
+    fn suggestion_is_current(&self, suggestion: &Suggestion) -> bool {
+        self.recommendation_context()
+            .is_some_and(|(prefix, origin)| suggestion.matches(&prefix, origin))
+    }
+
     fn at_prompt(&self) -> bool {
         !self.grid.mode().contains(TermMode::ALT_SCREEN) && self.history.at_prompt(self.grid.grid())
     }
@@ -1121,6 +1294,33 @@ impl Emulator {
         match self.command_input().and_then(|input| input.undo_line()) {
             Some(line) => self.undo.prepare_edit(line, change),
             None => undo::Update::Invalidate,
+        }
+    }
+
+    fn prepare_protocol_key_edit(&mut self, key: &keyboard::KeyInput) -> undo::Update {
+        if !(key.modifiers - Modifiers::SHIFT).is_empty() {
+            return undo::Update::Invalidate;
+        }
+
+        // Keep tracking the command while the shell's echo is in flight.
+        match (key.key.as_ref(), key.modifiers.is_empty()) {
+            (Key::Character(value), _) => {
+                let fallback = match key.modified_key.as_ref() {
+                    Key::Character(modified) => modified,
+                    _ => value,
+                };
+                let text = key.text.as_deref().unwrap_or(fallback);
+                self.prepare_undo_edit(undo::Change::Type(text))
+            }
+            (Key::Named(Named::Space), _) => self.prepare_undo_edit(undo::Change::Type(" ")),
+            (Key::Named(Named::Shift), _) => undo::Update::Keep,
+            (Key::Named(Named::Backspace), true) => self.prepare_undo_edit(undo::Change::Backspace),
+            (Key::Named(Named::Delete), true) => self.prepare_undo_edit(undo::Change::Delete),
+            (Key::Named(Named::ArrowLeft), true) => self.prepare_undo_motion(undo::Motion::Left),
+            (Key::Named(Named::ArrowRight), true) => self.prepare_undo_motion(undo::Motion::Right),
+            (Key::Named(Named::Home), true) => self.prepare_undo_motion(undo::Motion::Start),
+            (Key::Named(Named::End), true) => self.prepare_undo_motion(undo::Motion::End),
+            _ => undo::Update::Invalidate,
         }
     }
 

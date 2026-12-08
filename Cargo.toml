@@ -1,6 +1,6 @@
 [package]
 name = "rs-terminal"
-version = "0.1.12"
+version = "0.2.1"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -11,17 +11,18 @@ chrono = "0.4"
 iced = { version = "=0.14.0", default-features = false, features = ["advanced", "wgpu", "svg", "thread-pool", "x11", "wayland"] }
 regex-automata = "0.4"
 russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }
+unicode-width = "0.2"
 uuid = { version = "1", features = ["serde", "v4"] }
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 polling = "3.11.0"
 semver = "1"
-sha2 = "0.11"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.62.2"
 windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Dwm", "Win32_Security_Credentials"] }

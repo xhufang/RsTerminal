@@ -29,10 +29,10 @@ use iced::widget::operation;
 use iced::window::settings::platform::CornerPreference;
 use iced::{Event, Point, Size, Task, event, window};
 use model::{
-    AuthChoice, ConnectionFilter, Field, FileAction, FileMenuAction, GroupChoice, Password,
-    RemoteEditorAction, SearchChange, SearchNavigation, SidebarGroup, SidebarGroupHover, TabAction,
-    TerminalContinuationAction, TerminalMenuAction, TerminalSendAction, TreeAction, TreeIndex,
-    TreeMenu, TreeTarget, WindowState, Workspace,
+    AuthChoice, CommandHistoryAction, ConnectionFilter, Field, FileAction, FileMenuAction,
+    GroupChoice, Password, RemoteEditorAction, SearchChange, SearchNavigation, SidebarGroup,
+    SidebarGroupHover, TabAction, TerminalContinuationAction, TerminalMenuAction,
+    TerminalSendAction, TreeAction, TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
 };
 use terminal::keyboard::{ENHANCED_KEYS, KeyEvent, KeyInput};
 use uuid::Uuid;
@@ -55,6 +55,8 @@ const FILE_TASK_VALUE: &str = "file-task-value";
 const REMOTE_EDITOR_TEXT: &str = "remote-editor-text";
 const TAB_STRIP: &str = "session-tabs";
 const CONNECTION_TREE: &str = "connection-tree";
+const COMMAND_HISTORY_SEARCH: &str = "command-history-search";
+const COMMAND_HISTORY_LIST: &str = "command-history-list";
 const INITIAL_WINDOW_SIZE: Size = Size::new(1273.0, 827.0);
 
 fn main() -> iced::Result {
@@ -140,6 +142,7 @@ pub(crate) enum Message {
     RunTabAction(TabAction),
     Window(WindowAction),
     ToggleAppearance,
+    CommandHistory(CommandHistoryAction),
     #[cfg(windows)]
     CheckUpdate,
     #[cfg(windows)]
@@ -243,6 +246,11 @@ pub(crate) enum Message {
     },
     CloseTerminalMenu,
     RunTerminalMenuAction(TerminalMenuAction),
+    AcceptTerminalSuggestion {
+        session: usize,
+        tab: Uuid,
+        suggestion: terminal::Suggestion,
+    },
     OpenTerminalSearch(usize),
     ChangeTerminalSearch(usize, SearchChange),
     SubmitTerminalSearch(usize),
@@ -486,6 +494,7 @@ impl Workspace {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle_message(message);
+        self.refresh_terminal_completion();
         if self.file_path_input.is_some()
             && (self.terminal_focused || self.editable_file_path().is_none())
         {
@@ -557,6 +566,7 @@ impl Workspace {
                     if self.remote_editor_blocks_window_close() {
                         return Task::none();
                     }
+                    self.close_command_history();
                     if let Err(error) = self.save_group_expansion() {
                         eprintln!("Could not save collapsed groups: {error}");
                     }
@@ -573,6 +583,7 @@ impl Workspace {
                 return window::oldest().and_then(move |id| action.perform(id));
             }
             Message::ToggleAppearance => self.toggle_appearance(),
+            Message::CommandHistory(action) => return self.manage_command_history(action),
             #[cfg(windows)]
             Message::CheckUpdate => {
                 if !self.update_dialog.as_ref().is_some_and(update::State::busy) {
@@ -968,6 +979,11 @@ impl Workspace {
             }
             Message::CloseTerminalMenu => self.terminal_menu = None,
             Message::RunTerminalMenuAction(action) => return self.run_terminal_menu_action(action),
+            Message::AcceptTerminalSuggestion {
+                session,
+                tab,
+                suggestion,
+            } => self.accept_terminal_suggestion(session, tab, &suggestion),
             Message::OpenTerminalSearch(id) => {
                 return self.open_terminal_search(id).unwrap_or_else(Task::none);
             }
@@ -1011,6 +1027,7 @@ impl Workspace {
                 {
                     screen.select(revision, point, extend);
                     if !extend {
+                        self.dismiss_terminal_completion();
                         self.terminal_focused = true;
                         return operation::focus(TERMINAL_FOCUS);
                     }
@@ -1073,8 +1090,17 @@ impl Workspace {
             Message::KeyReleased {
                 physical_key,
                 modifiers,
-            } => self.release_terminal_key(physical_key, modifiers),
-            Message::ReleaseTerminalKeys => self.release_all_terminal_keys(),
+            } => {
+                if self.completion_enter == Some(physical_key) {
+                    self.completion_enter = None;
+                }
+                self.release_terminal_key(physical_key, modifiers);
+            }
+            Message::ReleaseTerminalKeys => {
+                self.dismiss_terminal_completion();
+                self.completion_enter = None;
+                self.release_all_terminal_keys();
+            }
             Message::ModifiersChanged(modifiers) => self.keyboard_modifiers = modifiers,
             Message::PasteTerminal {
                 session,
@@ -1104,6 +1130,7 @@ impl Workspace {
     }
 
     fn focus_terminal(&mut self) -> Task<Message> {
+        self.dismiss_terminal_completion();
         self.file_path_input = None;
         self.terminal_focused = self.active.is_some();
         operation::focus(TERMINAL_FOCUS)
@@ -1154,6 +1181,12 @@ impl Workspace {
     }
 
     fn key_pressed(&mut self, input: &KeyInput) -> Task<Message> {
+        if self.completion_enter == Some(input.physical_key) {
+            if input.event == KeyEvent::Repeat {
+                return Task::none();
+            }
+            self.completion_enter = None;
+        }
         let key = input.key.as_ref();
         let modifiers = input.modifiers;
         let text = input.text.as_deref();
@@ -1171,6 +1204,13 @@ impl Workspace {
         if let Some(state) = &self.update_dialog {
             return if key == Key::Named(Named::Escape) && modifiers.is_empty() && !state.busy() {
                 Task::done(Message::CloseUpdate)
+            } else {
+                Task::none()
+            };
+        }
+        if self.command_history_dialog.is_some() {
+            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
+                Task::done(Message::CommandHistory(CommandHistoryAction::Cancel))
             } else {
                 Task::none()
             };
@@ -1329,6 +1369,46 @@ impl Workspace {
                 Task::none()
             };
         };
+        if modifiers.is_empty()
+            && let Some(completion) = self
+                .terminal_completion
+                .as_mut()
+                .filter(|menu| !menu.dismissed)
+        {
+            match key {
+                Key::Named(Named::Escape) => {
+                    self.dismiss_terminal_completion();
+                    return Task::none();
+                }
+                Key::Named(Named::ArrowDown) => {
+                    let index = completion
+                        .selected
+                        .map_or(0, |index| (index + 1) % completion.suggestions.len());
+                    completion.selected = Some(index);
+                    return view::reveal_terminal_completion(completion.scroll_id(), index);
+                }
+                Key::Named(Named::ArrowUp) => {
+                    let index = completion
+                        .selected
+                        .and_then(|index| index.checked_sub(1))
+                        .unwrap_or(completion.suggestions.len() - 1);
+                    completion.selected = Some(index);
+                    return view::reveal_terminal_completion(completion.scroll_id(), index);
+                }
+                Key::Named(Named::Enter) => {
+                    if let Some(index) = completion.selected {
+                        if input.event == KeyEvent::Press {
+                            let (session, tab) = (completion.session, completion.tab);
+                            let suggestion = completion.suggestions[index].clone();
+                            self.completion_enter = Some(input.physical_key);
+                            self.accept_terminal_suggestion(session, tab, &suggestion);
+                        }
+                        return Task::none();
+                    }
+                }
+                _ => {}
+            }
+        }
         let continuation_shortcut =
             key == Key::Named(Named::Enter) && modifiers == keyboard::Modifiers::SHIFT;
         if continuation_shortcut && let Some(task) = self.start_terminal_continuation(id) {

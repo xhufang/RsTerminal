@@ -1,0 +1,354 @@
+use std::borrow::Cow;
+
+use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, overlay, renderer, widget};
+use iced::widget::{Column, Id, button, container, keyed, responsive, scrollable, text};
+use iced::{
+    Element, Event, Length, Point, Rectangle, Renderer, Size, Task, Theme, Vector, border, mouse,
+};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::Message;
+use crate::model::TerminalCompletion;
+use crate::style::{
+    Colors, TERMINAL_FONT, TERMINAL_FONT_SIZE, quiet, scroll_thumb, selected, surface,
+};
+use crate::terminal::{CELL_HEIGHT, CELL_WIDTH};
+
+const ROW_HEIGHT: f32 = 24.0;
+
+pub(super) fn anchor<'a>(
+    completion: &'a TerminalCompletion,
+    position: (usize, usize),
+    colors: &'static Colors,
+) -> Element<'a, Message> {
+    let widest = completion
+        .suggestions
+        .iter()
+        .map(|suggestion| suggestion.command().width())
+        .max()
+        .unwrap_or_default();
+    let content = responsive(move |space| panel(completion, colors, widest, space))
+        .width(Length::Shrink)
+        .height(Length::Shrink);
+    Element::new(Anchor {
+        position,
+        content: content.into(),
+    })
+}
+
+struct Anchor<'a> {
+    position: (usize, usize),
+    content: Element<'a, Message>,
+}
+
+impl Widget<Message, Theme, Renderer> for Anchor<'_> {
+    fn children(&self) -> Vec<widget::Tree> {
+        vec![widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _: &mut widget::Tree,
+        _: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(Length::Fill, Length::Fill, Size::ZERO))
+    }
+
+    fn draw(
+        &self,
+        _: &widget::Tree,
+        _: &mut Renderer,
+        _: &Theme,
+        _: &renderer::Style,
+        _: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+    }
+
+    fn overlay<'a>(
+        &'a mut self,
+        tree: &'a mut widget::Tree,
+        layout: Layout<'a>,
+        _: &Renderer,
+        _: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
+        let bounds = layout.bounds();
+        let (row, column) = self.position;
+        let offset = Vector::new(
+            (column as f32 * CELL_WIDTH).min(bounds.width),
+            ((row + 1) as f32 * CELL_HEIGHT).min(bounds.height),
+        );
+        Some(overlay::Element::new(Box::new(Popup {
+            anchor: layout.position() + translation + offset,
+            grid_width: bounds.width,
+            content: self.content.as_widget_mut(),
+            tree: &mut tree.children[0],
+        })))
+    }
+}
+
+struct Popup<'a> {
+    anchor: Point,
+    grid_width: f32,
+    content: &'a mut dyn Widget<Message, Theme, Renderer>,
+    tree: &'a mut widget::Tree,
+}
+
+impl overlay::Overlay<Message, Theme, Renderer> for Popup<'_> {
+    fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
+        let top = self.anchor.y.clamp(0.0, bounds.height);
+        let space = Size::new(self.grid_width.min(bounds.width), bounds.height - top);
+        let node =
+            self.content
+                .layout(self.tree, renderer, &layout::Limits::new(Size::ZERO, space));
+        let left = self
+            .anchor
+            .x
+            .clamp(0.0, (bounds.width - node.size().width).max(0.0));
+        node.move_to(Point::new(left, top))
+    }
+
+    fn draw(
+        &self,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) {
+        self.content.draw(
+            self.tree,
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            &layout.bounds(),
+        );
+    }
+
+    fn operate(
+        &mut self,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        self.content.operate(self.tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let bounds = layout.bounds();
+        self.content.update(
+            self.tree, event, layout, cursor, renderer, clipboard, shell, &bounds,
+        );
+        // Keep clicks and wheel events at the edge of the list away from panels underneath.
+        if cursor.is_over(bounds)
+            && matches!(
+                event,
+                Event::Mouse(
+                    mouse::Event::WheelScrolled { .. }
+                        | mouse::Event::ButtonPressed(_)
+                        | mouse::Event::ButtonReleased(_)
+                )
+            )
+        {
+            shell.capture_event();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let bounds = layout.bounds();
+        if cursor.is_over(bounds) {
+            self.content
+                .mouse_interaction(self.tree, layout, cursor, &bounds, renderer)
+                .max(mouse::Interaction::Idle)
+        } else {
+            mouse::Interaction::None
+        }
+    }
+}
+
+fn panel<'a>(
+    completion: &'a TerminalCompletion,
+    colors: &'static Colors,
+    widest: usize,
+    space: Size,
+) -> Element<'a, Message> {
+    const VISIBLE_ROWS: usize = 6;
+    const INSET: f32 = 3.0;
+    const ROW_PADDING: f32 = 7.0;
+    const SCROLLBAR_WIDTH: f32 = 6.0;
+    const SCROLLBAR_SPACING: f32 = 3.0;
+
+    let total = completion.suggestions.len();
+    let rows_that_fit = ((space.height - 2.0 * INSET) / ROW_HEIGHT).floor().max(1.0) as usize;
+    let count = total.min(VISIBLE_ROWS).min(rows_that_fit);
+    let height = (count as f32 * ROW_HEIGHT + 2.0 * INSET).min(space.height);
+    let scrolls = total as f32 * ROW_HEIGHT + 2.0 * INSET > height;
+    let mut text_margin = 2.0 * (INSET + ROW_PADDING + 1.0);
+    if scrolls {
+        text_margin += SCROLLBAR_WIDTH + SCROLLBAR_SPACING;
+    }
+    let width = space
+        .width
+        .min((widest as f32 * CELL_WIDTH + text_margin).ceil().max(360.0));
+    let label_columns = ((width - text_margin) / CELL_WIDTH).max(0.0) as usize;
+
+    let mut commands = Column::new();
+    for (index, suggestion) in completion.suggestions.iter().enumerate() {
+        let label = container(
+            text(completion_label(suggestion.command(), label_columns))
+                .font(TERMINAL_FONT)
+                .size(TERMINAL_FONT_SIZE)
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .clip(true);
+        commands = commands.push(
+            button(label)
+                .width(Length::Fill)
+                .height(ROW_HEIGHT)
+                .padding([2.0, ROW_PADDING])
+                .style(if completion.selected == Some(index) {
+                    selected
+                } else {
+                    quiet
+                })
+                .on_press(Message::AcceptTerminalSuggestion {
+                    session: completion.session,
+                    tab: completion.tab,
+                    suggestion: suggestion.clone(),
+                }),
+        );
+    }
+    let commands: Element<'_, Message> = if scrolls {
+        let scrollbar = scrollable::Scrollbar::new()
+            .width(SCROLLBAR_WIDTH)
+            .scroller_width(SCROLLBAR_WIDTH)
+            .spacing(SCROLLBAR_SPACING);
+        let list = scrollable(commands)
+            .id(completion.scroll_id())
+            .height(Length::Fill)
+            .direction(scrollable::Direction::Vertical(scrollbar))
+            .style(scroll_thumb);
+        keyed::Column::new().push(completion.id, list).into()
+    } else {
+        commands.into()
+    };
+    container(commands)
+        .width(width)
+        .height(height)
+        .padding(INSET)
+        .clip(true)
+        .style(move |_| container::Style {
+            border: border::rounded(5).width(1).color(colors.rule),
+            ..surface(colors.panel)
+        })
+        .into()
+}
+
+pub(crate) fn reveal_terminal_completion(id: Id, index: usize) -> Task<Message> {
+    use widget::{
+        Operation,
+        operation::scrollable::{AbsoluteOffset, Scrollable},
+    };
+
+    struct RevealRow {
+        id: Id,
+        top: f32,
+    }
+
+    impl Operation<Message> for RevealRow {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            operate(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            bounds: Rectangle,
+            content_bounds: Rectangle,
+            translation: Vector,
+            state: &mut dyn Scrollable,
+        ) {
+            if id != Some(&self.id) {
+                return;
+            }
+            let bottom = self.top + ROW_HEIGHT;
+            let offset = if self.top < translation.y {
+                self.top
+            } else if bottom > translation.y + bounds.height {
+                bottom - bounds.height
+            } else {
+                return;
+            };
+            state.scroll_to(AbsoluteOffset {
+                x: None,
+                y: Some(offset.min((content_bounds.height - bounds.height).max(0.0))),
+            });
+        }
+    }
+
+    widget::operate(RevealRow {
+        id,
+        top: index as f32 * ROW_HEIGHT,
+    })
+}
+
+fn completion_label(command: &str, columns: usize) -> Cow<'_, str> {
+    if command.width() <= columns {
+        return Cow::Borrowed(command);
+    }
+    if columns == 0 {
+        return Cow::Borrowed("");
+    }
+    let mut tail_columns = columns - 1; // Reserve a cell for the ellipsis.
+    let prefix = command
+        .split_once(' ')
+        .map(|(verb, _)| verb)
+        .filter(|verb| !verb.is_empty() && verb.width() + 1 < tail_columns);
+    if let Some(verb) = prefix {
+        tail_columns -= verb.width() + 1;
+    }
+
+    let mut tail_start = command.len();
+    for (index, character) in command.char_indices().rev() {
+        let width = character.width().unwrap_or_default();
+        if width > tail_columns {
+            break;
+        }
+        tail_columns -= width;
+        if width != 0 {
+            tail_start = index;
+        }
+    }
+    let tail = &command[tail_start..];
+    Cow::Owned(match prefix {
+        Some(verb) => format!("{verb} …{tail}"),
+        None => format!("…{tail}"),
+    })
+}

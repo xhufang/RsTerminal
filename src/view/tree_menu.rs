@@ -143,10 +143,17 @@ pub(super) fn terminal_menu(
             menu.can_find,
         ),
     ];
+    let history = menu.can_show_history.then_some((
+        Icon::Terminal,
+        "Command History",
+        TerminalMenuAction::History,
+        true,
+    ));
     context_menu(
         menu.position,
         actions
             .into_iter()
+            .chain(history)
             .map(|(icon, label, action, enabled)| MenuItem {
                 icon,
                 label,

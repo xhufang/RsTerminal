@@ -21,7 +21,7 @@ use crate::files::{
 };
 use crate::model::Password;
 use crate::storage::{self, Auth, authority};
-use crate::terminal::{Input, Size, Terminal};
+use crate::terminal::{CommandHistory, Input, Size, Terminal};
 
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(12);
 const TRUST_TIMEOUT: Duration = Duration::from_secs(90);
@@ -41,6 +41,8 @@ pub(crate) enum Event {
     TransportClosed(Uuid, Result<(), String>),
     Ready(Uuid),
     Redraw(Uuid),
+    CommandHistoryChanged(Uuid),
+    CommandHistoryCleanupDone,
     PasteSetupTimedOut(Uuid, Uuid),
     Directory(Uuid, Uuid, Result<Arc<Listing>, String>),
     DirectoryCreated(Uuid, Uuid, Result<(), String>),
@@ -137,6 +139,7 @@ impl Runtime {
         root: PathBuf,
         events: Events,
         size: Size,
+        commands: CommandHistory,
     ) -> Result<Tab, String> {
         self.transports
             .retain(|transport| transport.strong_count() > 0);
@@ -171,7 +174,7 @@ impl Runtime {
             self.transports.push(Arc::downgrade(&transport));
             transport
         });
-        transport.open_tab(size)
+        transport.open_tab(size, commands)
     }
 }
 
@@ -365,9 +368,9 @@ struct Open {
 }
 
 impl Transport {
-    fn open_tab(self: Arc<Self>, size: Size) -> Result<Tab, String> {
+    fn open_tab(self: Arc<Self>, size: Size, commands: CommandHistory) -> Result<Tab, String> {
         let id = Uuid::new_v4();
-        let screen = Arc::new(Terminal::new(size));
+        let screen = Arc::new(Terminal::new(size, Some(commands)));
         let (input, received) = mpsc::channel(16);
         let (size, resized) = watch::channel(size);
         let (cancel, cancelled) = oneshot::channel();

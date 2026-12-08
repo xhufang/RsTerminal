@@ -102,6 +102,7 @@ impl Workspace {
 
     pub fn can_manage_tree(&self) -> bool {
         self.store.is_some()
+            && self.command_history_dialog.is_none()
             && self.editor.is_none()
             && self.group_draft.is_none()
             && self.directory_draft.is_none()
@@ -346,6 +347,12 @@ impl Workspace {
             .filter_map(|(session, _)| session.connection.credential_id)
             .filter(|id| !still_used.contains(id))
             .collect();
+        let removed_profiles: Vec<_> = self
+            .profiles
+            .iter()
+            .zip(&removal.profiles)
+            .filter_map(|(profile, &removed)| removed.then_some(profile.connection.id))
+            .collect();
 
         self.write_config(config)?;
         let closing: Vec<_> = self
@@ -382,6 +389,16 @@ impl Workspace {
         }
         for id in obsolete_credentials {
             credentials::delete(id);
+        }
+        if !removed_profiles.is_empty()
+            && let Some(history) = self.command_history_store()
+        {
+            self.command_history_cleanup_error = history
+                .remove_profiles(removed_profiles)
+                .err()
+                .map(|error| {
+                    format!("Could not remove command history for deleted connections. {error}")
+                });
         }
         Ok(())
     }
