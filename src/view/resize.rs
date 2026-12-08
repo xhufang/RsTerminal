@@ -3,11 +3,12 @@ use iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, renderer,
     widget::{Tree, tree},
 };
-use iced::{Event, Length, Point, Rectangle, Renderer, Size, Theme, mouse, window};
+use iced::widget::{column, container, opaque, pin, responsive, row, space, stack};
+use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, mouse, window};
 
 use crate::Message;
-use crate::model::{FileAction, RemoteEditorAction};
-use crate::style::Colors;
+use crate::model::FileAction;
+use crate::style::{Colors, surface};
 
 const RESIZE_EDGE_HEIGHT: u32 = 6;
 pub(super) const COLUMN_GAP: f32 = 10.0;
@@ -16,10 +17,12 @@ pub(super) const COLUMN_GAP: f32 = 10.0;
 pub(super) enum ResizeTarget {
     Height(f32),
     Sidebar(f32),
-    Editor {
-        edge: EditorEdge,
+    Dialog {
+        edge: DialogEdge,
         bounds: Rectangle,
         area: Rectangle,
+        minimum: Size,
+        on_resize: fn(Rectangle) -> Message,
     },
     Column {
         index: usize,
@@ -29,14 +32,14 @@ pub(super) enum ResizeTarget {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum EditorEdge {
+pub(super) enum DialogEdge {
     Top,
     Bottom,
     Left,
     Right,
 }
 
-impl EditorEdge {
+impl DialogEdge {
     fn vertical_drag(self) -> bool {
         matches!(self, Self::Top | Self::Bottom)
     }
@@ -50,13 +53,19 @@ impl EditorEdge {
         }
     }
 
-    fn resize(self, mut bounds: Rectangle, area: Rectangle, boundary: f32) -> Rectangle {
+    fn resize(
+        self,
+        mut bounds: Rectangle,
+        area: Rectangle,
+        minimum: Size,
+        boundary: f32,
+    ) -> Rectangle {
         let right = bounds.x + bounds.width;
         let bottom = bounds.y + bounds.height;
         let area_right = area.x + area.width;
         let area_bottom = area.y + area.height;
-        let min_width = area.width.min(340.0);
-        let min_height = area.height.min(250.0);
+        let min_width = area.width.min(minimum.width);
+        let min_height = area.height.min(minimum.height);
 
         match self {
             Self::Top => {
@@ -82,12 +91,89 @@ impl EditorEdge {
     }
 }
 
+pub(super) fn dialog<'a>(
+    previous_bounds: Option<Rectangle>,
+    default_size: Size,
+    minimum: Size,
+    colors: &'static Colors,
+    on_resize: fn(Rectangle) -> Message,
+    panel: impl Fn(Size) -> Element<'a, Message> + 'a,
+) -> Element<'a, Message> {
+    opaque(responsive(move |viewport| {
+        let inset = Point::new(
+            12.0_f32.min(viewport.width / 2.0),
+            12.0_f32.min(viewport.height / 2.0),
+        );
+        let area = Rectangle::new(
+            inset,
+            Size::new(
+                viewport.width - inset.x * 2.0,
+                viewport.height - inset.y * 2.0,
+            ),
+        );
+        let preferred = previous_bounds.map_or(default_size, |bounds| bounds.size());
+        let size = Size::new(
+            preferred.width.min(area.width),
+            preferred.height.min(area.height),
+        );
+        let origin = previous_bounds.map_or(
+            Point::new(
+                (viewport.width - size.width) / 2.0,
+                (viewport.height - size.height) / 2.0,
+            ),
+            |bounds| bounds.position(),
+        );
+        let bounds = Rectangle::new(
+            Point::new(
+                origin.x.clamp(area.x, area.x + (area.width - size.width)),
+                origin.y.clamp(area.y, area.y + (area.height - size.height)),
+            ),
+            size,
+        );
+        let edge = |edge| {
+            Element::new(ResizeEdge {
+                target: ResizeTarget::Dialog {
+                    edge,
+                    bounds,
+                    area,
+                    minimum,
+                    on_resize,
+                },
+                colors,
+            })
+        };
+        let edges = column![
+            edge(DialogEdge::Top),
+            row![
+                edge(DialogEdge::Left),
+                space().width(Length::Fill),
+                edge(DialogEdge::Right),
+            ]
+            .height(Length::Fill),
+            edge(DialogEdge::Bottom),
+        ];
+        let dialog = stack![panel(size), edges];
+        container(pin(dialog).position(bounds.position()))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|theme| {
+                let alpha = if matches!(theme, Theme::Dark) {
+                    0.52
+                } else {
+                    0.28
+                };
+                surface(Color::BLACK.scale_alpha(alpha))
+            })
+            .into()
+    }))
+}
+
 impl ResizeTarget {
     fn coordinate(self, point: Point) -> f32 {
         match self {
             Self::Height(_) => -point.y,
-            Self::Editor { edge, .. } if edge.vertical_drag() => point.y,
-            Self::Sidebar(_) | Self::Column { .. } | Self::Editor { .. } => point.x,
+            Self::Dialog { edge, .. } if edge.vertical_drag() => point.y,
+            Self::Sidebar(_) | Self::Column { .. } | Self::Dialog { .. } => point.x,
         }
     }
 
@@ -95,7 +181,7 @@ impl ResizeTarget {
         match self {
             Self::Height(height) => height,
             Self::Sidebar(width) | Self::Column { width, .. } => width,
-            Self::Editor { edge, bounds, .. } => edge.boundary(bounds),
+            Self::Dialog { edge, bounds, .. } => edge.boundary(bounds),
         }
     }
 
@@ -103,9 +189,13 @@ impl ResizeTarget {
         match self {
             Self::Height(_) => Message::Files(FileAction::Resize(value)),
             Self::Sidebar(_) => Message::ResizeSidebar(value),
-            Self::Editor { edge, bounds, area } => {
-                Message::RemoteEditor(RemoteEditorAction::Resize(edge.resize(bounds, area, value)))
-            }
+            Self::Dialog {
+                edge,
+                bounds,
+                area,
+                minimum,
+                on_resize,
+            } => on_resize(edge.resize(bounds, area, minimum, value)),
             Self::Column {
                 index, available, ..
             } => Message::Files(FileAction::ResizeColumn {
@@ -140,10 +230,10 @@ impl Widget<Message, Theme, Renderer> for ResizeEdge {
         match self.target {
             ResizeTarget::Height(_) => Size::new(Length::Fill, RESIZE_EDGE_HEIGHT.into()),
             ResizeTarget::Sidebar(_) => Size::new(Length::Fixed(8.0), Length::Fill),
-            ResizeTarget::Editor { edge, .. } if edge.vertical_drag() => {
+            ResizeTarget::Dialog { edge, .. } if edge.vertical_drag() => {
                 Size::new(Length::Fill, RESIZE_EDGE_HEIGHT.into())
             }
-            ResizeTarget::Editor { .. } => Size::new(RESIZE_EDGE_HEIGHT.into(), Length::Fill),
+            ResizeTarget::Dialog { .. } => Size::new(RESIZE_EDGE_HEIGHT.into(), Length::Fill),
             ResizeTarget::Column { .. } => Size::new(COLUMN_GAP.into(), Length::Fill),
         }
     }
@@ -212,10 +302,10 @@ impl Widget<Message, Theme, Renderer> for ResizeEdge {
         {
             match self.target {
                 ResizeTarget::Height(_) => mouse::Interaction::ResizingVertically,
-                ResizeTarget::Editor { edge, .. } if edge.vertical_drag() => {
+                ResizeTarget::Dialog { edge, .. } if edge.vertical_drag() => {
                     mouse::Interaction::ResizingVertically
                 }
-                ResizeTarget::Editor { .. } => mouse::Interaction::ResizingHorizontally,
+                ResizeTarget::Dialog { .. } => mouse::Interaction::ResizingHorizontally,
                 ResizeTarget::Sidebar(_) | ResizeTarget::Column { .. } => {
                     mouse::Interaction::ResizingHorizontally
                 }
@@ -244,7 +334,7 @@ impl Widget<Message, Theme, Renderer> for ResizeEdge {
         };
         let bounds = layout.bounds();
         let line = match self.target {
-            ResizeTarget::Editor { .. } => return,
+            ResizeTarget::Dialog { .. } => return,
             ResizeTarget::Height(_) => Rectangle {
                 height: 1.0,
                 ..bounds

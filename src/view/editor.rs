@@ -1,7 +1,7 @@
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::{
-    Column, Row, button, checkbox, column, container, opaque, pick_list, progress_bar, row,
-    scrollable, space, text, text_editor, text_input,
+    Column, Container, Row, button, checkbox, column, container, opaque, pick_list, progress_bar,
+    row, scrollable, space, text, text_editor, text_input,
 };
 use iced::{Alignment, Color, Element, Length, Theme, alignment, border};
 
@@ -942,25 +942,7 @@ pub(super) fn dialog_panel<'a>(
     cancel: impl Into<Option<Message>>,
     palette: &'static Colors,
 ) -> Element<'a, Message> {
-    let cancel = cancel.into();
-    let close_color = palette
-        .secondary
-        .scale_alpha(if cancel.is_some() { 1.0 } else { 0.45 });
-    let header = row![
-        interface_text(title).color(palette.ink).width(Length::Fill),
-        button(Icon::Close.draw(close_color))
-            .padding(6)
-            .style(quiet)
-            .on_press_maybe(cancel),
-    ]
-    .align_y(Alignment::Center);
-    let panel = container(column![header].push(content).spacing(12))
-        .width(width)
-        .padding(20)
-        .style(|theme| container::Style {
-            border: border::rounded(10).width(1).color(colors(theme).rule),
-            ..surface(colors(theme).panel)
-        });
+    let panel = dialog_card(title, content, cancel.into(), palette).width(width);
     opaque(
         container(panel)
             .padding(12)
@@ -975,6 +957,31 @@ pub(super) fn dialog_panel<'a>(
                 surface(Color::BLACK.scale_alpha(opacity))
             }),
     )
+}
+
+pub(super) fn dialog_card<'a>(
+    title: &'static str,
+    content: impl Into<Element<'a, Message>>,
+    cancel: Option<Message>,
+    palette: &'static Colors,
+) -> Container<'a, Message> {
+    let close_color = palette
+        .secondary
+        .scale_alpha(if cancel.is_some() { 1.0 } else { 0.45 });
+    let header = row![
+        interface_text(title).color(palette.ink).width(Length::Fill),
+        button(Icon::Close.draw(close_color))
+            .padding(6)
+            .style(quiet)
+            .on_press_maybe(cancel),
+    ]
+    .align_y(Alignment::Center);
+    container(column![header].push(content).spacing(12))
+        .padding(20)
+        .style(|theme| container::Style {
+            border: border::rounded(10).width(1).color(colors(theme).rule),
+            ..surface(colors(theme).panel)
+        })
 }
 
 pub(super) fn dialog_actions<'a>(

@@ -141,7 +141,7 @@ fn title_bar(
         Appearance::Dark => (Icon::Sun, "Switch to light theme"),
     };
     let history = control(
-        Icon::Trash,
+        Icon::History,
         if can_manage_history {
             colors.tool
         } else {

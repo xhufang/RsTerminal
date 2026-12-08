@@ -1,14 +1,10 @@
 use std::ops::Range;
 
 use iced::advanced::text::highlighter::{Format, Highlighter};
-use iced::widget::{
-    button, checkbox, column, container, opaque, pin, responsive, row, space, stack, text,
-    text_editor,
-};
-use iced::{Alignment, Color, Element, Length, Point, Rectangle, Size, Theme, border};
+use iced::widget::{button, checkbox, column, container, row, space, text, text_editor};
+use iced::{Alignment, Color, Element, Length, Size, border};
 
-use super::resize::{EditorEdge, ResizeEdge, ResizeTarget};
-use super::{control, editor};
+use super::{control, editor, resize};
 use crate::editor_caret::with_selection_caret;
 use crate::icons::Icon;
 use crate::model::{EditorConfirmation, RemoteEditor, RemoteEditorAction};
@@ -22,69 +18,14 @@ pub(super) fn dialog<'a>(
     connected: bool,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
-    opaque(responsive(move |viewport| {
-        let inset = Point::new(
-            12.0_f32.min(viewport.width / 2.0),
-            12.0_f32.min(viewport.height / 2.0),
-        );
-        let area = Rectangle::new(
-            inset,
-            Size::new(
-                viewport.width - inset.x * 2.0,
-                viewport.height - inset.y * 2.0,
-            ),
-        );
-        let preferred = file
-            .bounds
-            .map_or(Size::new(800.0, 550.0), |bounds| bounds.size());
-        let size = Size::new(
-            preferred.width.min(area.width),
-            preferred.height.min(area.height),
-        );
-        let origin = file.bounds.map_or(
-            Point::new(
-                (viewport.width - size.width) / 2.0,
-                (viewport.height - size.height) / 2.0,
-            ),
-            |bounds| bounds.position(),
-        );
-        let bounds = Rectangle::new(
-            Point::new(
-                origin.x.clamp(area.x, area.x + (area.width - size.width)),
-                origin.y.clamp(area.y, area.y + (area.height - size.height)),
-            ),
-            size,
-        );
-        let edge = |edge| {
-            Element::new(ResizeEdge {
-                target: ResizeTarget::Editor { edge, bounds, area },
-                colors,
-            })
-        };
-        let edges = column![
-            edge(EditorEdge::Top),
-            row![
-                edge(EditorEdge::Left),
-                space().width(Length::Fill),
-                edge(EditorEdge::Right),
-            ]
-            .height(Length::Fill),
-            edge(EditorEdge::Bottom),
-        ];
-        let dialog = stack![panel(file, connected, size, colors), edges];
-        container(pin(dialog).position(bounds.position()))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|theme| {
-                let alpha = if matches!(theme, Theme::Dark) {
-                    0.52
-                } else {
-                    0.28
-                };
-                surface(Color::BLACK.scale_alpha(alpha))
-            })
-            .into()
-    }))
+    resize::dialog(
+        file.bounds,
+        Size::new(800.0, 550.0),
+        Size::new(340.0, 250.0),
+        colors,
+        |bounds| Message::RemoteEditor(RemoteEditorAction::Resize(bounds)),
+        move |size| panel(file, connected, size, colors),
+    )
 }
 
 fn panel<'a>(

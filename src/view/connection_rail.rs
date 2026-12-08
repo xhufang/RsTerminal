@@ -152,7 +152,7 @@ pub(super) fn tree<'a>(
         let item = RailConnection::Ssh(connection);
         rows = rows.push(item.key(), item.icon(state));
     }
-    for (id, _, expanded) in connections.visible_groups(state) {
+    for (id, _, expanded) in connections.visible_groups(|id| state.groups[id].expanded) {
         let group = SidebarGroup::Saved(state.groups[id].id);
         rows = rows.push(
             RowKey::Group(group),
@@ -248,7 +248,7 @@ pub(super) fn popup<'a>(
     let name = match hover.group {
         SidebarGroup::Saved(group) => {
             let (root, _, _) = connections
-                .visible_groups(state)
+                .visible_groups(|id| state.groups[id].expanded)
                 .find(|&(id, _, _)| state.groups[id].id == group)?;
             let mut pending = vec![root];
             while let Some(id) = pending.pop() {
