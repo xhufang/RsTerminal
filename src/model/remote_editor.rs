@@ -8,10 +8,17 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::file_menu::FileTarget;
-use super::{FileCommand, SessionStatus, Workspace};
-use crate::editor_caret::{EditorContent, perform_editor_action};
+use super::{
+    FileCommand, SearchAction, SearchChange, SearchInput, SearchNavigation, SessionStatus,
+    Workspace,
+};
+use crate::editor_caret::{EditorContent, EditorHighlight, EditorScroll, perform_editor_action};
 use crate::files::{self, MAX_EDIT_BYTES, RemoteFile, RemoteFileOperation, RemoteFileResult};
-use crate::{Message, REMOTE_EDITOR_TEXT, TERMINAL_FOCUS, WindowAction};
+use crate::terminal::literal_regex;
+use crate::{
+    Message, REMOTE_EDITOR_SEARCH, REMOTE_EDITOR_SEARCH_POSITION, REMOTE_EDITOR_TEXT,
+    TERMINAL_FOCUS, WindowAction,
+};
 
 const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
 const MAX_UNDO_STEPS: usize = 32;
@@ -21,7 +28,11 @@ const EDIT_GROUP_INTERVAL: Duration = Duration::from_millis(500);
 #[derive(Debug, Clone)]
 pub(crate) enum RemoteEditorAction {
     Resize(Rectangle),
+    ToggleFullscreen,
     Text(text_editor::Action),
+    FocusText,
+    OpenSearch { use_selection: bool },
+    Search(SearchAction),
     Undo,
     Redo,
     Unlock,
@@ -47,15 +58,84 @@ pub(crate) struct RemoteEditor {
     session: usize,
     target: FileTarget,
     path: Vec<u8>,
-    pub path_label: String,
+    pub file_name: String,
     pub bounds: Option<Rectangle>,
+    pub fullscreen: bool,
     pub document: Option<RemoteDocument>,
+    pub search: Option<RemoteEditorSearch>,
+    pub search_case_sensitive: bool,
     pub editable: bool,
     pub confirmation: Option<EditorConfirmation>,
     pub error: Option<String>,
     pub reconnecting: bool,
     pending: Option<(Uuid, oneshot::Sender<()>)>,
     save_attempt: Option<SaveAttempt>,
+}
+
+#[derive(Default)]
+pub(crate) struct RemoteEditorSearch {
+    pub input: SearchInput,
+    pub matches: Vec<EditorHighlight>,
+    pub failed: bool,
+}
+
+impl RemoteEditorSearch {
+    fn refresh(&mut self, content: &EditorContent, case_sensitive: bool) {
+        self.matches.clear();
+        self.input.current = None;
+        self.failed = false;
+        if self.input.query.is_empty() {
+            return;
+        }
+        let Ok(regex) = literal_regex(&self.input.query, case_sensitive) else {
+            self.failed = true;
+            return;
+        };
+        for (line, text) in content.lines().enumerate() {
+            self.matches
+                .extend(
+                    regex
+                        .find_iter(text.text.as_bytes())
+                        .map(|found| EditorHighlight {
+                            line,
+                            start: found.start(),
+                            end: found.end(),
+                        }),
+                );
+        }
+        let cursor = content.cursor().position;
+        let index = self
+            .matches
+            .partition_point(|found| (found.line, found.end) <= (cursor.line, cursor.column));
+        if !self.matches.is_empty() {
+            self.input.current = Some(if index == self.matches.len() {
+                0
+            } else {
+                index
+            });
+        }
+    }
+
+    fn reveal(&self, document: &mut RemoteDocument) {
+        let Some(found) = self.input.current.and_then(|index| self.matches.get(index)) else {
+            return;
+        };
+        document.content.move_to(text_editor::Cursor {
+            position: text_editor::Position {
+                line: found.line,
+                column: found.end,
+            },
+            selection: Some(text_editor::Position {
+                line: found.line,
+                column: found.start,
+            }),
+        });
+        // Collapse the selection to its start so finding text leaves no editable selection.
+        document
+            .content
+            .perform(text_editor::Action::Move(text_editor::Motion::Left));
+        document.group = None;
+    }
 }
 
 struct SaveAttempt {
@@ -90,6 +170,83 @@ impl RemoteEditor {
             && (self.dirty() || self.has_unconfirmed_save())
             && !self.saving()
             && self.confirmation.is_none()
+    }
+
+    fn open_search(&mut self, use_selection: bool) -> Task<Message> {
+        let Some(document) = &mut self.document else {
+            return Task::none();
+        };
+        let search = self.search.get_or_insert_with(RemoteEditorSearch::default);
+        search.input.position_input = None;
+        if use_selection
+            && let Some(selected) = document.content.selection()
+            && let Some(line) = selected.lines().find(|line| !line.trim().is_empty())
+            && search.input.query != line
+        {
+            search.input.query = line.to_owned();
+            search.refresh(&document.content, self.search_case_sensitive);
+            search.reveal(document);
+        }
+        operation::focus(REMOTE_EDITOR_SEARCH).chain(operation::select_all(REMOTE_EDITOR_SEARCH))
+    }
+
+    fn search_action(&mut self, action: SearchAction, shift: bool) -> Task<Message> {
+        let (Some(search), Some(document)) = (&mut self.search, &mut self.document) else {
+            return Task::none();
+        };
+        match action {
+            SearchAction::Change(change) => {
+                search.input.position_input = None;
+                let refocus = match change {
+                    SearchChange::Query(query) => {
+                        search.input.query = query;
+                        false
+                    }
+                    SearchChange::ToggleCaseSensitivity => {
+                        self.search_case_sensitive = !self.search_case_sensitive;
+                        true
+                    }
+                };
+                search.refresh(&document.content, self.search_case_sensitive);
+                search.reveal(document);
+                if refocus {
+                    return operation::focus(REMOTE_EDITOR_SEARCH);
+                }
+            }
+            SearchAction::Submit | SearchAction::Navigate(_) => {
+                let navigation = match action {
+                    SearchAction::Navigate(navigation) => navigation,
+                    _ => SearchNavigation::from_submit(shift),
+                };
+                if let Some(index) = search.input.target(navigation, search.matches.len()) {
+                    search.input.current = Some(index);
+                    search.input.position_input = None;
+                    search.reveal(document);
+                    return operation::focus(REMOTE_EDITOR_SEARCH);
+                }
+            }
+            SearchAction::EditPosition => {
+                if !search.matches.is_empty() {
+                    search.input.edit_position();
+                    return operation::focus(REMOTE_EDITOR_SEARCH_POSITION)
+                        .chain(operation::select_all(REMOTE_EDITOR_SEARCH_POSITION));
+                }
+            }
+            SearchAction::ChangePosition(value) => {
+                if let Some(input) = &mut search.input.position_input {
+                    *input = value;
+                }
+            }
+            SearchAction::CancelPosition => {
+                search.input.position_input = None;
+                return operation::focus(REMOTE_EDITOR_SEARCH);
+            }
+            SearchAction::Close => {
+                self.search = None;
+                return operation::focus(REMOTE_EDITOR_TEXT);
+            }
+        }
+        Task::none()
     }
 
     fn read(&mut self, tab: &crate::ssh::Tab) {
@@ -150,6 +307,7 @@ struct EditGroup {
 
 pub(crate) struct RemoteDocument {
     pub content: EditorContent,
+    pub scroll: EditorScroll,
     original: RemoteFile,
     initial_text: String,
     size_bound: usize,
@@ -183,6 +341,7 @@ impl RemoteDocument {
         let text = content.text();
         Ok(Self {
             content,
+            scroll: EditorScroll::default(),
             original,
             size_bound: text.len(),
             initial_text: text,
@@ -347,14 +506,17 @@ impl Workspace {
             return;
         };
         let path = files::join(&target.parent, &target.items[0].name);
-        let path_label = files::path_label(&path);
+        let file_name = files::path_label(&target.items[0].name);
         let mut editor = RemoteEditor {
             session,
             target,
             path,
-            path_label,
+            file_name,
             bounds: None,
+            fullscreen: false,
             document: None,
+            search: None,
+            search_case_sensitive: false,
             editable: false,
             confirmation: None,
             error: None,
@@ -375,7 +537,9 @@ impl Workspace {
             return Task::none();
         };
         if let RemoteEditorAction::Resize(bounds) = action {
-            editor.bounds = Some(bounds);
+            if !editor.fullscreen {
+                editor.bounds = Some(bounds);
+            }
             return Task::none();
         }
         if let Some(confirmation) = editor.confirmation {
@@ -415,13 +579,39 @@ impl Workspace {
             }
         }
         match action {
+            RemoteEditorAction::ToggleFullscreen => {
+                editor.fullscreen = !editor.fullscreen;
+                if let Some(search) = &editor.search {
+                    return operation::focus(if search.input.position_input.is_some() {
+                        REMOTE_EDITOR_SEARCH_POSITION
+                    } else {
+                        REMOTE_EDITOR_SEARCH
+                    });
+                }
+                if editor.document.is_some() {
+                    return operation::focus(REMOTE_EDITOR_TEXT);
+                }
+            }
+            RemoteEditorAction::FocusText => return operation::focus(REMOTE_EDITOR_TEXT),
+            RemoteEditorAction::OpenSearch { use_selection } => {
+                return editor.open_search(use_selection);
+            }
+            RemoteEditorAction::Search(action) => {
+                return editor.search_action(action, self.keyboard_modifiers.shift());
+            }
             RemoteEditorAction::Text(action) => {
                 let can_edit = editor.editable && !editor.saving();
                 if let Some(document) = &mut editor.document {
                     if !action.is_edit() {
                         let _ = document.apply(action);
                     } else if can_edit {
-                        editor.error = document.apply(action).err().map(str::to_owned);
+                        let result = document.apply(action);
+                        if result.is_ok()
+                            && let Some(search) = &mut editor.search
+                        {
+                            search.refresh(&document.content, editor.search_case_sensitive);
+                        }
+                        editor.error = result.err().map(str::to_owned);
                     }
                 }
             }
@@ -433,6 +623,9 @@ impl Workspace {
                         document.undo();
                     } else {
                         document.redo();
+                    }
+                    if let Some(search) = &mut editor.search {
+                        search.refresh(&document.content, editor.search_case_sensitive);
                     }
                     editor.error = None;
                 }

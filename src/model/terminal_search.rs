@@ -5,34 +5,17 @@ use std::time::Duration;
 use iced::futures::channel::oneshot;
 use iced::{Task, widget::operation};
 
-use super::{Session, Workspace};
+use super::{SearchAction, SearchChange, SearchInput, SearchNavigation, Session, Workspace};
 use crate::terminal::{SearchResult, SearchUpdate};
 use crate::{Message, TERMINAL_FOCUS, TERMINAL_SEARCH, TERMINAL_SEARCH_POSITION};
 
 #[derive(Default)]
 pub(crate) struct TerminalSearch {
-    pub query: String,
+    pub input: SearchInput,
     pub result: Option<SearchResult>,
-    pub current: Option<usize>,
-    pub position_input: Option<String>,
     pub failed: bool,
     revision: u64,
     pending: Option<SearchJob>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum SearchChange {
-    Query(String),
-    ToggleCaseSensitivity,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum SearchNavigation {
-    First,
-    Previous,
-    Next,
-    Last,
-    GoToNumber,
 }
 
 struct SearchJob(Arc<AtomicBool>);
@@ -54,19 +37,13 @@ impl TerminalSearch {
             .map_or(0, |result| result.matches().len())
     }
 
-    pub fn entered_position(&self) -> Option<usize> {
-        self.position_input
-            .as_ref()?
-            .trim()
-            .parse::<usize>()
-            .ok()?
-            .checked_sub(1)
-    }
-
     fn prune(&mut self, first: i64) {
         if let Some(result) = &mut self.result {
             let expired = result.prune_before(first);
-            self.current = self.current.and_then(|index| index.checked_sub(expired));
+            self.input.current = self
+                .input
+                .current
+                .and_then(|index| index.checked_sub(expired));
         }
     }
 }
@@ -87,14 +64,14 @@ impl Session {
         let (Some(search), Some(screen)) = (&mut self.search, &self.screen) else {
             return Task::none();
         };
-        if search.query.is_empty() || search.pending.is_some() {
+        if search.input.query.is_empty() || search.pending.is_some() {
             return Task::none();
         }
         let canceled = Arc::new(AtomicBool::new(false));
         search.pending = Some(SearchJob(canceled.clone()));
 
         let screen = screen.clone();
-        let query = search.query.clone();
+        let query = search.input.query.clone();
         let case_sensitive = self.search_case_sensitive;
         let revision = search.revision;
         let refresh_from = search.result.as_ref().map(|result| result.refresh_from);
@@ -128,6 +105,26 @@ impl Session {
 }
 
 impl Workspace {
+    pub fn terminal_search_action(&mut self, id: usize, action: SearchAction) -> Task<Message> {
+        match action {
+            SearchAction::Change(change) => self.change_terminal_search(id, change),
+            SearchAction::Submit => self.navigate_terminal_search(
+                id,
+                SearchNavigation::from_submit(self.keyboard_modifiers.shift()),
+            ),
+            SearchAction::Navigate(navigation) => self.navigate_terminal_search(id, navigation),
+            SearchAction::EditPosition => self.edit_terminal_search_position(id),
+            SearchAction::ChangePosition(value) => {
+                self.change_terminal_search_position(id, value);
+                Task::none()
+            }
+            SearchAction::CancelPosition => self
+                .cancel_terminal_search_position(id)
+                .unwrap_or_else(Task::none),
+            SearchAction::Close => self.close_terminal_search(id),
+        }
+    }
+
     pub fn open_terminal_search(&mut self, id: usize) -> Option<Task<Message>> {
         if !self.terminal_available(id) {
             return None;
@@ -136,14 +133,14 @@ impl Workspace {
         let screen = session.screen.as_ref()?;
         let revision = screen.search_bounds()?.revision;
         let search = session.search.get_or_insert_with(TerminalSearch::default);
-        search.position_input = None;
+        search.input.position_input = None;
         if self.terminal_focused
             && let Some(selected) = screen.selected_text()
             && let Some(line) = selected.lines().find(|line| !line.trim().is_empty())
-            && search.query != line
+            && search.input.query != line
         {
-            search.query = line.to_owned();
-            search.current = None;
+            search.input.query = line.to_owned();
+            search.input.current = None;
         }
         self.terminal_focused = false;
         Some(Task::batch([
@@ -169,12 +166,12 @@ impl Workspace {
         let Some(search) = &mut session.search else {
             return Task::none();
         };
-        search.current = None;
-        search.position_input = None;
+        search.input.current = None;
+        search.input.position_input = None;
         self.terminal_focused = false;
         match change {
             SearchChange::Query(query) => {
-                search.query = query;
+                search.input.query = query;
                 session.start_search(id, bounds.revision)
             }
             SearchChange::ToggleCaseSensitivity => {
@@ -222,14 +219,16 @@ impl Workspace {
         let output_revision = update.result.output_revision;
         if let Some(result) = &mut search.result {
             let selected = search
+                .input
                 .current
                 .and_then(|index| result.matches().get(index))
                 .copied();
             result.replace_tail(update);
             result.prune_before(bounds.lines.start);
-            search.current = selected.and_then(|item| result.matches().binary_search(&item).ok());
+            search.input.current =
+                selected.and_then(|item| result.matches().binary_search(&item).ok());
         } else {
-            let previous = search.current.take();
+            let previous = search.input.current.take();
             let mut result = update.result;
             result.prune_before(bounds.lines.start);
             if let Some(last) = result.matches().len().checked_sub(1)
@@ -238,7 +237,7 @@ impl Workspace {
                     .map(|index| index.min(last))
                 && (!jump || screen.reveal_search_match(result.revision, result.matches()[index]))
             {
-                search.current = Some(index);
+                search.input.current = Some(index);
             }
             search.result = Some(result);
         }
@@ -256,7 +255,7 @@ impl Workspace {
                 .and_then(|session| session.search.as_mut())
             && search.match_count() > 0
         {
-            search.position_input = Some((search.current.unwrap_or(0) + 1).to_string());
+            search.input.edit_position();
             self.terminal_focused = false;
             return operation::focus(TERMINAL_SEARCH_POSITION)
                 .chain(operation::select_all(TERMINAL_SEARCH_POSITION));
@@ -270,7 +269,7 @@ impl Workspace {
                 .sessions
                 .get_mut(&id)
                 .and_then(|session| session.search.as_mut())
-            && let Some(input) = &mut search.position_input
+            && let Some(input) = &mut search.input.position_input
         {
             *input = value;
         }
@@ -278,7 +277,7 @@ impl Workspace {
 
     pub fn cancel_terminal_search_position(&mut self, id: usize) -> Option<Task<Message>> {
         let search = self.sessions.get_mut(&id)?.search.as_mut()?;
-        search.position_input.take()?;
+        search.input.position_input.take()?;
         self.terminal_focused = false;
         Some(operation::focus(TERMINAL_SEARCH))
     }
@@ -305,32 +304,11 @@ impl Workspace {
         }
         search.prune(bounds.lines.start);
         if let Some(result) = &search.result
-            && !result.matches().is_empty()
+            && let Some(index) = search.input.target(navigation, result.matches().len())
         {
-            let matches = result.matches();
-            let last = matches.len() - 1;
-            let index = match navigation {
-                SearchNavigation::First => 0,
-                SearchNavigation::Previous => search
-                    .current
-                    .and_then(|index| index.checked_sub(1))
-                    .unwrap_or(last),
-                SearchNavigation::Next => search
-                    .current
-                    .filter(|&index| index < last)
-                    .map_or(0, |index| index + 1),
-                SearchNavigation::Last => last,
-                SearchNavigation::GoToNumber => {
-                    let Some(index) = search.entered_position().filter(|&index| index <= last)
-                    else {
-                        return Task::none();
-                    };
-                    index
-                }
-            };
-            if screen.reveal_search_match(result.revision, matches[index]) {
-                search.current = Some(index);
-                if search.position_input.take().is_some() {
+            if screen.reveal_search_match(result.revision, result.matches()[index]) {
+                search.input.current = Some(index);
+                if search.input.position_input.take().is_some() {
                     self.terminal_focused = false;
                     return operation::focus(TERMINAL_SEARCH);
                 }

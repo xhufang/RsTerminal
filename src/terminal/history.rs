@@ -384,6 +384,10 @@ impl History {
                 .all(|cell| cell.c == ' ' && cell.zerowidth().is_none_or(|marks| marks.is_empty()))
     }
 
+    pub fn is_scrolled(&self) -> bool {
+        self.top.is_some()
+    }
+
     pub fn editable_input<'a>(
         &'a self,
         grid: &'a Grid<Cell>,
@@ -398,7 +402,7 @@ impl History {
             line: self.origin + grid.cursor.point.line.0 as i64,
             column: grid.cursor.point.column.0 + usize::from(grid.cursor.input_needs_wrap),
         };
-        if self.top.is_some() || start.line < self.first(grid) || cursor < start {
+        if start.line < self.first(grid) || cursor < start {
             return None;
         }
         let prompt_cells = self.cells(grid, start.line).get(..start.column)?;

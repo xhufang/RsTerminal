@@ -1,6 +1,8 @@
+use std::cell::RefCell;
+
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget,
-    graphics::text::{Editor, Paragraph},
+    graphics::text::{Editor, Paragraph, editor::Weak},
     image, layout,
     renderer::{self, Renderer as _},
     text::{self, Renderer as _, editor::Editor as _},
@@ -14,9 +16,179 @@ use iced::{
 
 use crate::Message;
 use crate::style::{TERMINAL_FONT, TERMINAL_FONT_SIZE};
-use crate::terminal::{CELL_HEIGHT, CELL_WIDTH};
+use crate::terminal::{CELL_HEIGHT, CELL_WIDTH, ScrollPosition};
 
 pub(crate) type EditorContent = text_editor::Content<EditorRenderer>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct EditorHighlight {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub(crate) struct EditorHighlights<'a> {
+    pub matches: &'a [EditorHighlight],
+    pub current: Option<usize>,
+    pub match_color: Color,
+    pub current_color: Color,
+}
+
+impl EditorHighlights<'_> {
+    fn draw(&self, editor: &Editor, position: Point, clip: Rectangle, renderer: &mut Renderer) {
+        use iced::advanced::graphics::text::cosmic_text::Cursor;
+
+        if self.matches.is_empty() {
+            return;
+        }
+        for run in editor.buffer().layout_runs() {
+            let (Some(start), Some(end)) = (
+                run.glyphs.iter().map(|glyph| glyph.start).min(),
+                run.glyphs.iter().map(|glyph| glyph.end).max(),
+            ) else {
+                continue;
+            };
+            let first = self
+                .matches
+                .partition_point(|hit| (hit.line, hit.end) <= (run.line_i, start));
+            for (offset, hit) in self.matches[first..]
+                .iter()
+                .take_while(|hit| (hit.line, hit.start) < (run.line_i, end))
+                .enumerate()
+            {
+                if let Some((x, width)) = run.highlight(
+                    Cursor::new(hit.line, hit.start),
+                    Cursor::new(hit.line, hit.end),
+                ) && width > 0.0
+                    && let Some(bounds) = Rectangle::new(
+                        Point::new(position.x + x, position.y + run.line_top),
+                        Size::new(width, run.line_height),
+                    )
+                    .intersection(&clip)
+                {
+                    let color = if self.current == Some(first + offset) {
+                        self.current_color
+                    } else {
+                        self.match_color
+                    };
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds,
+                            ..Default::default()
+                        },
+                        color,
+                    );
+                }
+            }
+        }
+    }
+}
+
+const SCROLL_UNITS_PER_LINE: usize = 1024;
+
+#[derive(Default)]
+pub(crate) struct EditorScroll(RefCell<Option<EditorViewport>>);
+
+struct EditorViewport {
+    position: ScrollPosition,
+    editor: Option<Weak>,
+}
+
+impl EditorScroll {
+    pub fn position(&self) -> Option<ScrollPosition> {
+        self.0.borrow().as_ref().map(|view| view.position)
+    }
+
+    pub fn seek(&self, fraction: f32) -> Option<text_editor::Action> {
+        let mut viewport = self.0.borrow_mut();
+        let view = viewport.as_mut()?;
+        let editor = view.editor.as_ref()?.upgrade()?;
+        let offset = (f64::from(fraction) * view.position.max_offset as f64).round() as usize;
+        if offset == view.position.offset {
+            return None;
+        }
+        let lines = if offset == 0 || offset == view.position.max_offset {
+            let bound: usize = editor
+                .buffer()
+                .lines
+                .iter()
+                .map(|line| line.text().len() + 1)
+                .sum();
+            if offset == 0 {
+                -(bound as i32)
+            } else {
+                bound as i32
+            }
+        } else {
+            let buffer = editor.buffer();
+            let scroll = buffer.scroll();
+            let destination = offset / SCROLL_UNITS_PER_LINE;
+            let steps = if destination >= scroll.line {
+                (scroll.line..destination)
+                    .map(|line| rendered_rows(&editor, line))
+                    .sum::<f64>()
+            } else {
+                -(destination..scroll.line)
+                    .map(|line| rendered_rows(&editor, line))
+                    .sum::<f64>()
+            };
+            let destination_rows = (offset % SCROLL_UNITS_PER_LINE) as f64
+                / SCROLL_UNITS_PER_LINE as f64
+                * rendered_rows(&editor, destination);
+            (steps + destination_rows - f64::from(scroll.vertical / buffer.metrics().line_height))
+                .round() as i32
+        };
+        if lines == 0 {
+            return None;
+        }
+        // Relative scroll actions use the position captured by the latest draw.
+        view.editor = None;
+        Some(text_editor::Action::Scroll { lines })
+    }
+}
+
+impl EditorViewport {
+    fn measure(editor: &Editor) -> Option<Self> {
+        let buffer = editor.buffer();
+        let line_count = buffer.lines.len();
+        let scroll = buffer.scroll();
+        if scroll.line >= line_count || editor.bounds().height <= 0.0 {
+            return None;
+        }
+        let line_height = f64::from(buffer.metrics().line_height);
+        // Measure the viewport in logical lines, including fractions of wrapped lines.
+        let rows_before = f64::from(scroll.vertical) / line_height;
+        let start = scroll.line as f64 + rows_before / rendered_rows(editor, scroll.line);
+        let mut remaining = rows_before + f64::from(editor.bounds().height) / line_height;
+        let mut end = line_count as f64;
+        for line in scroll.line..line_count {
+            let rows = rendered_rows(editor, line);
+            if remaining <= rows {
+                end = line as f64 + remaining / rows;
+                break;
+            }
+            remaining -= rows;
+        }
+        let units = SCROLL_UNITS_PER_LINE as f64;
+        let page = (((end - start) * units).round() as usize).max(1);
+        let max_offset = (line_count * SCROLL_UNITS_PER_LINE).saturating_sub(page);
+        (max_offset > 0).then(|| Self {
+            position: ScrollPosition {
+                offset: ((start * units).round() as usize).min(max_offset),
+                max_offset,
+                page,
+            },
+            editor: Some(editor.downgrade()),
+        })
+    }
+}
+
+fn rendered_rows(editor: &Editor, line: usize) -> f64 {
+    // A line outside the viewport may not have been laid out yet.
+    editor.buffer().lines[line]
+        .layout_opt()
+        .map_or(1, |rows| rows.len().max(1)) as f64
+}
 
 pub(crate) fn perform_editor_action(content: &mut EditorContent, action: text_editor::Action) {
     use text_editor::{Action, Motion};
@@ -52,6 +224,25 @@ pub(crate) fn with_selection_caret<'a>(
         enabled,
         color,
         continuation_prompt: false,
+        scroll: None,
+        highlights: None,
+    })
+}
+
+pub(crate) fn with_editor_scroll<'a>(
+    editor: impl Into<Element<'a, Message, Theme, EditorRenderer>>,
+    enabled: bool,
+    color: Color,
+    scroll: &'a EditorScroll,
+    highlights: Option<EditorHighlights<'a>>,
+) -> Element<'a, Message> {
+    Element::new(SelectionCaret {
+        editor: editor.into(),
+        enabled,
+        color,
+        continuation_prompt: false,
+        scroll: Some(scroll),
+        highlights,
     })
 }
 
@@ -64,6 +255,8 @@ pub(crate) fn with_continuation_prompt<'a>(
         enabled: true,
         color,
         continuation_prompt: true,
+        scroll: None,
+        highlights: None,
     })
 }
 
@@ -72,6 +265,8 @@ struct SelectionCaret<'a> {
     enabled: bool,
     color: Color,
     continuation_prompt: bool,
+    scroll: Option<&'a EditorScroll>,
+    highlights: Option<EditorHighlights<'a>>,
 }
 
 #[derive(Default)]
@@ -198,6 +393,7 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
         let show = self.enabled && tree.state.downcast_ref::<EditorFocus>().0;
         let mut paint = EditorRenderer::new(renderer, show);
         paint.continuation_prompt = self.continuation_prompt;
+        paint.measure_scroll = self.scroll.is_some();
         self.editor.as_widget().draw(
             &tree.children[0],
             &mut paint,
@@ -207,9 +403,25 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
             cursor,
             viewport,
         );
+        if let Some(scroll) = self.scroll {
+            *scroll.0.borrow_mut() = paint.viewport;
+        }
         for draw in paint.commands {
             match draw {
                 Draw::Quad(quad, background) => renderer.fill_quad(quad, background),
+                Draw::Editor {
+                    editor,
+                    position,
+                    color,
+                    clip,
+                } => {
+                    if let Some(editor) = editor.upgrade() {
+                        if let Some(highlights) = &self.highlights {
+                            highlights.draw(&editor, position, clip, renderer);
+                        }
+                        renderer.fill_editor(&editor, position, color, clip);
+                    }
+                }
                 Draw::Other(draw) => draw(renderer),
             }
         }
@@ -248,6 +460,12 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
 
 enum Draw {
     Quad(renderer::Quad, Background),
+    Editor {
+        editor: Weak,
+        position: Point,
+        color: Color,
+        clip: Rectangle,
+    },
     Other(Box<dyn FnOnce(&mut Renderer)>),
 }
 
@@ -261,6 +479,8 @@ pub(crate) struct EditorRenderer {
     caret: Option<Rectangle>,
     continuation_prompt: bool,
     continuation_rows: Vec<f32>,
+    measure_scroll: bool,
+    viewport: Option<EditorViewport>,
 }
 
 impl EditorRenderer {
@@ -273,6 +493,8 @@ impl EditorRenderer {
             caret: None,
             continuation_prompt: false,
             continuation_rows: Vec::new(),
+            measure_scroll: false,
+            viewport: None,
         }
     }
 
@@ -306,6 +528,7 @@ impl renderer::Renderer for EditorRenderer {
         self.commands.clear();
         self.caret = None;
         self.continuation_rows.clear();
+        self.viewport = None;
     }
 
     fn allocate_image(
@@ -362,6 +585,9 @@ impl text::Renderer for EditorRenderer {
         color: Color,
         clip_bounds: Rectangle,
     ) {
+        if self.measure_scroll {
+            self.viewport = EditorViewport::measure(editor);
+        }
         if self.continuation_prompt {
             let mut previous = None;
             for run in editor.buffer().layout_runs() {
@@ -376,11 +602,11 @@ impl text::Renderer for EditorRenderer {
                 (caret + Vector::new(position.x, position.y)).intersection(&clip_bounds)
             });
         }
-        let editor = editor.downgrade();
-        self.record(move |renderer| {
-            if let Some(editor) = editor.upgrade() {
-                renderer.fill_editor(&editor, position, color, clip_bounds);
-            }
+        self.commands.push(Draw::Editor {
+            editor: editor.downgrade(),
+            position,
+            color,
+            clip: clip_bounds,
         });
     }
 

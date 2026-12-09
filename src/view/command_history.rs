@@ -21,6 +21,7 @@ pub(super) fn dialog<'a>(
         draft.bounds,
         Size::new(900.0, 540.0),
         Size::new(560.0, 300.0),
+        false,
         colors,
         |bounds| Message::CommandHistory(CommandHistoryAction::Resize(bounds)),
         move |size| {

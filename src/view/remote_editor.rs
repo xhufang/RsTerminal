@@ -1,17 +1,18 @@
 use std::ops::Range;
 
 use iced::advanced::text::highlighter::{Format, Highlighter};
+use iced::keyboard::Modifiers;
 use iced::widget::{button, checkbox, column, container, row, space, text, text_editor};
 use iced::{Alignment, Color, Element, Length, Size, border};
 
-use super::{control, editor, resize};
-use crate::editor_caret::with_selection_caret;
+use super::{SearchBar, VerticalScrollbar, control, editor, resize};
+use crate::editor_caret::{EditorHighlights, with_editor_scroll};
 use crate::icons::Icon;
 use crate::model::{EditorConfirmation, RemoteEditor, RemoteEditorAction};
 use crate::style::{
     Colors, TERMINAL_FONT, TERMINAL_FONT_SIZE, UI_FONT, accent, interface_text, quiet, surface,
 };
-use crate::{Message, REMOTE_EDITOR_TEXT};
+use crate::{Message, REMOTE_EDITOR_SEARCH, REMOTE_EDITOR_SEARCH_POSITION, REMOTE_EDITOR_TEXT};
 
 pub(super) fn dialog<'a>(
     file: &'a RemoteEditor,
@@ -22,6 +23,7 @@ pub(super) fn dialog<'a>(
         file.bounds,
         Size::new(800.0, 550.0),
         Size::new(340.0, 250.0),
+        file.fullscreen,
         colors,
         |bounds| Message::RemoteEditor(RemoteEditorAction::Resize(bounds)),
         move |size| panel(file, connected, size, colors),
@@ -65,6 +67,23 @@ fn panel<'a>(
     let toolbar = toolbar
         .push(space().width(Length::Fill))
         .push(control(
+            if file.fullscreen {
+                Icon::Restore
+            } else {
+                Icon::Fullscreen
+            },
+            colors.tool,
+            28,
+            26,
+            available.then_some(Message::RemoteEditor(RemoteEditorAction::ToggleFullscreen)),
+            if file.fullscreen {
+                "Restore editor size"
+            } else {
+                "Fullscreen editor"
+            },
+            quiet,
+        ))
+        .push(control(
             Icon::Close,
             colors.tool,
             28,
@@ -100,7 +119,35 @@ fn panel<'a>(
             })
             .on_action(|action| Message::RemoteEditor(RemoteEditorAction::Text(action)))
             .key_binding(move |key| key_binding(key, file.editable && available));
-        with_selection_caret(text, file.editable && available, colors.terminal_foreground)
+        let scroll = &document.scroll;
+        let highlights = file.search.as_ref().map(|search| EditorHighlights {
+            matches: &search.matches,
+            current: search.input.current,
+            match_color: colors.rule,
+            current_color: colors.accent.scale_alpha(0.32),
+        });
+        row![
+            with_editor_scroll(
+                text,
+                file.editable && available,
+                colors.terminal_foreground,
+                scroll,
+                highlights,
+            ),
+            Element::new(VerticalScrollbar {
+                owner: None,
+                position: move || scroll.position(),
+                seek: move |fraction| {
+                    scroll
+                        .seek(fraction)
+                        .map(|action| Message::RemoteEditor(RemoteEditorAction::Text(action)))
+                },
+                focus: Message::RemoteEditor(RemoteEditorAction::FocusText),
+                colors,
+            }),
+        ]
+        .height(Length::Fill)
+        .into()
     } else {
         let label = if file.loading() {
             "Opening remote file…"
@@ -122,14 +169,14 @@ fn panel<'a>(
     } else {
         (file.error.as_deref().unwrap_or_default(), colors.error)
     };
-    let location = container(
-        interface_text(file.path_label.as_str())
+    let file_name = container(
+        interface_text(file.file_name.as_str())
             .color(colors.secondary)
             .wrapping(text::Wrapping::None),
     )
     .width(Length::Fill)
     .clip(true);
-    let mut footer = row![location].align_y(Alignment::Center).spacing(8);
+    let mut footer = row![file_name].align_y(Alignment::Center).spacing(8);
     if let Some(document) = &file.document {
         let lock: Element<'_, Message> = if file.editable {
             row![
@@ -154,7 +201,27 @@ fn panel<'a>(
             .push(lock)
             .push(interface_text(document.encoding()).color(colors.secondary));
     }
-    let mut content = column![toolbar, body].spacing(8);
+    let search: Element<'_, Message> = if let Some(search) = &file.search {
+        SearchBar {
+            input: &search.input,
+            placeholder: "Find in file",
+            query_id: REMOTE_EDITOR_SEARCH,
+            position_id: REMOTE_EDITOR_SEARCH_POSITION,
+            matches: search.matches.len(),
+            case_sensitive: file.search_case_sensitive,
+            searching: false,
+            failed: search.failed,
+        }
+        .view(colors, |action| {
+            Message::RemoteEditor(RemoteEditorAction::Search(action))
+        })
+    } else {
+        space().height(Length::Fixed(0.0)).into()
+    };
+    let document = column![search, body]
+        .spacing(if file.search.is_some() { 8 } else { 0 })
+        .height(Length::Fill);
+    let mut content = column![toolbar, document].spacing(8);
     if !status.is_empty() {
         content = content.push(interface_text(status).color(status_color));
     }
@@ -164,7 +231,11 @@ fn panel<'a>(
         .padding(12)
         .clip(true)
         .style(move |_| container::Style {
-            border: border::rounded(10).width(1).color(colors.rule),
+            border: if file.fullscreen {
+                border::rounded(0)
+            } else {
+                border::rounded(10).width(1).color(colors.rule)
+            },
             ..surface(colors.panel)
         })
         .into()
@@ -249,6 +320,13 @@ fn key_binding(
     use text_editor::{Binding, Status};
     if !matches!(key.status, Status::Focused { .. }) {
         return None;
+    }
+    if key.modifiers == Modifiers::CTRL && key.key.to_latin(key.physical_key) == Some('f') {
+        return Some(Binding::Custom(Message::RemoteEditor(
+            RemoteEditorAction::OpenSearch {
+                use_selection: true,
+            },
+        )));
     }
     if editable && key.modifiers.command() && !key.modifiers.alt() {
         let letter = key.key.to_latin(key.physical_key);

@@ -10,15 +10,16 @@ use crate::Message;
 use crate::style::Colors;
 use crate::terminal::ScrollPosition;
 
-pub(super) struct TerminalScrollbar {
-    pub session: usize,
-    pub tab: Option<Uuid>,
-    pub position: Option<ScrollPosition>,
+pub(super) struct VerticalScrollbar<Position, Seek> {
+    pub owner: Option<(usize, Option<Uuid>)>,
+    pub position: Position,
+    pub seek: Seek,
+    pub focus: Message,
     pub colors: &'static Colors,
 }
 
 struct Drag {
-    owner: (usize, Option<Uuid>),
+    owner: Option<(usize, Option<Uuid>)>,
     grab: f32,
 }
 
@@ -27,7 +28,11 @@ struct State {
     drag: Option<Drag>,
 }
 
-impl TerminalScrollbar {
+impl<Position, Seek> VerticalScrollbar<Position, Seek>
+where
+    Position: Fn() -> Option<ScrollPosition>,
+    Seek: Fn(f32) -> Option<Message>,
+{
     fn track(bounds: Rectangle) -> Rectangle {
         Rectangle {
             x: bounds.x + 2.0,
@@ -57,17 +62,20 @@ impl TerminalScrollbar {
         shell: &mut Shell<'_, Message>,
     ) {
         let travel = track.height - thumb.height;
-        if travel > 0.0 {
-            shell.publish(Message::SeekTerminalScroll {
-                session: self.session,
-                tab: self.tab,
-                fraction: ((y - track.y - thumb.height * grab) / travel).clamp(0.0, 1.0),
-            });
+        if travel > 0.0
+            && let Some(message) =
+                (self.seek)(((y - track.y - thumb.height * grab) / travel).clamp(0.0, 1.0))
+        {
+            shell.publish(message);
         }
     }
 }
 
-impl Widget<Message, Theme, Renderer> for TerminalScrollbar {
+impl<Position, Seek> Widget<Message, Theme, Renderer> for VerticalScrollbar<Position, Seek>
+where
+    Position: Fn() -> Option<ScrollPosition>,
+    Seek: Fn(f32) -> Option<Message>,
+{
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
@@ -102,14 +110,14 @@ impl Widget<Message, Theme, Renderer> for TerminalScrollbar {
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
-        let Some(position) = self.position else {
+        let Some(position) = (self.position)() else {
             state.drag = None;
             return;
         };
         let bounds = layout.bounds();
         let track = Self::track(bounds);
         let thumb = Self::thumb(track, position);
-        let owner = (self.session, self.tab);
+        let owner = self.owner;
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if !shell.is_event_captured()
@@ -121,7 +129,7 @@ impl Widget<Message, Theme, Renderer> for TerminalScrollbar {
                     let on_thumb = (0.0..=1.0).contains(&grab);
                     let grab = if on_thumb { grab } else { 0.5 };
                     state.drag = Some(Drag { owner, grab });
-                    shell.publish(Message::FocusTerminal);
+                    shell.publish(self.focus.clone());
                     if !on_thumb {
                         self.seek(pointer.y, grab, track, thumb, shell);
                     }
@@ -156,12 +164,12 @@ impl Widget<Message, Theme, Renderer> for TerminalScrollbar {
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         let state = tree.state.downcast_ref::<State>();
-        if self.position.is_none() {
+        if (self.position)().is_none() {
             mouse::Interaction::None
         } else if state
             .drag
             .as_ref()
-            .is_some_and(|drag| drag.owner == (self.session, self.tab))
+            .is_some_and(|drag| drag.owner == self.owner)
         {
             mouse::Interaction::Grabbing
         } else if cursor
@@ -184,7 +192,7 @@ impl Widget<Message, Theme, Renderer> for TerminalScrollbar {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let Some(position) = self.position else {
+        let Some(position) = (self.position)() else {
             return;
         };
         let track = Self::track(layout.bounds());

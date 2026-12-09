@@ -1,5 +1,6 @@
 use iced::advanced::{
-    Clipboard, InputMethod, Layout, Renderer as _, Shell, Widget, layout, renderer, widget,
+    Clipboard, InputMethod, Layout, Renderer as _, Shell, Widget, input_method, layout, renderer,
+    widget,
 };
 use iced::keyboard::{Key, key::Named};
 use iced::widget::text_editor;
@@ -60,7 +61,9 @@ pub(super) fn editor(
 pub(super) struct TerminalContinuation<'a> {
     pub grid: Element<'a, Message>,
     pub editor: Element<'a, Message>,
-    pub position: (usize, usize),
+    pub position: Option<(usize, usize)>,
+    pub prompt_column: usize,
+    pub reveal_editor: Option<Message>,
     pub command_rows: usize,
     pub background: Color,
 }
@@ -104,7 +107,7 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
         limits: &layout::Limits,
     ) -> layout::Node {
         let size = limits.resolve(Length::Fill, Length::Fill, Size::ZERO);
-        let (row, column) = self.position;
+        let (row, column) = self.position.unwrap_or((0, self.prompt_column));
         let x = (column.max(2) as f32 * CELL_WIDTH).min((size.width - CELL_WIDTH).max(0.0));
         let y = row as f32 * CELL_HEIGHT;
         let editor = self.editor.as_widget_mut().layout(
@@ -154,12 +157,28 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let visible = self.position.is_some();
+        if matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
+            && (!visible || layout.child(1).bounds().height < layout.bounds().height)
+        {
+            return;
+        }
+        if !visible
+            && matches!(event, Event::InputMethod(input_method::Event::Preedit(..)))
+            && let Some(message) = &self.reveal_editor
+        {
+            shell.publish(message.clone());
+        }
         let input_method_already_enabled = shell.input_method().is_enabled();
         self.editor.as_widget_mut().update(
             &mut tree.children[1],
             event,
             layout.child(1),
-            editor_cursor(layout, cursor),
+            if visible {
+                editor_cursor(layout, cursor)
+            } else {
+                mouse::Cursor::Unavailable
+            },
             renderer,
             clipboard,
             shell,
@@ -180,6 +199,9 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        if self.position.is_none() {
+            return mouse::Interaction::None;
+        }
         self.editor.as_widget().mouse_interaction(
             &tree.children[1],
             layout.child(1),
@@ -203,9 +225,21 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
         let Some(clip) = bounds.intersection(viewport) else {
             return;
         };
-        let mut children = layout.children();
-        let grid = children.next().unwrap();
-        let editor = children.next().unwrap();
+        // The grid opens its own layer. Open the editor layer afterwards so
+        // the background quads cover the terminal's original command.
+        self.grid.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout.child(0),
+            cursor,
+            &clip,
+        );
+        if self.position.is_none() {
+            return;
+        }
+        let editor = layout.child(1);
         let input = editor.bounds();
         let height = input.height.max(self.command_rows as f32 * CELL_HEIGHT);
         let first_row = Rectangle::new(
@@ -215,17 +249,6 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
         let rest = Rectangle::new(
             Point::new(bounds.x, input.y + CELL_HEIGHT),
             Size::new(bounds.width, (height - CELL_HEIGHT).max(0.0)),
-        );
-        // The grid opens its own layer. Open the editor layer afterwards so
-        // the background quads cover the terminal's original command.
-        self.grid.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            grid,
-            cursor,
-            &clip,
         );
         renderer.with_layer(clip, |renderer| {
             for bounds in [first_row, rest] {

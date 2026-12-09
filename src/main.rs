@@ -30,9 +30,9 @@ use iced::window::settings::platform::CornerPreference;
 use iced::{Event, Point, Size, Task, event, window};
 use model::{
     AuthChoice, CommandHistoryAction, ConnectionFilter, Field, FileAction, FileMenuAction,
-    GroupChoice, Password, RemoteEditorAction, SearchChange, SearchNavigation, SidebarGroup,
-    SidebarGroupHover, TabAction, TerminalContinuationAction, TerminalMenuAction,
-    TerminalSendAction, TreeAction, TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
+    GroupChoice, Password, RemoteEditorAction, SearchAction, SidebarGroup, SidebarGroupHover,
+    TabAction, TerminalContinuationAction, TerminalMenuAction, TerminalSendAction, TreeAction,
+    TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
 };
 use terminal::keyboard::{ENHANCED_KEYS, KeyEvent, KeyInput};
 use uuid::Uuid;
@@ -53,6 +53,8 @@ const DIRECTORY_PERMISSIONS: &str = "directory-permissions";
 const FILE_PATH_INPUT: &str = "file-path-input";
 const FILE_TASK_VALUE: &str = "file-task-value";
 const REMOTE_EDITOR_TEXT: &str = "remote-editor-text";
+const REMOTE_EDITOR_SEARCH: &str = "remote-editor-search";
+const REMOTE_EDITOR_SEARCH_POSITION: &str = "remote-editor-search-position";
 const TAB_STRIP: &str = "session-tabs";
 const CONNECTION_TREE: &str = "connection-tree";
 const COMMAND_HISTORY_CONNECTION_SEARCH: &str = "command-history-connection-search";
@@ -254,12 +256,7 @@ pub(crate) enum Message {
         suggestion: terminal::Suggestion,
     },
     OpenTerminalSearch(usize),
-    ChangeTerminalSearch(usize, SearchChange),
-    SubmitTerminalSearch(usize),
-    CloseTerminalSearch(usize),
-    NavigateTerminalSearch(usize, SearchNavigation),
-    EditTerminalSearchPosition(usize),
-    ChangeTerminalSearchPosition(usize, String),
+    TerminalSearch(usize, SearchAction),
     TerminalSearchFinished {
         id: usize,
         token: Arc<AtomicBool>,
@@ -989,26 +986,8 @@ impl Workspace {
             Message::OpenTerminalSearch(id) => {
                 return self.open_terminal_search(id).unwrap_or_else(Task::none);
             }
-            Message::ChangeTerminalSearch(id, change) => {
-                return self.change_terminal_search(id, change);
-            }
-            Message::SubmitTerminalSearch(id) => {
-                let navigation = if self.keyboard_modifiers.shift() {
-                    SearchNavigation::Previous
-                } else {
-                    SearchNavigation::Next
-                };
-                return self.navigate_terminal_search(id, navigation);
-            }
-            Message::CloseTerminalSearch(id) => return self.close_terminal_search(id),
-            Message::NavigateTerminalSearch(id, navigation) => {
-                return self.navigate_terminal_search(id, navigation);
-            }
-            Message::EditTerminalSearchPosition(id) => {
-                return self.edit_terminal_search_position(id);
-            }
-            Message::ChangeTerminalSearchPosition(id, value) => {
-                self.change_terminal_search_position(id, value);
+            Message::TerminalSearch(id, action) => {
+                return self.terminal_search_action(id, action);
             }
             Message::TerminalSearchFinished { id, token, update } => {
                 return self.finish_terminal_search(id, &token, update);
@@ -1055,7 +1034,6 @@ impl Workspace {
                     if let Some(screen) = self
                         .sessions
                         .get(&id)
-                        .filter(|session| session.continuation.is_none())
                         .and_then(|session| session.screen.as_ref())
                     {
                         screen.scroll(Scroll::Delta(lines));
@@ -1070,7 +1048,6 @@ impl Workspace {
                 if self.active == Some(session)
                     && let Some(session) = self.sessions.get(&session)
                     && session.terminal_id() == tab
-                    && session.continuation.is_none()
                     && let Some(screen) = &session.screen
                 {
                     screen.seek_scroll(fraction);
@@ -1272,13 +1249,28 @@ impl Workspace {
             let action = if key == Key::Named(Named::Escape) && modifiers.is_empty() {
                 if editor.confirmation.is_some() {
                     Some(RemoteEditorAction::Cancel)
+                } else if let Some(search) = &editor.search {
+                    let action = if search.input.position_input.is_some() {
+                        SearchAction::CancelPosition
+                    } else {
+                        SearchAction::Close
+                    };
+                    Some(RemoteEditorAction::Search(action))
                 } else {
                     Some(RemoteEditorAction::Close)
                 }
-            } else if modifiers == keyboard::Modifiers::CTRL
-                && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("s"))
-            {
-                Some(RemoteEditorAction::Save)
+            } else if modifiers == keyboard::Modifiers::CTRL {
+                match key {
+                    Key::Character(value) if value.eq_ignore_ascii_case("s") => {
+                        Some(RemoteEditorAction::Save)
+                    }
+                    Key::Character(value) if value.eq_ignore_ascii_case("f") => {
+                        Some(RemoteEditorAction::OpenSearch {
+                            use_selection: false,
+                        })
+                    }
+                    _ => None,
+                }
             } else {
                 None
             };
