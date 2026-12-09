@@ -2,6 +2,7 @@ mod command_history;
 mod file_menu;
 mod files;
 mod remote_editor;
+mod search;
 mod terminal_input;
 mod terminal_search;
 mod tree;
@@ -26,12 +27,13 @@ pub(crate) use file_menu::{FileCommand, FileMenu, FileMenuAction, FileTask};
 use files::{Browser, FilePanelHeight};
 pub(crate) use files::{DirectoryDraft, FileAction, FileColumns, FileSelection};
 pub(crate) use remote_editor::{EditorConfirmation, RemoteEditor, RemoteEditorAction};
+pub(crate) use search::{SearchAction, SearchChange, SearchInput, SearchNavigation};
 use terminal_input::{PressedTerminalKey, TerminalContinuation};
 pub(crate) use terminal_input::{
     TerminalCompletion, TerminalContinuationAction, TerminalMenu, TerminalMenuAction,
     TerminalSendAction, TerminalSendDialog,
 };
-pub(crate) use terminal_search::{SearchChange, SearchNavigation, TerminalSearch};
+pub(crate) use terminal_search::TerminalSearch;
 use tree::GroupTree;
 pub(crate) use tree::{
     DeleteDraft, Management, MoveDraft, TreeAction, TreeIndex, TreeMenu, TreeTarget,

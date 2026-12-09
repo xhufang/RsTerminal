@@ -529,6 +529,13 @@ impl Workspace {
         }) else {
             return Task::none();
         };
+        if !matches!(
+            &action,
+            TerminalContinuationAction::Edit(text_editor::Action::Scroll { .. })
+        ) && let Some(screen) = &session.screen
+        {
+            screen.scroll(Scroll::Bottom);
+        }
         if !matches!(&action, TerminalContinuationAction::Edit(_)) {
             if session
                 .continuation

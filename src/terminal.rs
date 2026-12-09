@@ -34,7 +34,7 @@ pub(crate) use recommendation::{
     CommandHistory, CommandHistoryStore, HistorySource, SavedCommand, Suggestion,
 };
 use search::SearchHighlights;
-pub(crate) use search::{SearchResult, SearchUpdate};
+pub(crate) use search::{SearchResult, SearchUpdate, literal_regex};
 pub(crate) use selection::{MouseSelection, SelectionPoint};
 use selection::{Rows, Selection};
 
@@ -272,6 +272,12 @@ pub(crate) struct ContinuationOrigin {
     start: SelectionPoint,
     pub prompt_revision: u64,
     pub windows_shell: Option<WindowsShell>,
+}
+
+impl ContinuationOrigin {
+    pub fn prompt_column(&self) -> usize {
+        self.start.column
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -518,7 +524,7 @@ impl Terminal {
 
     pub fn continuation_origin(&self) -> Option<ContinuationOrigin> {
         let terminal = self.emulator.lock().unwrap();
-        let input = terminal.command_input()?;
+        let input = terminal.live_command_input()?;
         let (command, cursor, selection) =
             if let Some((_, selection)) = terminal.editable_selection() {
                 (
@@ -949,15 +955,6 @@ impl Terminal {
         let content = terminal.grid.renderable_content();
         let grid = terminal.grid.grid();
         let alternate = content.mode.contains(TermMode::ALT_SCREEN);
-        let continuation_start = continuation.map(|origin| {
-            if origin.prompt_revision == terminal.prompt_revision
-                && let Some(input) = terminal.command_input()
-            {
-                input.start
-            } else {
-                origin.start
-            }
-        });
         let (mut matches, active_match) = search
             .filter(|(result, _)| !alternate && result.revision == terminal.search_revision)
             .map_or((&[][..], None), |(result, active)| {
@@ -1082,7 +1079,17 @@ impl Terminal {
         {
             screen.completion_position = screen.cursor;
         }
-        if let Some(start) = continuation_start {
+        if let Some(origin) = continuation
+            && !alternate
+            && !scroll_position.is_some_and(|position| position.offset < position.max_offset)
+        {
+            let start = if origin.prompt_revision == terminal.prompt_revision
+                && let Some(input) = terminal.live_command_input()
+            {
+                input.start
+            } else {
+                origin.start
+            };
             let row = screen
                 .rows
                 .iter()
@@ -1292,6 +1299,13 @@ impl Emulator {
     }
 
     fn command_input(&self) -> Option<EditableInput<'_>> {
+        if self.history.is_scrolled() {
+            return None;
+        }
+        self.live_command_input()
+    }
+
+    fn live_command_input(&self) -> Option<EditableInput<'_>> {
         let mode = *self.grid.mode();
         if self.awaiting_prompt
             || mode.intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
@@ -1307,7 +1321,7 @@ impl Emulator {
         &self,
         origin: &ContinuationOrigin,
     ) -> Result<EditableInput<'_>, &'static str> {
-        self.command_input()
+        self.live_command_input()
             .filter(|input| {
                 self.prompt_revision == origin.prompt_revision
                     && input.text(input.start, input.end) == origin.command
@@ -1816,6 +1830,51 @@ mod tests {
         Location,
         key::{NativeCode, Physical},
     };
+
+    #[test]
+    fn keeps_continuation_input_available_while_browsing_scrollback() {
+        let terminal = Terminal::new(
+            Size {
+                columns: 40,
+                rows: 3,
+            },
+            None,
+            None,
+        );
+        let _ = terminal.advance(b"one\r\ntwo\r\nthree\r\nuser@host:~$ ");
+        let _ = terminal.advance(b"echo one");
+        let origin = terminal.continuation_origin().unwrap();
+        let submit = |text| Input::SubmitContinuation {
+            origin: &origin,
+            text,
+            windows_shell: None,
+        };
+        assert_eq!(
+            terminal.send_input(submit("echo one\necho two"), |_, _| {
+                panic!("multiline input reached the shell without bracketed paste")
+            }),
+            Err(paste_setup::REQUIRED)
+        );
+
+        terminal.scroll(Scroll::Top);
+        let screen = terminal.screen(Appearance::Light, None, Some(&origin), None);
+        assert!(screen.continuation_position.is_none());
+        assert_eq!(terminal.continuation_origin().unwrap().command, "echo one");
+        assert!(!terminal.has_editable_command());
+
+        terminal.seek_scroll(1.0);
+        let screen = terminal.screen(Appearance::Light, None, Some(&origin), None);
+        assert!(screen.continuation_position.is_some());
+
+        terminal.scroll(Scroll::Top);
+        assert_eq!(
+            terminal.send_input(submit("echo one"), |bytes, _| {
+                assert_eq!(bytes, b"\r");
+                Ok(())
+            }),
+            Ok(true)
+        );
+    }
 
     #[test]
     fn restarts_numbering_when_synchronized_output_erases_scrollback() {

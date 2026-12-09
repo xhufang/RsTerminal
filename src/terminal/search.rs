@@ -3,10 +3,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{TermMode, cell::Flags};
-use regex_automata::{meta::Regex, util::syntax};
+use regex_automata::{
+    meta::{BuildError, Regex},
+    util::syntax,
+};
 
 use super::paint::{append_cell, content_end};
 use super::{Emulator, SelectionPoint, Terminal};
+
+pub(crate) fn literal_regex(query: &str, case_sensitive: bool) -> Result<Regex, BuildError> {
+    let mut pattern = String::with_capacity(query.len());
+    for ch in query.chars() {
+        if r"\.^$|?*+()[]{}".contains(ch) {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    Regex::builder()
+        .syntax(syntax::Config::new().case_insensitive(!case_sensitive))
+        .build(&pattern)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SearchMatch {
@@ -185,19 +201,7 @@ impl Terminal {
         let regex = if query.is_empty() || query.contains(['\r', '\n']) {
             None
         } else {
-            let mut pattern = String::with_capacity(query.len());
-            for ch in query.chars() {
-                if r"\.^$|?*+()[]{}".contains(ch) {
-                    pattern.push('\\');
-                }
-                pattern.push(ch);
-            }
-            Some(
-                Regex::builder()
-                    .syntax(syntax::Config::new().case_insensitive(!case_sensitive))
-                    .build(&pattern)
-                    .ok()?,
-            )
+            Some(literal_regex(query, case_sensitive).ok()?)
         };
 
         let mut screen = SearchText::default();

@@ -95,15 +95,20 @@ pub(super) fn dialog<'a>(
     previous_bounds: Option<Rectangle>,
     default_size: Size,
     minimum: Size,
+    fullscreen: bool,
     colors: &'static Colors,
     on_resize: fn(Rectangle) -> Message,
     panel: impl Fn(Size) -> Element<'a, Message> + 'a,
 ) -> Element<'a, Message> {
     opaque(responsive(move |viewport| {
-        let inset = Point::new(
-            12.0_f32.min(viewport.width / 2.0),
-            12.0_f32.min(viewport.height / 2.0),
-        );
+        let inset = if fullscreen {
+            Point::ORIGIN
+        } else {
+            Point::new(
+                12.0_f32.min(viewport.width / 2.0),
+                12.0_f32.min(viewport.height / 2.0),
+            )
+        };
         let area = Rectangle::new(
             inset,
             Size::new(
@@ -111,7 +116,11 @@ pub(super) fn dialog<'a>(
                 viewport.height - inset.y * 2.0,
             ),
         );
-        let preferred = previous_bounds.map_or(default_size, |bounds| bounds.size());
+        let preferred = if fullscreen {
+            area.size()
+        } else {
+            previous_bounds.map_or(default_size, |bounds| bounds.size())
+        };
         let size = Size::new(
             preferred.width.min(area.width),
             preferred.height.min(area.height),
@@ -142,17 +151,19 @@ pub(super) fn dialog<'a>(
                 colors,
             })
         };
-        let edges = column![
-            edge(DialogEdge::Top),
-            row![
-                edge(DialogEdge::Left),
-                space().width(Length::Fill),
-                edge(DialogEdge::Right),
-            ]
-            .height(Length::Fill),
-            edge(DialogEdge::Bottom),
-        ];
-        let dialog = stack![panel(size), edges];
+        let mut dialog = stack![panel(size)];
+        if !fullscreen {
+            dialog = dialog.push(column![
+                edge(DialogEdge::Top),
+                row![
+                    edge(DialogEdge::Left),
+                    space().width(Length::Fill),
+                    edge(DialogEdge::Right),
+                ]
+                .height(Length::Fill),
+                edge(DialogEdge::Bottom),
+            ]);
+        }
         container(pin(dialog).position(bounds.position()))
             .width(Length::Fill)
             .height(Length::Fill)

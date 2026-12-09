@@ -5,6 +5,7 @@ mod editor;
 mod files;
 mod remote_editor;
 mod resize;
+mod search_bar;
 mod terminal_completion;
 mod terminal_continuation;
 mod terminal_scrollbar;
@@ -21,20 +22,21 @@ use iced::{Alignment, Color, Element, Length, Padding, Theme, border, mouse};
 
 use crate::icons::Icon;
 use crate::model::{
-    CommandHistoryAction, CommandHistoryDialog, ConnectionFilter, Management, SearchChange,
-    SearchNavigation, Session, SessionStatus, SessionTarget, TerminalCompletion,
-    TerminalContinuationAction, TerminalSearch, TreeTarget, Workspace,
+    CommandHistoryAction, CommandHistoryDialog, ConnectionFilter, Management, Session,
+    SessionStatus, SessionTarget, TerminalCompletion, TerminalContinuationAction, TerminalSearch,
+    TreeTarget, Workspace,
 };
 use crate::storage::Connection;
 use crate::style::*;
-use crate::terminal::{CELL_HEIGHT, CELL_WIDTH, HistorySource, RowNumber, Screen, ScreenRow, Size};
+use crate::terminal::{CELL_HEIGHT, HistorySource, RowNumber, Screen, ScreenRow, Size};
 use crate::{
     COMMAND_HISTORY_CONNECTION_TREE, CONNECTION_TREE, Message, TAB_STRIP, TERMINAL_SEARCH,
     TERMINAL_SEARCH_POSITION,
 };
 use resize::{ResizeEdge, ResizeTarget};
+use search_bar::SearchBar;
 pub(crate) use terminal_completion::reveal_terminal_completion;
-use terminal_scrollbar::TerminalScrollbar;
+use terminal_scrollbar::VerticalScrollbar;
 use terminal_selection::TerminalSurface;
 
 const TREE_ICON_SIZE: u32 = 16;
@@ -973,7 +975,7 @@ fn terminal<'a>(
                 search
                     .result
                     .as_ref()
-                    .map(|result| (result, search.current))
+                    .map(|result| (result, search.input.current))
             });
             screen.screen(
                 appearance,
@@ -1018,11 +1020,7 @@ fn terminal<'a>(
             .filter(|_| focused && session.is_connected() && session.continuation.is_none())
             .map(|(line, column)| (line, column, screen.cursor_color)),
     });
-    let content = if let (Some(draft), Some(tab), Some(position)) = (
-        &session.continuation,
-        session.terminal_id(),
-        screen.continuation_position,
-    ) {
+    let content = if let (Some(draft), Some(tab)) = (&session.continuation, session.terminal_id()) {
         Element::new(terminal_continuation::TerminalContinuation {
             grid: content,
             editor: terminal_continuation::editor(
@@ -1033,7 +1031,13 @@ fn terminal<'a>(
                 background,
                 colors.selected,
             ),
-            position,
+            position: screen.continuation_position,
+            prompt_column: draft.origin.prompt_column(),
+            reveal_editor: focused.then_some(Message::SeekTerminalScroll {
+                session: id,
+                tab: Some(tab),
+                fraction: 1.0,
+            }),
             command_rows: draft.origin.command_rows,
             background,
         })
@@ -1051,10 +1055,19 @@ fn terminal<'a>(
         .style(move |_| surface(background));
     let resized = move |size| Message::ResizeTerminal(id, Size::from_pixels(size));
     let grid = sensor(grid).key(id).on_show(resized).on_resize(resized);
-    let scrollbar = Element::new(TerminalScrollbar {
-        session: id,
-        tab: session.terminal_id(),
-        position: screen.scroll_position,
+    let tab = session.terminal_id();
+    let position = screen.scroll_position;
+    let scrollbar = Element::new(VerticalScrollbar {
+        owner: Some((id, tab)),
+        position: move || position,
+        seek: move |fraction| {
+            Some(Message::SeekTerminalScroll {
+                session: id,
+                tab,
+                fraction,
+            })
+        },
+        focus: Message::FocusTerminal,
         colors,
     });
     let terminal = mouse_area(
@@ -1099,138 +1112,17 @@ fn terminal_search_bar<'a>(
     case_sensitive: bool,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
-    let matches = search.match_count();
-    let query = text_input("Find in terminal", &search.query)
-        .id(TERMINAL_SEARCH)
-        .font(UI_FONT)
-        .size(TERMINAL_FONT_SIZE)
-        .padding([5, 8])
-        .style(connection_input)
-        .on_input(move |query| Message::ChangeTerminalSearch(id, SearchChange::Query(query)))
-        .on_submit(Message::SubmitTerminalSearch(id));
-    let match_case = tooltip(
-        button(interface_text("Aa"))
-            .padding([5, 7])
-            .style(if case_sensitive { selected } else { quiet })
-            .on_press(Message::ChangeTerminalSearch(
-                id,
-                SearchChange::ToggleCaseSensitivity,
-            )),
-        interface_text("Match case"),
-        tooltip::Position::Bottom,
-    );
-    let icon_button = |icon: Icon, label, action| {
-        tooltip(
-            button(icon.draw(colors.tool))
-                .padding(5)
-                .style(quiet)
-                .on_press_maybe(action),
-            interface_text(label),
-            tooltip::Position::Bottom,
-        )
-    };
-    let navigation = |icon, label, target| {
-        icon_button(
-            icon,
-            label,
-            (matches > 0).then_some(Message::NavigateTerminalSearch(id, target)),
-        )
-    };
-    container(
-        row![
-            query,
-            match_case,
-            terminal_search_count(id, search, matches, colors),
-            navigation(Icon::FirstMatch, "First match", SearchNavigation::First,),
-            navigation(
-                Icon::Up,
-                "Previous match (Shift+Enter)",
-                SearchNavigation::Previous,
-            ),
-            navigation(Icon::Down, "Next match (Enter)", SearchNavigation::Next,),
-            navigation(Icon::LastMatch, "Last match", SearchNavigation::Last,),
-            icon_button(
-                Icon::Close,
-                "Close (Esc)",
-                Some(Message::CloseTerminalSearch(id))
-            ),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(6),
-    )
-    .padding([5, 8])
-    .width(Length::Fill)
-    .style(move |_| surface(colors.title_bar))
-    .into()
-}
-
-fn terminal_search_count<'a>(
-    id: usize,
-    search: &'a TerminalSearch,
-    matches: usize,
-    colors: &'static Colors,
-) -> Element<'a, Message> {
-    let total = if search.searching() {
-        "…".into()
-    } else {
-        matches.to_string()
-    };
-    let current: Element<'a, Message> = if let Some(value) = &search.position_input {
-        let invalid = !value.trim().is_empty()
-            && !search.searching()
-            && search
-                .entered_position()
-                .is_none_or(|index| index >= matches);
-        let max_digits = usize::MAX.ilog10() as usize + 1;
-        let digits = total.len().max(value.len().min(max_digits));
-        text_input("", value)
-            .id(TERMINAL_SEARCH_POSITION)
-            .font(UI_FONT)
-            .size(TERMINAL_FONT_SIZE)
-            .padding([3, 5])
-            .width((digits as f32 * CELL_WIDTH + 14.0).max(38.0))
-            .style(move |theme, status| {
-                let mut style = connection_input(theme, status);
-                if invalid {
-                    style.border.color = colors.validation;
-                }
-                style
-            })
-            .on_input(move |value| Message::ChangeTerminalSearchPosition(id, value))
-            .on_submit(Message::NavigateTerminalSearch(
-                id,
-                SearchNavigation::GoToNumber,
-            ))
-            .into()
-    } else if matches > 0 {
-        let current = search
-            .current
-            .map_or_else(|| "–".into(), |index| (index + 1).to_string());
-        tooltip(
-            mouse_area(interface_text(current).color(colors.secondary))
-                .interaction(mouse::Interaction::Text)
-                .on_double_click(Message::EditTerminalSearchPosition(id)),
-            interface_text("Double-click to jump to a match"),
-            tooltip::Position::Bottom,
-        )
-        .into()
-    } else {
-        let status = if search.failed {
-            "Search failed"
-        } else if search.query.is_empty() || search.searching() {
-            ""
-        } else {
-            "No matches"
-        };
-        return interface_text(status).color(colors.secondary).into();
-    };
-    row![
-        current,
-        interface_text(format!("/ {total}")).color(colors.secondary)
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center)
-    .into()
+    SearchBar {
+        input: &search.input,
+        placeholder: "Find in terminal",
+        query_id: TERMINAL_SEARCH,
+        position_id: TERMINAL_SEARCH_POSITION,
+        matches: search.match_count(),
+        case_sensitive,
+        searching: search.searching(),
+        failed: search.failed,
+    }
+    .view(colors, move |action| Message::TerminalSearch(id, action))
 }
 
 fn terminal_gutter(
