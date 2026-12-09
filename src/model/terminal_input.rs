@@ -11,8 +11,8 @@ use crate::ssh::MAX_INPUT_BYTES;
 use crate::terminal::keyboard::KeyInput;
 use crate::terminal::paste_setup::{self, Reply};
 use crate::terminal::{
-    CommandSelection, CommandSelectionTarget, ContinuationOrigin, Input, MouseSelection,
-    SelectionPoint, Suggestion,
+    CommandSelection, CommandSelectionTarget, ContinuationOrigin, HistorySource, Input,
+    MouseSelection, SelectionPoint, Suggestion, Terminal,
 };
 use crate::{Message, TERMINAL_FOCUS, TERMINAL_SEND_TEXT};
 #[cfg(windows)]
@@ -117,12 +117,12 @@ pub(crate) struct TerminalCompletion {
 }
 
 impl TerminalCompletion {
-    fn new(session: usize, tab: &crate::ssh::Tab, history_only: bool) -> Option<Self> {
-        let suggestions = tab.screen.command_suggestions(history_only);
+    fn new(session: usize, tab: Uuid, screen: &Terminal, history_only: bool) -> Option<Self> {
+        let suggestions = screen.command_suggestions(history_only);
         (!suggestions.is_empty()).then(|| Self {
             id: Uuid::new_v4(),
             session,
-            tab: tab.id,
+            tab,
             suggestions,
             selected: None,
             dismissed: false,
@@ -136,48 +136,43 @@ impl TerminalCompletion {
 }
 
 impl Workspace {
-    pub fn terminal_recommendations_available(&self, id: usize) -> bool {
-        self.terminal_focused
-            && self.terminal_available(id)
-            && self.sessions.get(&id).is_some_and(|session| {
-                session.is_connected()
-                    && session.tab.is_some()
-                    && session.search.is_none()
-                    && session.continuation.is_none()
-                    && session.remaining_paste_lines() == 0
-            })
+    fn terminal_recommendations(&self, id: usize) -> Option<(Uuid, &Terminal)> {
+        if !self.terminal_focused || !self.terminal_available(id) {
+            return None;
+        }
+        let session = self.sessions.get(&id).filter(|session| {
+            session.is_connected()
+                && session.search.is_none()
+                && session.continuation.is_none()
+                && session.remaining_paste_lines() == 0
+        })?;
+        Some((session.terminal_id()?, session.screen.as_deref()?))
     }
 
     fn open_terminal_history(&mut self, id: usize) {
-        if !self.terminal_recommendations_available(id) {
-            return;
-        }
-        if let Some(completion) = self.sessions[&id]
-            .tab
-            .as_ref()
-            .and_then(|tab| TerminalCompletion::new(id, tab, true))
+        if let Some((tab, screen)) = self.terminal_recommendations(id)
+            && let Some(completion) = TerminalCompletion::new(id, tab, screen, true)
         {
             self.terminal_completion = Some(completion);
         }
     }
 
     pub fn refresh_terminal_completion(&mut self) {
-        let Some((id, tab)) = self
-            .active
-            .filter(|&id| self.terminal_recommendations_available(id))
-            .and_then(|id| self.sessions[&id].tab.as_ref().map(|tab| (id, tab)))
-        else {
+        let Some((id, tab, screen)) = self.active.and_then(|id| {
+            self.terminal_recommendations(id)
+                .map(|(tab, screen)| (id, tab, screen))
+        }) else {
             self.terminal_completion = None;
             return;
         };
         if self.terminal_completion.as_ref().is_some_and(|completion| {
             completion.session == id
-                && completion.tab == tab.id
-                && tab.screen.suggestion_is_current(&completion.suggestions[0])
+                && completion.tab == tab
+                && screen.suggestion_is_current(&completion.suggestions[0])
         }) {
             return;
         }
-        self.terminal_completion = TerminalCompletion::new(id, tab, false);
+        self.terminal_completion = TerminalCompletion::new(id, tab, screen, false);
     }
 
     pub fn dismiss_terminal_completion(&mut self) {
@@ -187,32 +182,32 @@ impl Workspace {
         }
     }
 
-    pub(super) fn refresh_command_history_completion(&mut self, profile: Uuid) {
-        if self
-            .active_profile()
-            .is_none_or(|index| self.profiles[index].connection.id != profile)
-        {
+    pub(super) fn refresh_command_history_completion(&mut self, source: HistorySource) {
+        let Some(id) = self
+            .active
+            .filter(|&id| self.command_history_source(id) == Some(source))
+        else {
             return;
-        }
+        };
         let Some(completion) = self
             .terminal_completion
             .as_mut()
-            .filter(|menu| !menu.dismissed && Some(menu.session) == self.active)
+            .filter(|menu| !menu.dismissed && menu.session == id)
         else {
             return;
         };
-        let Some(tab) = self
+        let Some(screen) = self
             .sessions
-            .get(&completion.session)
-            .and_then(|session| session.tab.as_ref())
+            .get(&id)
+            .filter(|session| session.terminal_id() == Some(completion.tab))
+            .and_then(|session| session.screen.as_deref())
         else {
             return;
         };
-        if tab.id != completion.tab || !tab.screen.suggestion_is_current(&completion.suggestions[0])
-        {
+        if !screen.suggestion_is_current(&completion.suggestions[0]) {
             return;
         }
-        let suggestions = tab.screen.command_suggestions(completion.history_only);
+        let suggestions = screen.command_suggestions(completion.history_only);
         if suggestions.is_empty() {
             self.terminal_completion = None;
             return;
@@ -226,7 +221,10 @@ impl Workspace {
     }
 
     pub fn accept_terminal_suggestion(&mut self, id: usize, tab: Uuid, suggestion: &Suggestion) {
-        if !self.terminal_recommendations_available(id) {
+        if self
+            .terminal_recommendations(id)
+            .is_none_or(|(current, _)| current != tab)
+        {
             return;
         }
         let Some(menu) = self
@@ -236,22 +234,19 @@ impl Workspace {
         else {
             return;
         };
-        if menu.history_only || !suggestion.is_builtin() {
-            let Some(profile) = self
-                .active_profile()
-                .map(|index| self.profiles[index].connection.id)
-            else {
-                return;
-            };
+        let Some(source) = self.command_history_source(id) else {
+            return;
+        };
+        if menu.history_only || !source.uses_builtins() || !suggestion.is_builtin() {
             let Some(history) = &self.command_history else {
                 return;
             };
-            if let Err(error) = history.sync_profile(profile) {
+            if let Err(error) = history.sync_profile(source) {
                 self.dismiss_terminal_completion();
-                eprintln!("Could not refresh command history for {profile}: {error}");
+                eprintln!("Could not refresh command history for {source}: {error}");
                 return;
             }
-            self.refresh_command_history_completion(profile);
+            self.refresh_command_history_completion(source);
         }
         if !self
             .terminal_completion
@@ -293,7 +288,6 @@ impl Workspace {
             can_paste,
             can_select_command: can_paste && screen.has_editable_command(),
             can_show_history: can_paste
-                && session.tab.is_some()
                 && session.search.is_none()
                 && session.continuation.is_none()
                 && !screen.command_suggestions(true).is_empty(),

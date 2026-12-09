@@ -8,7 +8,9 @@ use super::{
 use crate::icons::Icon;
 use crate::model::{CommandHistoryAction, CommandHistoryDialog, Workspace};
 use crate::style::*;
-use crate::{COMMAND_HISTORY_LIST, COMMAND_HISTORY_SEARCH, Message};
+use crate::{
+    COMMAND_HISTORY_CONNECTION_SEARCH, COMMAND_HISTORY_LIST, COMMAND_HISTORY_SEARCH, Message,
+};
 
 pub(super) fn dialog<'a>(
     state: &'a Workspace,
@@ -40,6 +42,13 @@ fn panel<'a>(
     size: Size,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
+    let connection_search = text_input("Search connections", &draft.connection_query)
+        .id(COMMAND_HISTORY_CONNECTION_SEARCH)
+        .font(UI_FONT)
+        .size(TERMINAL_FONT_SIZE)
+        .padding([6, 8])
+        .style(connection_input)
+        .on_input(|query| Message::CommandHistory(CommandHistoryAction::SearchConnections(query)));
     let search_action = |value| Message::CommandHistory(CommandHistoryAction::Search(value));
     let search = text_input("Search commands", &draft.search)
         .id(COMMAND_HISTORY_SEARCH)
@@ -52,7 +61,7 @@ fn panel<'a>(
     let query = draft.search.trim().to_lowercase();
     let mut results = Column::new().width(Length::Fill);
     let mut found = false;
-    if let Some(profile) = draft.selected {
+    if let Some(source) = draft.selected {
         for entry in &draft.entries {
             if !query.is_empty() && !entry.command.to_lowercase().contains(&query) {
                 continue;
@@ -80,7 +89,7 @@ fn panel<'a>(
                                 30,
                                 26,
                                 Message::CommandHistory(CommandHistoryAction::Toggle {
-                                    profile,
+                                    source,
                                     key: entry.key.clone(),
                                 }),
                                 if marked {
@@ -135,7 +144,8 @@ fn panel<'a>(
         commands = commands.push(interface_text(error).color(colors.error));
     }
     let panes = row![
-        container(connections)
+        column![connection_search, connections]
+            .spacing(8)
             .width(Length::FillPortion(1))
             .height(Length::Fill),
         vertical_rule(colors.rule, Length::Fill),

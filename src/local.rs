@@ -21,12 +21,14 @@ use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::Shell::IsUserAnAdmin;
 
 use crate::ssh::{Event, Events, MAX_INPUT_BYTES};
-use crate::terminal::{CELL_HEIGHT, CELL_WIDTH, Input, Size, Terminal};
+use crate::terminal::{
+    CELL_HEIGHT, CELL_WIDTH, CommandHistory, Input, Size, Terminal, WindowsShell,
+};
 use elevated::OutputFrame;
 
 pub(crate) use elevated::run_helper as run_elevated_helper;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Shell {
     Cmd,
     AdminCmd,
@@ -55,11 +57,18 @@ impl Shell {
         matches!(self, Self::AdminCmd | Self::AdminPowerShell)
     }
 
+    pub fn windows_shell(self) -> WindowsShell {
+        match self {
+            Self::Cmd | Self::AdminCmd => WindowsShell::Cmd,
+            Self::PowerShell | Self::AdminPowerShell => WindowsShell::PowerShell,
+        }
+    }
+
     fn options(self) -> io::Result<tty::Options> {
         let system = system_directory()?;
-        let (program, args) = match self {
-            Self::Cmd | Self::AdminCmd => (system.join("cmd.exe"), Vec::new()),
-            Self::PowerShell | Self::AdminPowerShell => (
+        let (program, args) = match self.windows_shell() {
+            WindowsShell::Cmd => (system.join("cmd.exe"), Vec::new()),
+            WindowsShell::PowerShell => (
                 system.join(r"WindowsPowerShell\v1.0\powershell.exe"),
                 vec!["-NoLogo".into()],
             ),
@@ -228,9 +237,14 @@ fn send_output(pipe: &mpsc::Sender<OutputFrame>, frame: OutputFrame) -> io::Resu
 }
 
 impl Tab {
-    pub fn open(shell: Shell, size: Size, events: Events) -> io::Result<Self> {
+    pub fn open(
+        shell: Shell,
+        size: Size,
+        events: Events,
+        commands: Option<CommandHistory>,
+    ) -> io::Result<Self> {
         let id = Uuid::new_v4();
-        let screen = Arc::new(Terminal::new(size, None));
+        let screen = Arc::new(Terminal::new(size, commands, Some(shell.windows_shell())));
         let elevated = is_elevated();
         if elevated {
             // SAFETY: Limit DLL lookup when starting a shell from an already elevated UI.
