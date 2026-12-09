@@ -19,7 +19,7 @@ use zeroize::Zeroize;
 use crate::ssh::{self, Endpoint};
 use crate::storage::{self, Auth, Config, Connection, Store, credentials};
 use crate::style::Appearance;
-use crate::terminal::{CommandHistoryStore, Input, Size, Terminal};
+use crate::terminal::{CommandHistoryStore, HistorySource, Input, Size, Terminal};
 
 pub(crate) use command_history::{CommandHistoryAction, CommandHistoryDialog};
 pub(crate) use file_menu::{FileCommand, FileMenu, FileMenuAction, FileTask};
@@ -777,7 +777,19 @@ impl Workspace {
             SessionTarget::Ssh(profile) => &self.profiles[profile],
             #[cfg(windows)]
             SessionTarget::Local(shell) => {
-                match crate::local::Tab::open(shell, self.terminal_size, self.events.clone()) {
+                let commands = self.store.as_ref().map(|store| {
+                    self.command_history
+                        .get_or_insert_with(|| {
+                            CommandHistoryStore::for_program(store.root(), self.events.clone())
+                        })
+                        .open(HistorySource::Local(shell), shell.name().into())
+                });
+                match crate::local::Tab::open(
+                    shell,
+                    self.terminal_size,
+                    self.events.clone(),
+                    commands,
+                ) {
                     Ok(tab) => {
                         tab.screen.set_visible(self.active == Some(id));
                         session.screen = Some(tab.screen.clone());
@@ -813,7 +825,7 @@ impl Workspace {
             let commands = self
                 .command_history
                 .get_or_insert_with(|| CommandHistoryStore::for_program(&root, self.events.clone()))
-                .open(connection.id, connection.address());
+                .open(HistorySource::Ssh(connection.id), connection.address());
             runtime(&mut self.ssh)?.open(
                 endpoint,
                 root,
@@ -888,8 +900,8 @@ impl Workspace {
 
     pub fn ssh_event(&mut self, event: ssh::Event) {
         match event {
-            ssh::Event::CommandHistoryChanged(profile) => {
-                self.refresh_command_history_completion(profile);
+            ssh::Event::CommandHistoryChanged(source) => {
+                self.refresh_command_history_completion(source);
             }
             ssh::Event::CommandHistoryCleanupDone => {
                 if self

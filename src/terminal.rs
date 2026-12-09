@@ -9,7 +9,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Direction, Line};
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{Config, TermMode};
-use alacritty_terminal::vte::ansi::{ClearMode, CursorShape, Handler, NamedPrivateMode, Processor};
+use alacritty_terminal::vte::ansi::{CursorShape, NamedPrivateMode, Processor};
 use alacritty_terminal::vte::{Params, Parser, Perform};
 use iced::Color;
 use iced::keyboard::{Key, Modifiers, key::Named};
@@ -28,9 +28,11 @@ mod selection;
 mod undo;
 
 use directory::Directory;
-use history::{EditableInput, History, LogicalRows};
+use history::{EditableInput, History, LogicalRows, is_clear_command};
 use paint::{Painter, Palette, content_end};
-pub(crate) use recommendation::{CommandHistory, CommandHistoryStore, SavedCommand, Suggestion};
+pub(crate) use recommendation::{
+    CommandHistory, CommandHistoryStore, HistorySource, SavedCommand, Suggestion,
+};
 use search::SearchHighlights;
 pub(crate) use search::{SearchResult, SearchUpdate};
 pub(crate) use selection::{MouseSelection, SelectionPoint};
@@ -258,6 +260,7 @@ struct Emulator {
     paste_setup: Option<(Uuid, Option<paste_setup::Reply>)>,
     clear_input: ClearInput,
     clear_requested_at: Option<i64>,
+    clear_output: ClearOutput,
     completed_mkdirs: u64,
 }
 
@@ -290,7 +293,11 @@ pub(crate) struct Terminal {
 }
 
 impl Terminal {
-    pub fn new(size: Size, commands: Option<CommandHistory>) -> Self {
+    pub fn new(
+        size: Size,
+        commands: Option<CommandHistory>,
+        local_shell: Option<WindowsShell>,
+    ) -> Self {
         let replies = Replies::default();
         let config = Config {
             scrolling_history: GRID_HISTORY_LIMIT,
@@ -303,7 +310,7 @@ impl Terminal {
                 parser: Processor::new(),
                 sequence_parser: Parser::new(),
                 replies,
-                history: History::default(),
+                history: History::new(local_shell),
                 recommendations: commands.map(recommendation::History::new),
                 search_revision: 0,
                 output_revision: 0,
@@ -315,6 +322,7 @@ impl Terminal {
                 paste_setup: None,
                 clear_input: ClearInput::default(),
                 clear_requested_at: None,
+                clear_output: ClearOutput::default(),
                 completed_mkdirs: 0,
             }),
             visible: AtomicBool::new(false),
@@ -589,6 +597,7 @@ impl Terminal {
         let mut continues_cmd = false;
         let mut cmd_start = None;
         let mut release_report = None;
+        let mut typed_text = None;
         let filled_suggestion = matches!(&input, Input::AcceptSuggestion(_));
         let (bytes, command) = match input {
             Input::Bytes(bytes) => (bytes, None),
@@ -601,6 +610,7 @@ impl Terminal {
                 };
                 submit_key = key.is_unmodified_enter();
                 record_submission = submit_key;
+                typed_text = key.text_for_edit();
                 if !submit_key && terminal.recommendations.is_some() {
                     undo_update = terminal.prepare_protocol_key_edit(key);
                 }
@@ -815,12 +825,14 @@ impl Terminal {
         let cancel = bytes.as_slice() == b"\x03";
         let cancel_clear = cancel || bytes.as_slice() == b"\x0c";
         let mut clear_input = terminal.clear_input;
-        if let Some((text, _)) = command {
-            clear_input = ClearInput::default();
-            clear_input.advance(text.as_bytes());
-        } else if !submit {
-            clear_input.advance(&bytes);
+        if !submit {
+            clear_input.advance(typed_text.map_or(bytes.as_slice(), str::as_bytes));
         }
+        let clear_requested = submit
+            && !alternate
+            && !pasted_command
+            && !continues_cmd
+            && terminal.is_clear_submission(command.map(|(text, _)| text), clear_input);
         let directory = if submit && !alternate {
             terminal
                 .directory
@@ -834,12 +846,16 @@ impl Terminal {
         } else {
             None
         };
+        let record_after_prompt = matches!(
+            recommendation,
+            Some(recommendation::Submission::AwaitPrompt)
+        );
         send(bytes, directory)?;
         let output_revision = terminal.output_revision;
         if let Some(history) = &mut terminal.recommendations {
             history.last_input_at = Some(output_revision);
             history.filled_suggestion = filled_suggestion;
-            if let Some(entry) = recommendation {
+            if let Some(recommendation::Submission::Ready(entry)) = recommendation {
                 history.record(entry);
             }
         }
@@ -861,8 +877,7 @@ impl Terminal {
             terminal.clear_requested_at = None;
         } else if submit {
             let line = terminal.history.origin + terminal.grid.grid().cursor.point.line.0 as i64;
-            terminal.clear_requested_at =
-                (!pasted_command && clear_input.is_clear()).then_some(line);
+            terminal.clear_requested_at = clear_requested.then_some(line);
             terminal.clear_input = ClearInput::default();
             terminal.awaiting_prompt = true;
             let Emulator { grid, history, .. } = &mut *terminal;
@@ -873,6 +888,7 @@ impl Terminal {
                     grid.grid(),
                     command.is_some_and(|(_, has_next)| has_next),
                     cmd_start,
+                    record_after_prompt,
                 );
             }
         } else {
@@ -1083,26 +1099,26 @@ impl Terminal {
             return Vec::new();
         }
         let terminal = self.emulator.lock().unwrap();
+        let Some(history) = &terminal.recommendations else {
+            return Vec::new();
+        };
         let Some((prefix, origin)) = terminal.recommendation_context() else {
             return Vec::new();
         };
-        if !history_only
-            && (prefix.is_empty()
-                || terminal
-                    .recommendations
-                    .as_ref()
-                    .is_some_and(|history| history.filled_suggestion))
-        {
+        if !history_only && (prefix.is_empty() || history.filled_suggestion) {
             return Vec::new();
         }
         let prefix: Arc<str> = prefix.into();
-        let builtins = (!history_only)
+        let builtins = (!history_only && history.source().uses_builtins())
             .then(|| recommendation::builtins(&prefix))
             .into_iter()
             .flatten();
-        let history = terminal.matching_recommendations(&prefix);
         let mut suggestions = Vec::<Suggestion>::new();
-        for command in history.into_iter().chain(builtins.map(Arc::from)) {
+        for command in history
+            .matching(&prefix)
+            .into_iter()
+            .chain(builtins.map(Arc::from))
+        {
             if !suggestions
                 .iter()
                 .any(|item| item.command() == command.as_ref())
@@ -1167,8 +1183,22 @@ fn paste_bytes(value: &str, mode: TermMode) -> Vec<u8> {
 }
 
 impl Emulator {
-    fn recommendation_input(&self) -> Option<EditableInput<'_>> {
-        if self.history.windows_shell().is_some() {
+    fn is_clear_submission(&self, command: Option<&str>, clear_input: ClearInput) -> bool {
+        let shell = self.history.windows_shell();
+        if let Some(command) = command {
+            return is_clear_command(command, shell);
+        }
+        if let Some(input) = self.command_input()
+            && let Some(expected) = self.undo.expected_line(input.start)
+            && is_clear_command(&expected.text, shell)
+        {
+            return true;
+        }
+        clear_input.is_clear()
+    }
+
+    fn recommendation_input(&self, source: HistorySource) -> Option<EditableInput<'_>> {
+        if !source.matches_prompt(self.history.windows_shell()) {
             return None;
         }
         let input = self.command_input()?;
@@ -1180,22 +1210,23 @@ impl Emulator {
         (columns <= recommendation::MAX_COMMAND_BYTES).then_some(input)
     }
 
-    fn submitted_recommendation(&self) -> Option<recommendation::Entry> {
+    fn submitted_recommendation(&self) -> Option<recommendation::Submission> {
+        use recommendation::Submission;
+
         let history = self.recommendations.as_ref()?;
-        let input = self.recommendation_input()?;
+        let input = self.recommendation_input(history.source())?;
+        let waiting_for_echo = history.last_input_at == Some(self.output_revision);
+        if input.native_undo && (waiting_for_echo || input.cursor != input.end) {
+            // PSReadLine clears its inline prediction before accepting the command.
+            return Some(Submission::AwaitPrompt);
+        }
         let line = input.undo_line()?;
         let text = match self.undo.expected_line(input.start) {
-            Some(expected) => expected.text.as_str(),
-            // Without a predicted edit, the screen may still show the command before the last key.
-            None if history.last_input_at == Some(self.output_revision) => return None,
-            None => line.text.as_str(),
+            Some(expected) if !input.native_undo => expected.text.as_str(),
+            _ if waiting_for_echo => return None,
+            _ => line.text.as_str(),
         };
-        (!text.is_empty()
-            && text.len() <= recommendation::MAX_COMMAND_BYTES
-            && !text.starts_with(char::is_whitespace))
-        .then(|| recommendation::Entry {
-            command: Arc::from(text),
-        })
+        recommendation::Entry::from_input(text).map(Submission::Ready)
     }
 
     fn recommendation_context(&self) -> Option<(String, recommendation::Origin)> {
@@ -1210,7 +1241,7 @@ impl Emulator {
         {
             return None;
         }
-        let input = self.recommendation_input()?;
+        let input = self.recommendation_input(history.source())?;
         if input.start.line != input.end.line
             || input.cursor != input.end
             || input.end.column >= self.grid.columns()
@@ -1236,12 +1267,6 @@ impl Emulator {
                 selection_revision: self.selection.revision,
             },
         ))
-    }
-
-    fn matching_recommendations(&self, prefix: &str) -> Vec<Arc<str>> {
-        self.recommendations
-            .as_ref()
-            .map_or_else(Vec::new, |history| history.matching(prefix))
     }
 
     fn suggestion_is_current(&self, suggestion: &Suggestion) -> bool {
@@ -1298,21 +1323,15 @@ impl Emulator {
     }
 
     fn prepare_protocol_key_edit(&mut self, key: &keyboard::KeyInput) -> undo::Update {
+        if let Some(text) = key.text_for_edit() {
+            return self.prepare_undo_edit(undo::Change::Type(text));
+        }
         if !(key.modifiers - Modifiers::SHIFT).is_empty() {
             return undo::Update::Invalidate;
         }
 
         // Keep tracking the command while the shell's echo is in flight.
         match (key.key.as_ref(), key.modifiers.is_empty()) {
-            (Key::Character(value), _) => {
-                let fallback = match key.modified_key.as_ref() {
-                    Key::Character(modified) => modified,
-                    _ => value,
-                };
-                let text = key.text.as_deref().unwrap_or(fallback);
-                self.prepare_undo_edit(undo::Change::Type(text))
-            }
-            (Key::Named(Named::Space), _) => self.prepare_undo_edit(undo::Change::Type(" ")),
             (Key::Named(Named::Shift), _) => undo::Update::Keep,
             (Key::Named(Named::Backspace), true) => self.prepare_undo_edit(undo::Change::Backspace),
             (Key::Named(Named::Delete), true) => self.prepare_undo_edit(undo::Change::Delete),
@@ -1551,18 +1570,24 @@ impl Emulator {
                 };
 
             match sequences.clear {
-                ScreenClear::Below | ScreenClear::All => {
+                ScreenClear::Below | ScreenClear::All | ScreenClear::Saved => {
                     let cursor = self.grid.grid().cursor.point;
+                    let saved = matches!(sequences.clear, ScreenClear::Saved);
                     let full_screen = matches!(sequences.clear, ScreenClear::All)
-                        || (cursor.line.0 == 0 && cursor.column.0 == 0);
+                        || (!saved && cursor.line.0 == 0 && cursor.column.0 == 0);
+                    let primary = !self.grid.mode().contains(TermMode::ALT_SCREEN);
                     let clear_scrollback = full_screen
-                        && !self.grid.mode().contains(TermMode::ALT_SCREEN)
+                        && primary
                         && (self.clear_requested_at.is_some()
                             || (self.awaiting_prompt
                                 && self.history.submitted_clear(self.grid.grid())));
+                    self.clear_output.screen |= primary && full_screen;
+                    self.clear_output.scrollback |= primary && saved;
                     self.parse(|parser, grid| parser.advance(grid, parsed));
-                    if full_screen {
-                        self.finish_clear(clear_scrollback);
+                    if clear_scrollback {
+                        self.clear_requested_at = None;
+                        self.clear_output.scrollback = true;
+                        self.parse(|parser, grid| parser.advance(grid, b"\x1b[3J"));
                     }
                 }
                 ScreenClear::None => {
@@ -1590,19 +1615,19 @@ impl Emulator {
         }
     }
 
-    fn finish_clear(&mut self, clear_scrollback: bool) {
-        if !self.grid.mode().contains(TermMode::ALT_SCREEN)
-            && self.parser.sync_timeout().sync_timeout().is_none()
-        {
+    fn finish_clear(&mut self, alternate: bool) {
+        let output = std::mem::take(&mut self.clear_output);
+        if alternate {
+            return;
+        }
+        if output.screen {
             self.history.clear_screen();
             self.selection.reset();
             self.search_revision = self.search_revision.wrapping_add(1);
             self.undo = undo::History::default();
-            if clear_scrollback {
-                self.clear_requested_at = None;
-                self.parse(|_, grid| grid.clear_screen(ClearMode::Saved));
-                self.history.restart_numbering();
-            }
+        }
+        if output.scrollback {
+            self.history.restart_numbering();
         }
     }
 
@@ -1618,6 +1643,7 @@ impl Emulator {
         let pinned = self.grid.grid().display_offset();
         self.grid.grid_mut().scroll_display(Scroll::Bottom);
         let now_alternate = self.grid.mode().contains(TermMode::ALT_SCREEN);
+        let synchronized = self.parser.sync_timeout().sync_timeout().is_some();
         if alternate != now_alternate || after < before || (before > 0 && pinned == 0) {
             self.search_revision = self.search_revision.wrapping_add(1);
         }
@@ -1637,10 +1663,12 @@ impl Emulator {
             } else {
                 self.history.advance(self.grid.grid(), before, pinned);
             }
-            let synchronized = self.parser.sync_timeout().sync_timeout().is_some();
             self.history.compact(self.grid.grid_mut(), synchronized);
         } else if !alternate {
             self.history.enter_alternate(before);
+        }
+        if !synchronized && (self.clear_output.screen || self.clear_output.scrollback) {
+            self.finish_clear(now_alternate);
         }
     }
 
@@ -1662,6 +1690,12 @@ impl Emulator {
         }
         if let Some(directory) = prompt.directory {
             directory.record(&mut self.directory);
+        }
+        if let Some(history) = &self.recommendations
+            && let Some(text) = prompt.submitted_command
+            && let Some(entry) = recommendation::Entry::from_input(text.trim_end_matches(' '))
+        {
+            history.record(entry);
         }
         if prompt.ran_mkdir {
             self.completed_mkdirs = self.completed_mkdirs.wrapping_add(1);
@@ -1713,11 +1747,18 @@ impl ClearInput {
 }
 
 #[derive(Default)]
+struct ClearOutput {
+    screen: bool,
+    scrollback: bool,
+}
+
+#[derive(Default)]
 enum ScreenClear {
     #[default]
     None,
     Below,
     All,
+    Saved,
 }
 
 #[derive(Default)]
@@ -1739,6 +1780,7 @@ impl Perform for TerminalSequences {
             {
                 None | Some(0) => ScreenClear::Below,
                 Some(2) => ScreenClear::All,
+                Some(3) => ScreenClear::Saved,
                 _ => ScreenClear::None,
             };
         }
@@ -1764,5 +1806,88 @@ impl Perform for TerminalSequences {
 
     fn terminated(&self) -> bool {
         self.alternate.is_some() || !matches!(self.clear, ScreenClear::None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::keyboard::{
+        Location,
+        key::{NativeCode, Physical},
+    };
+
+    #[test]
+    fn restarts_numbering_when_synchronized_output_erases_scrollback() {
+        let terminal = Terminal::new(
+            Size {
+                columns: 40,
+                rows: 3,
+            },
+            None,
+            None,
+        );
+        let _ = terminal.advance(b"one\r\ntwo\r\nthree\r\n");
+        let _ = terminal.advance(b"\x1b[?2026h\x1b[3J");
+        {
+            let emulator = terminal.emulator.lock().unwrap();
+            let grid = emulator.grid.grid();
+            assert!(grid.history_size() > 0);
+            assert!(emulator.history.screen_numbers(grid)[0] > 1);
+        }
+
+        let _ = terminal.advance(b"\x1b[?2026l");
+        let emulator = terminal.emulator.lock().unwrap();
+        let grid = emulator.grid.grid();
+        assert_eq!(grid.history_size(), 0);
+        assert_eq!(emulator.history.screen_numbers(grid)[0], 1);
+    }
+
+    #[test]
+    fn recognizes_clear_typed_with_enhanced_keys_before_the_shell_echoes_it() {
+        let terminal = Terminal::new(
+            Size {
+                columns: 40,
+                rows: 3,
+            },
+            None,
+            None,
+        );
+        let _ = terminal.advance(b"one\r\ntwo\r\nthree\r\nuser@host:~$ \x1b[>8u");
+        for key in "clear"
+            .chars()
+            .map(|character| Key::Character(character.to_string().into()))
+            .chain(std::iter::once(Key::Named(Named::Enter)))
+        {
+            let key = keyboard::KeyInput {
+                modified_key: key.clone(),
+                key,
+                physical_key: Physical::Unidentified(NativeCode::Unidentified),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                event: keyboard::KeyEvent::Press,
+            };
+            let mut report_release = false;
+            assert_eq!(
+                terminal.send_input(
+                    Input::ProtocolKey {
+                        key: &key,
+                        report_release: &mut report_release
+                    },
+                    |bytes, _| {
+                        assert!(bytes.starts_with(b"\x1b["));
+                        Ok(())
+                    },
+                ),
+                Ok(true)
+            );
+        }
+        let _ = terminal.advance(b"\x1b[H\x1b[2Juser@host:~$ ");
+
+        let emulator = terminal.emulator.lock().unwrap();
+        let grid = emulator.grid.grid();
+        assert_eq!(grid.history_size(), 0);
+        assert_eq!(emulator.history.screen_numbers(grid)[0], 1);
     }
 }

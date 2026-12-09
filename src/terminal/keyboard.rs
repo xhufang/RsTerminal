@@ -31,6 +31,23 @@ impl KeyInput {
         self.key.as_ref() == Key::Named(Named::Enter) && self.modifiers.is_empty()
     }
 
+    pub fn text_for_edit(&self) -> Option<&str> {
+        if !(self.modifiers - Modifiers::SHIFT).is_empty() || self.event == KeyEvent::Release {
+            return None;
+        }
+        match self.key.as_ref() {
+            Key::Character(value) => {
+                let fallback = match self.modified_key.as_ref() {
+                    Key::Character(modified) => modified,
+                    _ => value,
+                };
+                Some(self.text.as_deref().unwrap_or(fallback))
+            }
+            Key::Named(Named::Space) => Some(" "),
+            _ => None,
+        }
+    }
+
     pub fn reports_release(&self, mode: TermMode) -> bool {
         mode.contains(TermMode::REPORT_EVENT_TYPES)
             && (mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) || !self.uses_legacy_encoding())

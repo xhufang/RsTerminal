@@ -15,10 +15,12 @@ const HISTORY_LINES: usize = 20_000;
 pub(super) struct ObservedPrompt {
     pub directory: Option<super::Directory>,
     pub ran_mkdir: bool,
+    pub submitted_command: Option<String>,
 }
 
 pub(super) struct History {
     pub origin: i64,
+    local_shell: Option<WindowsShell>,
     archived: VecDeque<Box<[Cell]>>,
     top: Option<i64>,
     first_number: i64,
@@ -33,10 +35,11 @@ pub(super) struct History {
     prompts: VecDeque<(i64, usize)>,
 }
 
-impl Default for History {
-    fn default() -> Self {
+impl History {
+    pub fn new(local_shell: Option<WindowsShell>) -> Self {
         Self {
             origin: 1,
+            local_shell,
             archived: VecDeque::new(),
             top: None,
             first_number: 1,
@@ -50,9 +53,7 @@ impl Default for History {
             prompts: VecDeque::new(),
         }
     }
-}
 
-impl History {
     pub fn first(&self, grid: &Grid<Cell>) -> i64 {
         self.origin - (self.archived.len() + grid.history_size()) as i64
     }
@@ -345,9 +346,14 @@ impl History {
     }
 
     pub fn windows_shell(&self) -> Option<WindowsShell> {
-        match &self.prompt.as_ref()?.style {
+        self.windows_shell_for(&self.prompt.as_ref()?.style)
+    }
+
+    fn windows_shell_for(&self, style: &PromptStyle) -> Option<WindowsShell> {
+        match style {
             PromptStyle::Windows(false) => Some(WindowsShell::Cmd),
             PromptStyle::Windows(true) => Some(WindowsShell::PowerShell),
+            PromptStyle::Fixed(_) => self.local_shell,
             _ => None,
         }
     }
@@ -359,7 +365,7 @@ impl History {
         };
         let cursor = grid.cursor.point;
         let line = self.origin + i64::from(cursor.line.0);
-        if !matches!(command.prompt.style, PromptStyle::Windows(false))
+        if self.windows_shell_for(&command.prompt.style) != Some(WindowsShell::Cmd)
             || line <= command.last_input
             || command.last_input < self.first(grid)
             || (cursor.column.0 != PROMPT.len() && cursor.column.0 != PROMPT.len() + 1)
@@ -430,19 +436,28 @@ impl History {
             start,
             end,
             cursor,
-            native_undo: matches!(&prompt.style, PromptStyle::Windows(true)),
+            native_undo: self.windows_shell_for(&prompt.style) == Some(WindowsShell::PowerShell),
         })
     }
 
     pub fn cancel_prompt(&mut self) {
         self.prompt = None;
+        if let Some(command) = &mut self.pending {
+            command.record_after_prompt = false;
+        }
     }
 
     pub fn stop_paste_wait(&mut self) {
         self.paste_prompt = None;
     }
 
-    pub fn submit(&mut self, grid: &Grid<Cell>, wait_for_paste: bool, cmd_start: Option<i64>) {
+    pub fn submit(
+        &mut self,
+        grid: &Grid<Cell>,
+        wait_for_paste: bool,
+        cmd_start: Option<i64>,
+        record_after_prompt: bool,
+    ) {
         self.paste_prompt = None;
         if let Some(prompt) = self.prompt.take() {
             // The submitted line can leave scrollback before a long-running command finishes.
@@ -451,8 +466,15 @@ impl History {
             }
             let last_input = cmd_start.unwrap_or(self.origin + grid.cursor.point.line.0 as i64);
             if last_input >= prompt.line {
-                self.pending = Some(Command { prompt, last_input });
+                self.pending = Some(Command {
+                    prompt,
+                    last_input,
+                    record_after_prompt,
+                });
             }
+        } else if let Some(command) = &mut self.pending {
+            // A second submission before a new prompt can be part of a continuation.
+            command.record_after_prompt = false;
         }
     }
 
@@ -470,7 +492,10 @@ impl History {
             return false;
         };
         let end = self.origin + grid.screen_lines() as i64;
-        command.input(grid, self, start, end).trim_ascii() == "clear"
+        is_clear_command(
+            &command.input(grid, self, start, end),
+            self.windows_shell_for(&command.prompt.style),
+        )
     }
 
     pub fn observe_prompt(&mut self, grid: &Grid<Cell>) -> Option<ObservedPrompt> {
@@ -490,9 +515,10 @@ impl History {
         let end = cursor.column.0;
         if end == 0
             || end > 256
-            || cells
-                .get(end - 1)
-                .is_none_or(|cell| !matches!(cell.c, ' ' | '>'))
+            || cells.get(end - 1).is_none_or(|cell| {
+                !matches!(cell.c, ' ' | '>')
+                    && !(self.local_shell.is_some() && matches!(cell.c, '$' | '#' | '%' | '❯'))
+            })
         {
             return None;
         }
@@ -501,22 +527,39 @@ impl History {
             append_cell(&mut text, cell);
         }
         let style = PromptStyle::read(&text)?;
-        if cells[end - 1].c != ' ' && !matches!(style, PromptStyle::Windows(_)) {
+        let local_prompt = self.local_shell.is_some()
+            && self.windows_shell_for(&style) == self.local_shell
+            && content_end(cells) <= end;
+        if cells[end - 1].c != ' ' && !matches!(style, PromptStyle::Windows(_)) && !local_prompt {
+            return None;
+        }
+        if self.local_shell == Some(WindowsShell::PowerShell)
+            && matches!(&style, PromptStyle::Fixed(text) if text == ">>")
+        {
             return None;
         }
         let expected = self
             .paste_prompt
             .as_ref()
             .or_else(|| self.pending.as_ref().map(|command| &command.prompt.style));
-        if expected.is_some_and(|expected| expected != &style) {
+        if expected.is_some_and(|expected| {
+            let same_local_shell = self.paste_prompt.is_none()
+                && local_prompt
+                && self.windows_shell_for(expected) == self.local_shell;
+            expected != &style && !same_local_shell
+        }) {
             return None;
         }
         self.paste_prompt = None;
         let mut ran_mkdir = false;
+        let mut submitted_command = None;
         if let Some(command) = self.pending.take() {
             if let Some(start) = self.prompt_end(command.prompt.line) {
                 let text = command.input(grid, self, start, line);
                 ran_mkdir = Command::ran_mkdir(&text);
+                if command.record_after_prompt {
+                    submitted_command = Some(text);
+                }
             }
             let mut output = command.last_input + 1;
             while output < line && wraps(self.cells(grid, output - 1)) {
@@ -540,6 +583,7 @@ impl History {
         Some(ObservedPrompt {
             directory,
             ran_mkdir,
+            submitted_command,
         })
     }
 
@@ -829,9 +873,21 @@ struct Output {
     collapsed: bool,
 }
 
+pub(super) fn is_clear_command(text: &str, shell: Option<WindowsShell>) -> bool {
+    let text = text.trim_ascii();
+    match shell {
+        Some(WindowsShell::Cmd) => text.eq_ignore_ascii_case("cls"),
+        Some(WindowsShell::PowerShell) => ["clear", "cls", "Clear-Host"]
+            .iter()
+            .any(|command| text.eq_ignore_ascii_case(command)),
+        None => text == "clear",
+    }
+}
+
 struct Command {
     prompt: Prompt,
     last_input: i64,
+    record_after_prompt: bool,
 }
 
 impl Command {

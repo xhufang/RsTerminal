@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{ssh, storage};
 
-use super::{Entry, HISTORY_LIMIT, LIST_LIMIT, MAX_COMMAND_BYTES, is_match};
+use super::{Entry, HISTORY_LIMIT, HistorySource, LIST_LIMIT, MAX_COMMAND_BYTES, is_match};
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
@@ -81,7 +81,7 @@ impl ProfileHistory {
 
 #[derive(Default)]
 struct HistoryState {
-    profiles: HashMap<Uuid, ProfileHistory>,
+    profiles: HashMap<HistorySource, ProfileHistory>,
     pending_removals: HashSet<Uuid>,
     closing: bool,
 }
@@ -146,7 +146,7 @@ impl CommandHistoryStore {
         }
     }
 
-    pub fn open(&self, profile: Uuid, endpoint: String) -> CommandHistory {
+    pub fn open(&self, profile: HistorySource, endpoint: String) -> CommandHistory {
         if !self.state.lock().unwrap().profiles.contains_key(&profile) {
             let history = self.files.load(profile).unwrap_or_else(|error| {
                 eprintln!("Could not read command history for {profile}: {error}");
@@ -161,17 +161,21 @@ impl CommandHistoryStore {
         }
         CommandHistory {
             state: self.state.clone(),
-            profile,
+            source: profile,
             endpoint: endpoint.into(),
         }
     }
 
-    pub fn flush_profile(&self, profile: Uuid) -> io::Result<()> {
+    pub fn flush_profile(&self, profile: HistorySource) -> io::Result<()> {
         let _write = self.files.write_guard.lock().unwrap();
         flush_profile(&self.files, &self.state, profile)
     }
 
-    pub fn saved_commands(&self, profile: Uuid, endpoint: &str) -> io::Result<Vec<SavedCommand>> {
+    pub fn saved_commands(
+        &self,
+        profile: HistorySource,
+        endpoint: &str,
+    ) -> io::Result<Vec<SavedCommand>> {
         let history = self.files.read(profile)?;
         Ok(history
             .recent
@@ -184,7 +188,7 @@ impl CommandHistoryStore {
             .collect())
     }
 
-    pub fn delete(&self, profile: Uuid, keys: &HashSet<String>) -> io::Result<()> {
+    pub fn delete(&self, profile: HistorySource, keys: &HashSet<String>) -> io::Result<()> {
         let _write = self.files.write_guard.lock().unwrap();
         let cutoff = SystemTime::now();
         self.files.delete(profile, keys, cutoff)?;
@@ -196,7 +200,7 @@ impl CommandHistoryStore {
         Ok(())
     }
 
-    pub fn sync_profile(&self, profile: Uuid) -> io::Result<()> {
+    pub fn sync_profile(&self, profile: HistorySource) -> io::Result<()> {
         let _write = self.files.write_guard.lock().unwrap();
         sync_profile(&self.files, &self.state, profile).map(|_| ())
     }
@@ -208,7 +212,7 @@ impl CommandHistoryStore {
             for profile in profiles {
                 state.pending_removals.insert(profile);
                 state.profiles.insert(
-                    profile,
+                    HistorySource::Ssh(profile),
                     ProfileHistory {
                         removed: true,
                         ..ProfileHistory::default()
@@ -240,7 +244,7 @@ impl Drop for CommandHistoryStore {
 
 pub(crate) struct CommandHistory {
     state: SharedHistory,
-    profile: Uuid,
+    pub(super) source: HistorySource,
     endpoint: Arc<str>,
 }
 
@@ -252,7 +256,7 @@ impl CommandHistory {
         }
         let history = state
             .profiles
-            .get_mut(&self.profile)
+            .get_mut(&self.source)
             .expect("open command history");
         if history.removed {
             return;
@@ -268,7 +272,7 @@ impl CommandHistory {
 
     pub(super) fn matching(&self, prefix: &str) -> Vec<Arc<str>> {
         let state = self.state.lock().unwrap();
-        state.profiles[&self.profile]
+        state.profiles[&self.source]
             .recent
             .iter()
             .filter(|record| record.endpoint == self.endpoint)
@@ -319,7 +323,11 @@ fn sync(files: &HistoryFiles, state: &SharedHistory, events: Option<&ssh::Events
     }
 }
 
-fn sync_profile(files: &HistoryFiles, state: &SharedHistory, profile: Uuid) -> io::Result<bool> {
+fn sync_profile(
+    files: &HistoryFiles,
+    state: &SharedHistory,
+    profile: HistorySource,
+) -> io::Result<bool> {
     let saved = files.read(profile)?;
     let mut state = state.lock().unwrap();
     Ok(state
@@ -361,7 +369,11 @@ fn flush(files: &HistoryFiles, state: &SharedHistory) {
     }
 }
 
-fn flush_profile(files: &HistoryFiles, state: &SharedHistory, profile: Uuid) -> io::Result<()> {
+fn flush_profile(
+    files: &HistoryFiles,
+    state: &SharedHistory,
+    profile: HistorySource,
+) -> io::Result<()> {
     // Release the history mutex before waiting on the filesystem.
     let (mut pending, needs_save) = {
         let mut state = state.lock().unwrap();
@@ -399,7 +411,7 @@ struct HistoryFiles {
 }
 
 impl HistoryFiles {
-    fn read(&self, profile: Uuid) -> io::Result<StoredHistory> {
+    fn read(&self, profile: HistorySource) -> io::Result<StoredHistory> {
         if self.is_removed(profile)? {
             return Ok(StoredHistory {
                 removed: true,
@@ -412,7 +424,7 @@ impl HistoryFiles {
         }
     }
 
-    fn load(&self, profile: Uuid) -> io::Result<ProfileHistory> {
+    fn load(&self, profile: HistorySource) -> io::Result<ProfileHistory> {
         if self.is_removed(profile)? {
             return Ok(ProfileHistory {
                 removed: true,
@@ -434,14 +446,14 @@ impl HistoryFiles {
         })
     }
 
-    fn read_previous(&self, profile: Uuid) -> io::Result<StoredHistory> {
+    fn read_previous(&self, profile: HistorySource) -> io::Result<StoredHistory> {
         if self.previous_root == self.root {
             return Ok(StoredHistory::default());
         }
         Ok(read_history(&history_file(&self.previous_root, profile))?.unwrap_or_default())
     }
 
-    fn save(&self, profile: Uuid, pending: &VecDeque<Record>) -> io::Result<()> {
+    fn save(&self, profile: HistorySource, pending: &VecDeque<Record>) -> io::Result<()> {
         let _lock = storage::lock(&self.root, &format!("{profile}.lock"))?;
         if self.is_removed(profile)? {
             return Ok(());
@@ -463,7 +475,12 @@ impl HistoryFiles {
         write_history(&path, &mut history)
     }
 
-    fn delete(&self, profile: Uuid, keys: &HashSet<String>, cutoff: SystemTime) -> io::Result<()> {
+    fn delete(
+        &self,
+        profile: HistorySource,
+        keys: &HashSet<String>,
+        cutoff: SystemTime,
+    ) -> io::Result<()> {
         let lock_name = format!("{profile}.lock");
         let _lock = storage::lock(&self.root, &lock_name)?;
         if self.is_removed(profile)? {
@@ -484,15 +501,16 @@ impl HistoryFiles {
         write_history(&path, &mut history)
     }
 
-    fn removal_marker(&self, profile: Uuid) -> PathBuf {
+    fn removal_marker(&self, profile: HistorySource) -> PathBuf {
         self.root.join(format!("{profile}.removed"))
     }
 
-    fn is_removed(&self, profile: Uuid) -> io::Result<bool> {
+    fn is_removed(&self, profile: HistorySource) -> io::Result<bool> {
         self.removal_marker(profile).try_exists()
     }
 
     fn remove_profile(&self, profile: Uuid) -> io::Result<()> {
+        let profile = HistorySource::Ssh(profile);
         let lock_name = format!("{profile}.lock");
         let _lock = storage::lock(&self.root, &lock_name)?;
         let marker = self.removal_marker(profile);
@@ -549,7 +567,7 @@ impl StoredHistory {
     }
 }
 
-fn history_file(root: &Path, profile: Uuid) -> PathBuf {
+fn history_file(root: &Path, profile: HistorySource) -> PathBuf {
     root.join(format!("{profile}.json"))
 }
 
@@ -617,7 +635,7 @@ mod tests {
     fn saves_submitted_commands_while_they_are_running() {
         let root = tempfile::tempdir().unwrap();
         let store = CommandHistoryStore::new(root.path(), root.path(), None);
-        let profile = Uuid::new_v4();
+        let profile = HistorySource::Ssh(Uuid::new_v4());
         let endpoint = "user@server:22";
         let terminal = Terminal::new(
             Size {
@@ -625,6 +643,7 @@ mod tests {
                 rows: 8,
             },
             Some(store.open(profile, endpoint.into())),
+            None,
         );
         let command = "tail -f /plm/local/logs/plm-283inst-app/plm-283inst-app.log";
         let _ = terminal.advance(b"user@server:~$ ");
@@ -657,12 +676,61 @@ mod tests {
         assert_eq!(interrupted[0].command.as_ref(), command);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn uses_the_accepted_powershell_input_with_a_custom_prompt() {
+        use crate::{local::Shell, terminal::WindowsShell};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = CommandHistoryStore::new(root.path(), root.path(), None);
+        let source = HistorySource::Local(Shell::PowerShell);
+        let endpoint = Shell::PowerShell.name();
+        let terminal = Terminal::new(
+            Size::default(),
+            Some(store.open(source, endpoint.into())),
+            Some(WindowsShell::PowerShell),
+        );
+
+        let _ = terminal.advance(b"PS C:\\> ");
+        let _ = terminal.advance(b"Get-Date\x1b[38;5;123m -Format o\x1b[0m\x1b[9G");
+        terminal
+            .send_input(Input::Key(b"\r".to_vec()), |_, _| Ok(()))
+            .unwrap();
+        let _ = terminal.advance(b"\x1b[17G\x1b[K\r\ndev> ");
+
+        let _ = terminal.advance(b"Get-");
+        let suggestions = terminal.command_suggestions(false);
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].command(), "Get-Date");
+
+        let _ = terminal.advance(b"Location");
+        terminal
+            .send_input(Input::Key(b"\r".to_vec()), |_, _| Ok(()))
+            .unwrap();
+        let _ = terminal.advance(b"\r\ndev> ");
+
+        let _ = terminal.advance(b"Write-Output (\x1b[6G");
+        terminal
+            .send_input(Input::Key(b"\r".to_vec()), |_, _| Ok(()))
+            .unwrap();
+        let _ = terminal.advance(b"\r\n>> 'example')");
+        terminal
+            .send_input(Input::Key(b"\r".to_vec()), |_, _| Ok(()))
+            .unwrap();
+        let _ = terminal.advance(b"\r\nexample\r\ndev> ");
+
+        store.flush_profile(source).unwrap();
+        let saved = store.saved_commands(source, endpoint).unwrap();
+        let commands: Vec<_> = saved.iter().map(|entry| entry.command.as_ref()).collect();
+        assert_eq!(commands, ["Get-Location", "Get-Date"]);
+    }
+
     #[test]
     fn deleting_saved_commands_keeps_unselected_history() {
         let root = tempfile::tempdir().unwrap();
         let config_dir = root.path().join("config");
         let program_dir = root.path().join("program");
-        let profile = Uuid::new_v4();
+        let profile = HistorySource::Ssh(Uuid::new_v4());
         let endpoint = "user@server:22";
         let previous = CommandHistoryStore::new(&config_dir, &config_dir, None);
         previous.open(profile, endpoint.into()).record(Entry {
@@ -737,7 +805,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config_dir = root.path().join("config");
         let program_dir = root.path().join("program");
-        let profile = Uuid::new_v4();
+        let profile = HistorySource::Ssh(Uuid::new_v4());
         let endpoint = "user@server:22";
         let previous_root = config_dir.join("command-history");
         fs::create_dir_all(&previous_root).unwrap();
@@ -766,7 +834,7 @@ mod tests {
     #[test]
     fn rewrites_old_history_without_directories_and_keeps_one_copy_per_endpoint() {
         let root = tempfile::tempdir().unwrap();
-        let profile = Uuid::new_v4();
+        let profile = HistorySource::Ssh(Uuid::new_v4());
         let endpoint = "user@server:22";
         let history_root = root.path().join("command-history");
         fs::create_dir_all(&history_root).unwrap();
@@ -798,14 +866,14 @@ mod tests {
     #[test]
     fn shares_history_and_preserves_records_from_independent_writers() {
         let root = tempfile::tempdir().unwrap();
-        let profile = Uuid::new_v4();
+        let profile = HistorySource::Ssh(Uuid::new_v4());
         let endpoint = "user@server:22";
         let first = CommandHistoryStore::new(root.path(), root.path(), None);
         let second = CommandHistoryStore::new(root.path(), root.path(), None);
         let first_tab = first.open(profile, endpoint.into());
         let other_tab = first.open(profile, endpoint.into());
         let other_endpoint = first.open(profile, "other@server:22".into());
-        let other_profile = first.open(Uuid::new_v4(), endpoint.into());
+        let other_profile = first.open(HistorySource::Ssh(Uuid::new_v4()), endpoint.into());
         let second_window = second.open(profile, endpoint.into());
 
         first_tab.record(Entry {
@@ -834,7 +902,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config_dir = root.path().join("config");
         let program_dir = root.path().join("program");
-        let profile = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let profile = HistorySource::Ssh(id);
         let endpoint = "user@server:22";
         let old = CommandHistoryStore::new(&config_dir, &config_dir, None);
         old.open(profile, endpoint.into()).record(Entry {
@@ -854,7 +923,7 @@ mod tests {
             command: Arc::from("git diff"),
         });
 
-        current.remove_profiles(vec![profile]).unwrap();
+        current.remove_profiles(vec![id]).unwrap();
         assert!(tab.matching("git ").is_empty());
         other_window.flush_profile(profile).unwrap();
         other_window.sync_profile(profile).unwrap();

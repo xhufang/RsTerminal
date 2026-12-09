@@ -1,10 +1,11 @@
 mod store;
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-use super::SelectionPoint;
+use super::{SelectionPoint, WindowsShell};
 
 pub(crate) use store::{CommandHistory, CommandHistoryStore, SavedCommand};
 
@@ -48,6 +49,42 @@ const GIT_COMMANDS: &[&str] = &[
     "git stash",
     "git remote",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HistorySource {
+    Ssh(Uuid),
+    #[cfg(windows)]
+    Local(crate::local::Shell),
+}
+
+impl HistorySource {
+    pub(super) fn matches_prompt(self, windows_shell: Option<WindowsShell>) -> bool {
+        match self {
+            Self::Ssh(_) => windows_shell.is_none(),
+            #[cfg(windows)]
+            Self::Local(shell) => windows_shell == Some(shell.windows_shell()),
+        }
+    }
+
+    pub(crate) fn uses_builtins(self) -> bool {
+        matches!(self, Self::Ssh(_))
+    }
+}
+
+impl fmt::Display for HistorySource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ssh(id) => write!(formatter, "{id}"),
+            #[cfg(windows)]
+            Self::Local(shell) => formatter.write_str(match shell {
+                crate::local::Shell::Cmd => "local-cmd",
+                crate::local::Shell::AdminCmd => "local-admin-cmd",
+                crate::local::Shell::PowerShell => "local-powershell",
+                crate::local::Shell::AdminPowerShell => "local-admin-powershell",
+            }),
+        }
+    }
+}
 
 pub(super) fn builtins(prefix: &str) -> impl Iterator<Item = &'static str> {
     let commands = if prefix.starts_with("git ") {
@@ -110,6 +147,23 @@ pub(super) struct Entry {
     pub command: Arc<str>,
 }
 
+impl Entry {
+    pub fn from_input(text: &str) -> Option<Self> {
+        (!text.is_empty()
+            && text.len() <= MAX_COMMAND_BYTES
+            && !text.starts_with(char::is_whitespace)
+            && !text.chars().any(char::is_control))
+        .then(|| Self {
+            command: Arc::from(text),
+        })
+    }
+}
+
+pub(super) enum Submission {
+    Ready(Entry),
+    AwaitPrompt,
+}
+
 pub(super) struct History {
     commands: CommandHistory,
     pub last_input_at: Option<u64>,
@@ -127,6 +181,10 @@ impl History {
 
     pub fn record(&self, entry: Entry) {
         self.commands.record(entry);
+    }
+
+    pub fn source(&self) -> HistorySource {
+        self.commands.source
     }
 
     pub fn matching(&self, prefix: &str) -> Vec<Arc<str>> {
