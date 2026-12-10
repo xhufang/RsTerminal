@@ -605,6 +605,35 @@ impl Terminal {
         let mut release_report = None;
         let mut typed_text = None;
         let filled_suggestion = matches!(&input, Input::AcceptSuggestion(_));
+        let was_browsing_history = terminal
+            .recommendations
+            .as_ref()
+            .is_some_and(|history| history.browsing_shell_history);
+        // Moving within a recalled command should keep the history keys with the shell.
+        let browsing_shell_history = match &input {
+            Input::Key(bytes) => match bytes.as_slice() {
+                [b'\x1b', b'[' | b'O', b'A' | b'B'] => true,
+                [b'\x1b', b'[' | b'O', b'C' | b'D' | b'H' | b'F'] => was_browsing_history,
+                _ => false,
+            },
+            Input::ProtocolKey { key, .. } => match key.key.as_ref() {
+                Key::Named(Named::ArrowUp | Named::ArrowDown) => key.modifiers.is_empty(),
+                Key::Named(
+                    Named::ArrowLeft
+                    | Named::ArrowRight
+                    | Named::Home
+                    | Named::End
+                    | Named::Shift
+                    | Named::Control
+                    | Named::Alt
+                    | Named::Super
+                    | Named::Hyper
+                    | Named::Meta,
+                ) => was_browsing_history,
+                _ => false,
+            },
+            _ => false,
+        };
         let (bytes, command) = match input {
             Input::Bytes(bytes) => (bytes, None),
             Input::ProtocolKey {
@@ -861,6 +890,7 @@ impl Terminal {
         if let Some(history) = &mut terminal.recommendations {
             history.last_input_at = Some(output_revision);
             history.filled_suggestion = filled_suggestion;
+            history.browsing_shell_history = browsing_shell_history;
             if let Some(recommendation::Submission::Ready(entry)) = recommendation {
                 history.record(entry);
             }
@@ -1109,10 +1139,13 @@ impl Terminal {
         let Some(history) = &terminal.recommendations else {
             return Vec::new();
         };
+        if !history_only && (history.filled_suggestion || history.browsing_shell_history) {
+            return Vec::new();
+        }
         let Some((prefix, origin)) = terminal.recommendation_context() else {
             return Vec::new();
         };
-        if !history_only && (prefix.is_empty() || history.filled_suggestion) {
+        if !history_only && prefix.is_empty() {
             return Vec::new();
         }
         let prefix: Arc<str> = prefix.into();

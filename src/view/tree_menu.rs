@@ -106,7 +106,7 @@ pub(super) fn tab_menu(
             })
             .collect(),
         Message::CloseTabMenu,
-        218,
+        248,
         colors,
     )
 }
