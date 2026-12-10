@@ -168,6 +168,7 @@ pub(super) struct History {
     commands: CommandHistory,
     pub last_input_at: Option<u64>,
     pub filled_suggestion: bool,
+    pub browsing_shell_history: bool,
 }
 
 impl History {
@@ -176,6 +177,7 @@ impl History {
             commands,
             last_input_at: None,
             filled_suggestion: false,
+            browsing_shell_history: false,
         }
     }
 
