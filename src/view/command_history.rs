@@ -1,4 +1,11 @@
+#[cfg(windows)]
+use std::time::Duration;
+
+#[cfg(windows)]
+use iced::border;
 use iced::widget::{Column, column, container, row, scrollable, text, text_input};
+#[cfg(windows)]
+use iced::widget::{progress_bar, tooltip};
 use iced::{Alignment, Element, Length, Size};
 
 use super::{
@@ -6,8 +13,12 @@ use super::{
     vertical_rule,
 };
 use crate::icons::Icon;
+#[cfg(windows)]
+use crate::model::CommandHistoryLocation;
 use crate::model::{CommandHistoryAction, CommandHistoryDialog, Workspace};
 use crate::style::*;
+#[cfg(windows)]
+use crate::terminal::HistoryRelocationProgress;
 use crate::{
     COMMAND_HISTORY_CONNECTION_SEARCH, COMMAND_HISTORY_LIST, COMMAND_HISTORY_SEARCH, Message,
 };
@@ -124,7 +135,11 @@ fn panel<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .style(scroll_thumb);
-    let cancel = Message::CommandHistory(CommandHistoryAction::Cancel);
+    #[cfg(windows)]
+    let controls_enabled = !draft.location_busy();
+    #[cfg(not(windows))]
+    let controls_enabled = true;
+    let cancel = controls_enabled.then_some(Message::CommandHistory(CommandHistoryAction::Cancel));
     let marked = draft.marked_count();
     let mut footer = row![];
     if marked != 0 {
@@ -134,7 +149,7 @@ fn panel<'a>(
     let footer = footer
         .push(editor::dialog_actions(
             "OK",
-            Some(Message::CommandHistory(CommandHistoryAction::Confirm)),
+            controls_enabled.then_some(Message::CommandHistory(CommandHistoryAction::Confirm)),
             cancel.clone(),
             if marked == 0 { accent } else { danger },
         ))
@@ -156,13 +171,134 @@ fn panel<'a>(
     ]
     .spacing(8)
     .height(Length::Fill);
+    let content = Column::new().spacing(8).height(Length::Fill);
+    #[cfg(windows)]
+    let content = content.push(storage_row(&draft.location, colors));
     editor::dialog_card(
         "Command History",
-        column![panes, footer].spacing(8).height(Length::Fill),
-        Some(cancel),
+        content.push(panes).push(footer),
+        cancel,
         colors,
     )
     .width(size.width)
     .height(size.height)
     .into()
+}
+
+#[cfg(windows)]
+fn storage_row<'a>(
+    location: &'a CommandHistoryLocation,
+    colors: &'static Colors,
+) -> Element<'a, Message> {
+    let path = location.directory.as_ref().map_or_else(
+        || "Unavailable".to_owned(),
+        |directory| directory.to_string_lossy().into_owned(),
+    );
+    let value = container(super::clipped_text(
+        interface_text(path.clone()).size(12).color(colors.ink),
+    ))
+    .width(Length::Fill)
+    .center_y(24)
+    .padding([0, 8])
+    .style(move |_| container::Style {
+        border: border::rounded(4).width(1).color(colors.rule),
+        ..surface(colors.window)
+    });
+    let value = tooltip(
+        value,
+        container(
+            interface_text(path)
+                .size(12)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .max_width(440.0),
+        tooltip::Position::Bottom,
+    )
+    .padding(6)
+    .delay(Duration::from_millis(400))
+    .style(move |_| container::Style {
+        border: border::rounded(4),
+        ..surface(colors.tooltip)
+    });
+    let change_location: Element<'a, Message> = control(
+        Icon::Folder,
+        if location.busy() {
+            colors.secondary
+        } else {
+            colors.tool
+        },
+        30,
+        24,
+        (!location.busy()).then_some(Message::CommandHistory(
+            CommandHistoryAction::ChooseLocation,
+        )),
+        "Change command history location",
+        quiet,
+    );
+    let mut summary = row![
+        interface_text("Storage location")
+            .size(12)
+            .color(colors.secondary),
+        value,
+        change_location,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if location.synced {
+        summary = summary.push(interface_text("Synced").size(12).color(colors.secondary));
+    }
+    let mut content = column![summary].spacing(4);
+    if let Some(error) = &location.error {
+        content = content.push(
+            interface_text(error)
+                .size(12)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .color(colors.error),
+        );
+    }
+    container(content).max_width(620.0).into()
+}
+
+#[cfg(windows)]
+pub(super) fn relocation_progress(
+    progress: HistoryRelocationProgress,
+    colors: &'static Colors,
+) -> Element<'static, Message> {
+    let (label, fraction, copied) = match progress {
+        HistoryRelocationProgress::CheckingDirectory => ("Checking folder permissions…", 0.0, None),
+        HistoryRelocationProgress::PreparingHistory => ("Preparing command history…", 0.0, None),
+        HistoryRelocationProgress::Copying { completed, total } => (
+            "Syncing history files…",
+            (completed + 1) as f32 / (total + 2) as f32,
+            Some((completed, total)),
+        ),
+        HistoryRelocationProgress::Switching { total } => (
+            "Saving the new location…",
+            (total + 1) as f32 / (total + 2) as f32,
+            (total != 0).then_some((total, total)),
+        ),
+    };
+    let mut detail = row![interface_text(label).color(colors.ink).width(Length::Fill)].spacing(8);
+    if let Some((completed, total)) = copied {
+        detail =
+            detail.push(interface_text(format!("{completed} / {total}")).color(colors.secondary));
+    }
+    editor::dialog_panel(
+        "Changing command history location",
+        column![
+            detail,
+            progress_bar(0.0..=1.0, fraction)
+                .length(Length::Fill)
+                .girth(7)
+                .style(move |_| progress_bar::Style {
+                    background: colors.rule.into(),
+                    bar: colors.accent.into(),
+                    border: border::rounded(3),
+                }),
+        ]
+        .spacing(8),
+        460,
+        None,
+        colors,
+    )
 }

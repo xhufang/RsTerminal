@@ -1,12 +1,17 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::fs;
 use std::io;
+#[cfg(windows)]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(windows)]
+use iced::futures::{Stream, StreamExt, channel::oneshot, stream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -18,8 +23,25 @@ use super::{Entry, HISTORY_LIMIT, HistorySource, LIST_LIMIT, MAX_COMMAND_BYTES, 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 const FORMAT_VERSION: u32 = 1;
+const LOCATION_FILE: &str = "command-history-location.json";
 
 type SharedHistory = Arc<Mutex<HistoryState>>;
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryRelocationProgress {
+    CheckingDirectory,
+    PreparingHistory,
+    Copying { completed: usize, total: usize },
+    Switching { total: usize },
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+pub(crate) enum HistoryRelocationUpdate {
+    Progress(HistoryRelocationProgress),
+    Finished(Result<PathBuf, String>),
+}
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct Record {
@@ -27,11 +49,21 @@ struct Record {
     entry: Entry,
     #[serde(default)]
     recorded_at: Option<SystemTime>,
+    #[serde(default = "initial_use_count")]
+    use_count: u64,
+}
+
+fn initial_use_count() -> u64 {
+    1
 }
 
 impl Record {
     fn is_after(&self, cutoff: SystemTime) -> bool {
         self.recorded_at.is_some_and(|recorded| recorded > cutoff)
+    }
+
+    fn usage_rank(&self) -> Reverse<(u64, Option<SystemTime>)> {
+        Reverse((self.use_count, self.recorded_at))
     }
 
     fn key(&self) -> String {
@@ -58,6 +90,7 @@ pub(crate) struct SavedCommand {
 #[derive(Default)]
 struct ProfileHistory {
     recent: VecDeque<Record>,
+    // Keep each unsaved submission so a deletion cutoff can filter them individually.
     pending: VecDeque<Record>,
     needs_save: bool,
     removed: bool,
@@ -111,6 +144,7 @@ impl CommandHistoryStore {
         let files = HistoryFiles {
             root: program_dir.join("command-history"),
             previous_root: config_dir.join("command-history"),
+            config_dir: config_dir.to_owned(),
             write_guard: Arc::default(),
         };
         let state = SharedHistory::default();
@@ -171,16 +205,59 @@ impl CommandHistoryStore {
         flush_profile(&self.files, &self.state, profile)
     }
 
+    #[cfg(windows)]
+    pub fn location(&self) -> io::Result<PathBuf> {
+        Ok(self.files.active()?.root)
+    }
+
+    #[cfg(windows)]
+    pub fn relocate(
+        &self,
+        directory: PathBuf,
+    ) -> impl Stream<Item = HistoryRelocationUpdate> + use<> {
+        let files = self.files.clone();
+        let state = self.state.clone();
+        let (progress, updates) = iced::futures::channel::mpsc::unbounded();
+        let (done, result) = oneshot::channel();
+        let start_error = thread::Builder::new()
+            .name("rs-terminal-history-relocation".into())
+            .spawn(move || {
+                let result = files
+                    .relocate(&state, &directory, |stage| {
+                        let _ = progress.unbounded_send(stage);
+                    })
+                    .map_err(|error| error.to_string());
+                let _ = done.send(result);
+            })
+            .err();
+        updates
+            .map(HistoryRelocationUpdate::Progress)
+            .chain(stream::once(async move {
+                let result = match start_error {
+                    Some(error) => Err(error.to_string()),
+                    None => result
+                        .await
+                        .unwrap_or_else(|_| Err("The history copy ended unexpectedly.".into())),
+                };
+                HistoryRelocationUpdate::Finished(result)
+            }))
+    }
+
     pub fn saved_commands(
         &self,
         profile: HistorySource,
         endpoint: &str,
     ) -> io::Result<Vec<SavedCommand>> {
-        let history = self.files.read(profile)?;
-        Ok(history
+        let mut records: Vec<_> = self
+            .files
+            .read(profile)?
             .recent
             .into_iter()
             .filter(|record| record.endpoint.as_ref() == endpoint)
+            .collect();
+        records.sort_by_key(Record::usage_rank);
+        Ok(records
+            .into_iter()
             .map(|record| SavedCommand {
                 key: record.key(),
                 command: record.entry.command,
@@ -190,12 +267,9 @@ impl CommandHistoryStore {
 
     pub fn delete(&self, profile: HistorySource, keys: &HashSet<String>) -> io::Result<()> {
         let _write = self.files.write_guard.lock().unwrap();
-        let cutoff = SystemTime::now();
-        self.files.delete(profile, keys, cutoff)?;
+        let saved = self.files.delete(profile, keys)?;
         if let Some(history) = self.state.lock().unwrap().profiles.get_mut(&profile) {
-            let keep = |record: &Record| record.is_after(cutoff) || !keys.contains(&record.key());
-            history.recent.retain(keep);
-            history.pending.retain(keep);
+            history.sync(saved);
         }
         Ok(())
     }
@@ -265,29 +339,41 @@ impl CommandHistory {
             endpoint: self.endpoint.clone(),
             entry,
             recorded_at: Some(SystemTime::now()),
+            use_count: 1,
         };
         remember(&mut history.recent, record.clone());
-        remember(&mut history.pending, record);
+        history.pending.push_front(record);
     }
 
-    pub(super) fn matching(&self, prefix: &str) -> Vec<Arc<str>> {
+    pub(super) fn matching(&self, prefix: &str, rank_by_usage: bool) -> Vec<Arc<str>> {
         let state = self.state.lock().unwrap();
-        state.profiles[&self.source]
-            .recent
-            .iter()
-            .filter(|record| record.endpoint == self.endpoint)
-            .map(|record| &record.entry.command)
-            .filter(|command| is_match(command, prefix))
+        let matching = state.profiles[&self.source].recent.iter().filter(|record| {
+            record.endpoint == self.endpoint && is_match(&record.entry.command, prefix)
+        });
+        if !rank_by_usage {
+            return matching
+                .take(LIST_LIMIT)
+                .map(|record| record.entry.command.clone())
+                .collect();
+        }
+        let mut ranked: Vec<_> = matching.collect();
+        ranked.sort_by_key(|record| record.usage_rank());
+        ranked
+            .into_iter()
             .take(LIST_LIMIT)
-            .cloned()
+            .map(|record| record.entry.command.clone())
             .collect()
     }
 }
 
-fn remember(records: &mut VecDeque<Record>, record: Record) {
-    records.retain(|previous| {
-        previous.endpoint != record.endpoint || previous.entry.command != record.entry.command
-    });
+fn remember(records: &mut VecDeque<Record>, mut record: Record) {
+    if let Some(index) = records.iter().position(|previous| {
+        previous.endpoint == record.endpoint && previous.entry.command == record.entry.command
+    }) && let Some(previous) = records.remove(index)
+    {
+        record.use_count = record.use_count.saturating_add(previous.use_count);
+        record.recorded_at = record.recorded_at.max(previous.recorded_at);
+    }
     records.push_front(record);
     records.truncate(HISTORY_LIMIT);
 }
@@ -393,10 +479,7 @@ fn flush_profile(
             .profiles
             .get_mut(&profile)
             .expect("open command history");
-        for record in history.pending.drain(..).rev() {
-            remember(&mut pending, record);
-        }
-        history.pending = pending;
+        history.pending.append(&mut pending);
         history.needs_save |= needs_save;
         return Err(error);
     }
@@ -407,11 +490,140 @@ fn flush_profile(
 struct HistoryFiles {
     root: PathBuf,
     previous_root: PathBuf,
+    config_dir: PathBuf,
     write_guard: Arc<Mutex<()>>,
 }
 
 impl HistoryFiles {
+    fn active(&self) -> io::Result<Self> {
+        let mut files = self.clone();
+        match fs::read(self.config_dir.join(LOCATION_FILE)) {
+            Ok(bytes) => {
+                let root: PathBuf = serde_json::from_slice(&bytes)?;
+                if !root.is_absolute() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "The history path must be absolute.",
+                    ));
+                }
+                files.previous_root = root.clone();
+                files.root = root;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(files)
+    }
+
+    fn lock_location(&self) -> io::Result<fs::File> {
+        storage::lock(&self.config_dir, "command-history-location.lock")
+    }
+
+    #[cfg(windows)]
+    fn relocate(
+        &self,
+        state: &SharedHistory,
+        directory: &Path,
+        mut progress: impl FnMut(HistoryRelocationProgress),
+    ) -> io::Result<PathBuf> {
+        if !directory.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose an absolute folder path.",
+            ));
+        }
+        check_writable(directory).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Cannot write to {}. {error}", directory.display()),
+            )
+        })?;
+        progress(HistoryRelocationProgress::PreparingHistory);
+
+        let _write = self.write_guard.lock().unwrap();
+        let _location = self.lock_location()?;
+        let source = self.active()?;
+        let selected = directory.canonicalize()?;
+        if source
+            .root
+            .canonicalize()
+            .is_ok_and(|root| root == selected)
+        {
+            return Ok(source.root);
+        }
+
+        let (pending, removals) = {
+            let state = state.lock().unwrap();
+            let pending: HashMap<_, _> = state
+                .profiles
+                .iter()
+                .filter(|(_, history)| !history.pending.is_empty())
+                .map(|(&profile, history)| (profile, history.pending.clone()))
+                .collect();
+            (pending, state.pending_removals.clone())
+        };
+        let mut profiles = HashSet::new();
+        collect_history_profiles(&source.root, &mut profiles)?;
+        if source.previous_root != source.root {
+            collect_history_profiles(&source.previous_root, &mut profiles)?;
+        }
+        profiles.extend(pending.keys().copied());
+        profiles.extend(removals.iter().copied().map(HistorySource::Ssh));
+
+        let destination = new_history_directory(directory).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "Could not create a history folder in {}. {error}",
+                    directory.display()
+                ),
+            )
+        })?;
+        let total = profiles.len();
+        if total != 0 {
+            progress(HistoryRelocationProgress::Copying {
+                completed: 0,
+                total,
+            });
+        }
+        for (index, profile) in profiles.into_iter().enumerate() {
+            let removed = matches!(profile, HistorySource::Ssh(id) if removals.contains(&id));
+            if removed || source.is_removed(profile)? {
+                storage::replace(&destination.path().join(format!("{profile}.removed")), b"")?;
+            } else {
+                let mut history = source.read_at_root(profile)?;
+                if let Some(records) = pending.get(&profile) {
+                    history.apply_pending(records);
+                }
+                write_history(&history_file(destination.path(), profile), &mut history)?;
+            }
+            progress(HistoryRelocationProgress::Copying {
+                completed: index + 1,
+                total,
+            });
+        }
+
+        progress(HistoryRelocationProgress::Switching { total });
+        let location = serde_json::to_vec(destination.path())?;
+        storage::replace(&self.config_dir.join(LOCATION_FILE), &location)?;
+        let destination = destination.keep();
+        let mut state = state.lock().unwrap();
+        for (profile, records) in pending {
+            if let Some(history) = state.profiles.get_mut(&profile) {
+                // New submissions arrived at the front while the snapshot was being copied.
+                history
+                    .pending
+                    .truncate(history.pending.len() - records.len());
+            }
+        }
+        Ok(destination)
+    }
+
     fn read(&self, profile: HistorySource) -> io::Result<StoredHistory> {
+        self.active()?.read_at_root(profile)
+    }
+
+    fn read_at_root(&self, profile: HistorySource) -> io::Result<StoredHistory> {
         if self.is_removed(profile)? {
             return Ok(StoredHistory {
                 removed: true,
@@ -425,6 +637,10 @@ impl HistoryFiles {
     }
 
     fn load(&self, profile: HistorySource) -> io::Result<ProfileHistory> {
+        self.active()?.load_at_root(profile)
+    }
+
+    fn load_at_root(&self, profile: HistorySource) -> io::Result<ProfileHistory> {
         if self.is_removed(profile)? {
             return Ok(ProfileHistory {
                 removed: true,
@@ -454,6 +670,11 @@ impl HistoryFiles {
     }
 
     fn save(&self, profile: HistorySource, pending: &VecDeque<Record>) -> io::Result<()> {
+        let _location = self.lock_location()?;
+        self.active()?.save_at_root(profile, pending)
+    }
+
+    fn save_at_root(&self, profile: HistorySource, pending: &VecDeque<Record>) -> io::Result<()> {
         let _lock = storage::lock(&self.root, &format!("{profile}.lock"))?;
         if self.is_removed(profile)? {
             return Ok(());
@@ -467,38 +688,45 @@ impl HistoryFiles {
             Some(history) => history,
             None => self.read_previous(profile)?,
         };
-        for record in pending.iter().rev() {
-            if history.keeps(record) {
-                remember(&mut history.recent, record.clone());
-            }
-        }
+        history.apply_pending(pending);
         write_history(&path, &mut history)
     }
 
-    fn delete(
+    fn delete(&self, profile: HistorySource, keys: &HashSet<String>) -> io::Result<StoredHistory> {
+        let _location = self.lock_location()?;
+        self.active()?.delete_at_root(profile, keys)
+    }
+
+    fn delete_at_root(
         &self,
         profile: HistorySource,
         keys: &HashSet<String>,
-        cutoff: SystemTime,
-    ) -> io::Result<()> {
+    ) -> io::Result<StoredHistory> {
         let lock_name = format!("{profile}.lock");
         let _lock = storage::lock(&self.root, &lock_name)?;
         if self.is_removed(profile)? {
-            return Ok(());
+            return Ok(StoredHistory {
+                removed: true,
+                ..StoredHistory::default()
+            });
         }
         let previous = history_file(&self.previous_root, profile);
-        if self.previous_root != self.root && previous.try_exists()? {
-            let _lock = storage::lock(&self.previous_root, &lock_name)?;
-            if let Some(mut history) = read_history(&previous)? {
-                history.delete(keys, cutoff);
-                write_history(&previous, &mut history)?;
-            }
+        let previous_lock = (self.previous_root != self.root && previous.try_exists()?)
+            .then(|| storage::lock(&self.previous_root, &lock_name))
+            .transpose()?;
+        let cutoff = SystemTime::now();
+        if previous_lock.is_some()
+            && let Some(mut history) = read_history(&previous)?
+        {
+            history.delete(keys, cutoff);
+            write_history(&previous, &mut history)?;
         }
 
         let path = history_file(&self.root, profile);
-        let mut history = self.read(profile)?;
+        let mut history = self.read_at_root(profile)?;
         history.delete(keys, cutoff);
-        write_history(&path, &mut history)
+        write_history(&path, &mut history)?;
+        Ok(history)
     }
 
     fn removal_marker(&self, profile: HistorySource) -> PathBuf {
@@ -510,6 +738,11 @@ impl HistoryFiles {
     }
 
     fn remove_profile(&self, profile: Uuid) -> io::Result<()> {
+        let _location = self.lock_location()?;
+        self.active()?.remove_profile_at_root(profile)
+    }
+
+    fn remove_profile_at_root(&self, profile: Uuid) -> io::Result<()> {
         let profile = HistorySource::Ssh(profile);
         let lock_name = format!("{profile}.lock");
         let _lock = storage::lock(&self.root, &lock_name)?;
@@ -557,6 +790,14 @@ impl StoredHistory {
                     .is_none_or(|&cutoff| record.is_after(cutoff)))
     }
 
+    fn apply_pending(&mut self, pending: &VecDeque<Record>) {
+        for record in pending.iter().rev() {
+            if self.keeps(record) {
+                remember(&mut self.recent, record.clone());
+            }
+        }
+    }
+
     fn delete(&mut self, keys: &HashSet<String>, cutoff: SystemTime) {
         for key in keys {
             let latest = self.deleted.entry(key.clone()).or_insert(cutoff);
@@ -565,6 +806,62 @@ impl StoredHistory {
         self.recent
             .retain(|record| !keys.contains(&record.key()) || record.is_after(cutoff));
     }
+}
+
+#[cfg(windows)]
+fn check_writable(directory: &Path) -> io::Result<()> {
+    let mut probe = tempfile::NamedTempFile::new_in(directory)?;
+    probe.write_all(b"RsTerminal")?;
+    probe.as_file().sync_all()?;
+    probe.close()
+}
+
+#[cfg(windows)]
+fn new_history_directory(parent: &Path) -> io::Result<tempfile::TempDir> {
+    // Keep any existing history in the chosen folder intact.
+    match tempfile::Builder::new()
+        .prefix("command-history")
+        .rand_bytes(0)
+        .tempdir_in(parent)
+    {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => tempfile::Builder::new()
+            .prefix("command-history-")
+            .tempdir_in(parent),
+        result => result,
+    }
+}
+
+#[cfg(windows)]
+fn collect_history_profiles(
+    directory: &Path,
+    profiles: &mut HashSet<HistorySource>,
+) -> io::Result<()> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("json" | "removed")
+        ) {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if let Ok(id) = Uuid::parse_str(name) {
+            profiles.insert(HistorySource::Ssh(id));
+        } else if let Some(shell) = crate::local::Shell::ALL
+            .into_iter()
+            .find(|shell| shell.name() == name)
+        {
+            profiles.insert(HistorySource::Local(shell));
+        }
+    }
+    Ok(())
 }
 
 fn history_file(root: &Path, profile: HistorySource) -> PathBuf {
@@ -752,7 +1049,7 @@ mod tests {
         current.flush_profile(profile).unwrap();
         let other_window = CommandHistoryStore::new(&program_dir, &config_dir, None);
         let other_window_tab = other_window.open(profile, endpoint.into());
-        assert_eq!(other_window_tab.matching("git ").len(), 2);
+        assert_eq!(other_window_tab.matching("git ", true).len(), 2);
         let saved = current.saved_commands(profile, endpoint).unwrap();
         assert_eq!(saved.len(), 2);
         let status = saved
@@ -763,12 +1060,15 @@ mod tests {
         current.delete(profile, &keys).unwrap();
         other_window.sync_profile(profile).unwrap();
         assert_eq!(
-            other_window_tab.matching("git "),
+            other_window_tab.matching("git ", true),
             [Arc::<str>::from("git log")]
         );
-        assert_eq!(other_tab.matching("git "), [Arc::<str>::from("git log")]);
         assert_eq!(
-            other_endpoint.matching("git "),
+            other_tab.matching("git ", true),
+            [Arc::<str>::from("git log")]
+        );
+        assert_eq!(
+            other_endpoint.matching("git ", true),
             [Arc::<str>::from("git diff")]
         );
 
@@ -779,19 +1079,22 @@ mod tests {
                 command: Arc::from("git status"),
             },
             recorded_at: Some(std::time::UNIX_EPOCH),
+            use_count: 1,
         }]);
         current.files.save(profile, &stale).unwrap();
         drop(current);
 
         let reopened = CommandHistoryStore::new(&program_dir, &config_dir, None);
         assert_eq!(
-            reopened.open(profile, endpoint.into()).matching("git "),
+            reopened
+                .open(profile, endpoint.into())
+                .matching("git ", true),
             [Arc::<str>::from("git log")],
         );
         assert_eq!(
             reopened
                 .open(profile, "other@server:22".into())
-                .matching("git "),
+                .matching("git ", true),
             [Arc::<str>::from("git diff")],
         );
         let previous = read_history(&history_file(&config_dir.join("command-history"), profile))
@@ -818,7 +1121,9 @@ mod tests {
 
         let current = CommandHistoryStore::new(&program_dir, &config_dir, None);
         assert_eq!(
-            current.open(profile, endpoint.into()).matching("git "),
+            current
+                .open(profile, endpoint.into())
+                .matching("git ", true),
             [Arc::<str>::from("git status")],
         );
         drop(current);
@@ -828,6 +1133,7 @@ mod tests {
             .unwrap();
         assert_eq!(copied.recent.len(), 1);
         assert_eq!(copied.recent[0].entry.command.as_ref(), "git status");
+        assert_eq!(copied.recent[0].use_count, 1);
         assert!(previous_path.is_file());
     }
 
@@ -848,7 +1154,10 @@ mod tests {
 
         let store = CommandHistoryStore::new(root.path(), root.path(), None);
         let history = store.open(profile, endpoint.into());
-        assert_eq!(history.matching("git "), [Arc::<str>::from("git status")]);
+        assert_eq!(
+            history.matching("git ", true),
+            [Arc::<str>::from("git status")]
+        );
         assert_eq!(store.saved_commands(profile, endpoint).unwrap().len(), 1);
         store.flush_profile(profile).unwrap();
 
@@ -876,25 +1185,127 @@ mod tests {
         let other_profile = first.open(HistorySource::Ssh(Uuid::new_v4()), endpoint.into());
         let second_window = second.open(profile, endpoint.into());
 
-        first_tab.record(Entry {
-            command: Arc::from("git status"),
-        });
-        assert_eq!(other_tab.matching("git "), [Arc::<str>::from("git status")],);
-        assert!(other_endpoint.matching("git ").is_empty());
-        assert!(other_profile.matching("git ").is_empty());
+        for _ in 0..2 {
+            first_tab.record(Entry {
+                command: Arc::from("git status"),
+            });
+        }
+        assert_eq!(
+            other_tab.matching("git ", true),
+            [Arc::<str>::from("git status")]
+        );
+        assert!(other_endpoint.matching("git ", true).is_empty());
+        assert!(other_profile.matching("git ", true).is_empty());
         drop(first);
 
-        second_window.record(Entry {
-            command: Arc::from("git log"),
-        });
+        for command in ["git status", "git log", "git diff"] {
+            second_window.record(Entry {
+                command: Arc::from(command),
+            });
+        }
         drop(second);
 
         let reopened = CommandHistoryStore::new(root.path(), root.path(), None);
         let history = reopened.open(profile, endpoint.into());
         assert_eq!(
-            history.matching("git "),
-            [Arc::<str>::from("git log"), Arc::<str>::from("git status")],
+            history.matching("git ", true),
+            ["git status", "git diff", "git log"].map(Arc::<str>::from),
         );
+        assert_eq!(
+            history.matching("git ", false),
+            ["git diff", "git log", "git status"].map(Arc::<str>::from),
+        );
+        let managed = reopened.saved_commands(profile, endpoint).unwrap();
+        let order: Vec<_> = managed.iter().map(|entry| entry.command.as_ref()).collect();
+        assert_eq!(order, ["git status", "git diff", "git log"]);
+        let saved = reopened.files.read(profile).unwrap();
+        let status = saved
+            .recent
+            .iter()
+            .find(|record| record.entry.command.as_ref() == "git status")
+            .unwrap();
+        assert_eq!(status.use_count, 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relocating_history_copies_pending_counts_and_redirects_other_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let program_dir = root.path().join("program");
+        let config_dir = root.path().join("config");
+        let target = root.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let existing = target.join("command-history");
+        fs::create_dir(&existing).unwrap();
+        let unrelated = existing.join("keep.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let current = CommandHistoryStore::new(&program_dir, &config_dir, None);
+        let other = CommandHistoryStore::new(&program_dir, &config_dir, None);
+        let profile = HistorySource::Ssh(Uuid::new_v4());
+        let inactive = HistorySource::Ssh(Uuid::new_v4());
+        let tab = current.open(profile, "user@server:22".into());
+        let other_tab = other.open(profile, "user@server:22".into());
+        let entry = Entry {
+            command: Arc::from("git status"),
+        };
+        other
+            .open(inactive, "user@other:22".into())
+            .record(entry.clone());
+        other.flush_profile(inactive).unwrap();
+        tab.record(entry.clone());
+        current.flush_profile(profile).unwrap();
+
+        let mut updates = Vec::new();
+        assert!(
+            current
+                .files
+                .relocate(&current.state, &unrelated, |stage| updates.push(stage))
+                .is_err()
+        );
+        assert!(updates.is_empty());
+        assert_eq!(current.location().unwrap(), current.files.root);
+
+        tab.record(entry.clone());
+        let destination = current
+            .files
+            .relocate(&current.state, &target, |stage| updates.push(stage))
+            .unwrap();
+        assert_eq!(
+            updates,
+            [
+                HistoryRelocationProgress::PreparingHistory,
+                HistoryRelocationProgress::Copying {
+                    completed: 0,
+                    total: 2
+                },
+                HistoryRelocationProgress::Copying {
+                    completed: 1,
+                    total: 2
+                },
+                HistoryRelocationProgress::Copying {
+                    completed: 2,
+                    total: 2
+                },
+                HistoryRelocationProgress::Switching { total: 2 },
+            ]
+        );
+        assert_eq!(destination.parent(), Some(target.as_path()));
+        assert_eq!(fs::read(&unrelated).unwrap().as_slice(), b"keep");
+        let backup_count = current.files.read_at_root(profile).unwrap().recent[0].use_count;
+        other_tab.record(entry);
+        current.flush_profile(profile).unwrap();
+        other.flush_profile(profile).unwrap();
+        drop(current);
+        drop(other);
+
+        let reopened = CommandHistoryStore::new(&program_dir, &config_dir, None);
+        assert_eq!(reopened.location().unwrap(), destination);
+        let migrated = reopened.files.read(profile).unwrap();
+        assert_eq!(migrated.recent[0].use_count, 3);
+        assert_eq!(reopened.files.read(inactive).unwrap().recent.len(), 1);
+        let backup = reopened.files.read_at_root(profile).unwrap();
+        assert_eq!(backup.recent[0].use_count, backup_count);
     }
 
     #[test]
@@ -924,10 +1335,10 @@ mod tests {
         });
 
         current.remove_profiles(vec![id]).unwrap();
-        assert!(tab.matching("git ").is_empty());
+        assert!(tab.matching("git ", true).is_empty());
         other_window.flush_profile(profile).unwrap();
         other_window.sync_profile(profile).unwrap();
-        assert!(other_tab.matching("git ").is_empty());
+        assert!(other_tab.matching("git ", true).is_empty());
         assert!(!history_file(&current.files.root, profile).exists());
         assert!(!history_file(&current.files.previous_root, profile).exists());
     }

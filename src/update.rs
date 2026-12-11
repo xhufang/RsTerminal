@@ -14,6 +14,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use windows::Win32::{
     Networking::WinHttp::{
+        ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CONNECTION_ERROR,
+        ERROR_WINHTTP_NAME_NOT_RESOLVED, ERROR_WINHTTP_TIMEOUT,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
         WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
         WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
@@ -31,7 +33,7 @@ use windows::Win32::{
         WindowsAndMessaging::SW_SHOWNORMAL,
     },
 };
-use windows_core::{PCWSTR, w};
+use windows_core::{Error as WindowsError, HRESULT, PCWSTR, w};
 
 use crate::Message;
 
@@ -259,12 +261,34 @@ fn open_installer(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn github_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "The request to GitHub timed out. Check your network or proxy settings and try again.",
+    )
+}
+
+fn github_request_error(error: WindowsError) -> io::Error {
+    match error.code() {
+        code if code == HRESULT::from_win32(ERROR_WINHTTP_TIMEOUT) => github_timeout(),
+        code if code == HRESULT::from_win32(ERROR_WINHTTP_NAME_NOT_RESOLVED) => io::Error::other(
+            "Could not resolve GitHub's address. Check your network or proxy settings.",
+        ),
+        code if code == HRESULT::from_win32(ERROR_WINHTTP_CANNOT_CONNECT)
+            || code == HRESULT::from_win32(ERROR_WINHTTP_CONNECTION_ERROR) =>
+        {
+            io::Error::other("Could not connect to GitHub. Check your network or proxy settings.")
+        }
+        code => io::Error::other(format!("The request to GitHub failed ({code}).")),
+    }
+}
+
 struct HttpHandle(*mut c_void);
 
 impl HttpHandle {
     fn new(handle: *mut c_void) -> io::Result<Self> {
         if handle.is_null() {
-            Err(io::Error::last_os_error())
+            Err(github_request_error(WindowsError::from_thread()))
         } else {
             Ok(Self(handle))
         }
@@ -299,7 +323,8 @@ impl Response {
                 none,
                 0,
             ))?;
-            WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000)?;
+            WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000)
+                .map_err(github_request_error)?;
             let connection = HttpHandle::new(WinHttpConnect(session.0, host, 443, 0))?;
             let request = HttpHandle::new(WinHttpOpenRequest(
                 connection.0,
@@ -310,8 +335,8 @@ impl Response {
                 null(),
                 WINHTTP_FLAG_SECURE,
             ))?;
-            WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
-            WinHttpReceiveResponse(request.0, null_mut())?;
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(github_request_error)?;
+            WinHttpReceiveResponse(request.0, null_mut()).map_err(github_request_error)?;
             let mut status = 0u32;
             let mut length = std::mem::size_of_val(&status) as u32;
             WinHttpQueryHeaders(
@@ -321,7 +346,8 @@ impl Response {
                 Some((&mut status as *mut u32).cast()),
                 &mut length,
                 null_mut(),
-            )?;
+            )
+            .map_err(github_request_error)?;
             if status != 200 {
                 return Err(io::Error::other(format!("GitHub returned HTTP {status}.")));
             }
@@ -338,10 +364,7 @@ impl Response {
 impl Read for Response {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if self.started.elapsed() >= REQUEST_TIMEOUT {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "The request to GitHub timed out.",
-            ));
+            return Err(github_timeout());
         }
         let mut count = 0;
         // SAFETY: WinHTTP writes at most the supplied buffer length and returns synchronously.
@@ -351,7 +374,8 @@ impl Read for Response {
                 buffer.as_mut_ptr().cast(),
                 buffer.len().min(u32::MAX as usize) as u32,
                 &mut count,
-            )?;
+            )
+            .map_err(github_request_error)?;
         }
         Ok(count as usize)
     }

@@ -22,6 +22,8 @@ use crate::storage::{self, Auth, Config, Connection, Store, credentials};
 use crate::style::Appearance;
 use crate::terminal::{CommandHistoryStore, HistorySource, Input, Size, Terminal};
 
+#[cfg(windows)]
+pub(crate) use command_history::CommandHistoryLocation;
 pub(crate) use command_history::{CommandHistoryAction, CommandHistoryDialog};
 pub(crate) use file_menu::{FileCommand, FileMenu, FileMenuAction, FileTask};
 use files::{Browser, FilePanelHeight};
