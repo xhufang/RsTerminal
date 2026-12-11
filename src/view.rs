@@ -192,6 +192,10 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     }
     if let Some(dialog) = &state.command_history_dialog {
         layers = layers.push(command_history::dialog(state, dialog, colors));
+        #[cfg(windows)]
+        if let Some(progress) = dialog.location.progress() {
+            layers = layers.push(command_history::relocation_progress(progress, colors));
+        }
     }
     #[cfg(windows)]
     if let Some(update) = &state.update_dialog {

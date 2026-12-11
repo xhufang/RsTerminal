@@ -562,6 +562,14 @@ impl Workspace {
             }
             Message::Window(action) => {
                 if matches!(action, WindowAction::Close) {
+                    #[cfg(windows)]
+                    if self
+                        .command_history_dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.location_busy())
+                    {
+                        return Task::none();
+                    }
                     if self.remote_editor_blocks_window_close() {
                         return Task::none();
                     }

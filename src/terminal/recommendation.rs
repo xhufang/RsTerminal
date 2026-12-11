@@ -8,6 +8,8 @@ use uuid::Uuid;
 use super::{SelectionPoint, WindowsShell};
 
 pub(crate) use store::{CommandHistory, CommandHistoryStore, SavedCommand};
+#[cfg(windows)]
+pub(crate) use store::{HistoryRelocationProgress, HistoryRelocationUpdate};
 
 const HISTORY_LIMIT: usize = 200;
 pub(super) const MAX_COMMAND_BYTES: usize = 1024;
@@ -189,7 +191,7 @@ impl History {
         self.commands.source
     }
 
-    pub fn matching(&self, prefix: &str) -> Vec<Arc<str>> {
-        self.commands.matching(prefix)
+    pub fn matching(&self, prefix: &str, rank_by_usage: bool) -> Vec<Arc<str>> {
+        self.commands.matching(prefix, rank_by_usage)
     }
 }

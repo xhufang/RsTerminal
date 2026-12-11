@@ -1,10 +1,14 @@
 use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
+use std::path::PathBuf;
 
 use iced::widget::operation;
 use iced::{Rectangle, Task};
 
 use super::{SessionTarget, Workspace};
 use crate::terminal::{CommandHistoryStore, HistorySource, SavedCommand};
+#[cfg(windows)]
+use crate::terminal::{HistoryRelocationProgress, HistoryRelocationUpdate};
 use crate::{
     COMMAND_HISTORY_CONNECTION_SEARCH, COMMAND_HISTORY_CONNECTION_TREE, COMMAND_HISTORY_LIST,
     COMMAND_HISTORY_SEARCH, Message,
@@ -24,6 +28,12 @@ pub(crate) enum CommandHistoryAction {
         source: HistorySource,
         key: String,
     },
+    #[cfg(windows)]
+    ChooseLocation,
+    #[cfg(windows)]
+    LocationChosen(Result<Option<PathBuf>, String>),
+    #[cfg(windows)]
+    LocationUpdated(HistoryRelocationUpdate),
     Confirm,
     Cancel,
 }
@@ -32,6 +42,51 @@ struct HistoryConnection {
     source: HistorySource,
     label: String,
     endpoint: String,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocationWork {
+    Choosing,
+    Syncing(HistoryRelocationProgress),
+}
+
+#[cfg(windows)]
+pub(crate) struct CommandHistoryLocation {
+    pub directory: Option<PathBuf>,
+    pub error: Option<String>,
+    pub synced: bool,
+    work: Option<LocationWork>,
+}
+
+#[cfg(windows)]
+impl CommandHistoryLocation {
+    fn load(history: &CommandHistoryStore) -> Self {
+        let (directory, error) = match history.location() {
+            Ok(directory) => (Some(directory), None),
+            Err(error) => (
+                None,
+                Some(format!("Could not read the current location. {error}")),
+            ),
+        };
+        Self {
+            directory,
+            error,
+            synced: false,
+            work: None,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.work.is_some()
+    }
+
+    pub fn progress(&self) -> Option<HistoryRelocationProgress> {
+        match self.work {
+            Some(LocationWork::Syncing(progress)) => Some(progress),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct CommandHistoryDialog {
@@ -45,10 +100,17 @@ pub(crate) struct CommandHistoryDialog {
     pub search: String,
     pub error: Option<String>,
     pub selected: Option<HistorySource>,
+    #[cfg(windows)]
+    pub location: CommandHistoryLocation,
     marked: HashMap<HistorySource, HashSet<String>>,
 }
 
 impl CommandHistoryDialog {
+    #[cfg(windows)]
+    pub fn location_busy(&self) -> bool {
+        self.location.busy()
+    }
+
     pub fn is_marked(&self, key: &str) -> bool {
         self.selected
             .and_then(|source| self.marked.get(&source))
@@ -125,6 +187,17 @@ impl Workspace {
         else {
             return Task::none();
         };
+        #[cfg(windows)]
+        if dialog.location_busy()
+            && !matches!(
+                &action,
+                CommandHistoryAction::Resize(_)
+                    | CommandHistoryAction::LocationChosen(_)
+                    | CommandHistoryAction::LocationUpdated(_)
+            )
+        {
+            return Task::none();
+        }
         match action {
             CommandHistoryAction::Open => unreachable!(),
             CommandHistoryAction::Resize(bounds) => dialog.bounds = Some(bounds),
@@ -153,6 +226,64 @@ impl Workspace {
                 return scroll_to_start(COMMAND_HISTORY_LIST);
             }
             CommandHistoryAction::Toggle { source, key } => dialog.toggle(source, key),
+            #[cfg(windows)]
+            CommandHistoryAction::ChooseLocation => {
+                let location = &mut dialog.location;
+                if !location.busy() {
+                    location.error = None;
+                    location.synced = false;
+                    location.work = Some(LocationWork::Choosing);
+                    return crate::file_dialog::pick_history_folder();
+                }
+            }
+            #[cfg(windows)]
+            CommandHistoryAction::LocationChosen(result) => {
+                let location = &mut dialog.location;
+                if location.work == Some(LocationWork::Choosing) {
+                    location.work = None;
+                    match result {
+                        Ok(Some(directory)) => {
+                            location.work = Some(LocationWork::Syncing(
+                                HistoryRelocationProgress::CheckingDirectory,
+                            ));
+                            return Task::run(history.relocate(directory), |update| {
+                                Message::CommandHistory(CommandHistoryAction::LocationUpdated(
+                                    update,
+                                ))
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(error) => location.error = Some(error),
+                    }
+                }
+            }
+            #[cfg(windows)]
+            CommandHistoryAction::LocationUpdated(update) => {
+                let location = &mut dialog.location;
+                if location.progress().is_none() {
+                    return Task::none();
+                }
+                match update {
+                    HistoryRelocationUpdate::Progress(progress) => {
+                        location.work = Some(LocationWork::Syncing(progress));
+                    }
+                    HistoryRelocationUpdate::Finished(result) => {
+                        location.work = None;
+                        match result {
+                            Ok(directory) => {
+                                location.synced = location.directory.as_ref() != Some(&directory);
+                                location.directory = Some(directory);
+                                if location.synced
+                                    && let Some(source) = dialog.selected
+                                {
+                                    dialog.select(source, history);
+                                }
+                            }
+                            Err(error) => location.error = Some(error),
+                        }
+                    }
+                }
+            }
             CommandHistoryAction::Confirm => {
                 for connection in &dialog.connections {
                     let Some(keys) = dialog
@@ -215,9 +346,11 @@ impl Workspace {
             .enumerate()
             .filter_map(|(id, group)| group.expanded.then_some(id))
             .collect();
-        if self.command_history_store().is_none() {
+        let Some(_history) = self.command_history_store() else {
             return Task::none();
-        }
+        };
+        #[cfg(windows)]
+        let location = CommandHistoryLocation::load(_history);
         self.terminal_focused = false;
         self.terminal_completion = None;
         self.command_history_dialog = Some(CommandHistoryDialog {
@@ -231,6 +364,8 @@ impl Workspace {
             search: String::new(),
             error: None,
             selected: None,
+            #[cfg(windows)]
+            location,
             marked: HashMap::new(),
         });
         operation::focus(COMMAND_HISTORY_CONNECTION_SEARCH)

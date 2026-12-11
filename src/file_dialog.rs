@@ -30,8 +30,33 @@ use crate::files::{DownloadDestination, valid_windows_name};
 
 pub(crate) fn pick_download(request: Uuid, file_name: Option<Vec<u8>>) -> Task<Message> {
     pick_in_window(
-        move |owner| show_download(owner, file_name.as_deref()),
+        move |owner| {
+            show_path(owner, file_name.as_deref(), w!("Choose download folder")).map(|path| {
+                path.map(|path| {
+                    if file_name.is_some() {
+                        DownloadDestination::SaveAs(path)
+                    } else {
+                        DownloadDestination::IntoDirectory(path)
+                    }
+                })
+            })
+        },
         move |result| Message::DownloadDestinationChosen { request, result },
+    )
+}
+
+pub(crate) fn pick_history_folder() -> Task<Message> {
+    pick_in_window(
+        |owner| {
+            show_path(
+                owner,
+                None,
+                w!("Choose a parent folder for command history"),
+            )
+        },
+        |result| {
+            Message::CommandHistory(crate::model::CommandHistoryAction::LocationChosen(result))
+        },
     )
 }
 
@@ -98,10 +123,11 @@ impl Drop for ComApartment {
     }
 }
 
-fn show_download(
+fn show_path(
     owner: isize,
     file_name: Option<&[u8]>,
-) -> windows::core::Result<Option<DownloadDestination>> {
+    folder_title: windows::core::PCWSTR,
+) -> windows::core::Result<Option<PathBuf>> {
     // SAFETY: The picker owns this thread and keeps all COM interfaces on it.
     unsafe {
         let class = if file_name.is_none() {
@@ -117,7 +143,7 @@ fn show_download(
             dialog.SetFileName(&HSTRING::from(suggested_name(name)))?;
         } else {
             options |= FOS_PICKFOLDERS;
-            dialog.SetTitle(w!("Choose download folder"))?;
+            dialog.SetTitle(folder_title)?;
         }
         dialog.SetOptions(options)?;
         match dialog.Show(Some(HWND(owner as _))) {
@@ -127,12 +153,7 @@ fn show_download(
             }
             Err(error) => return Err(error),
         }
-        let path = item_path(&dialog.GetResult()?)?;
-        Ok(Some(if file_name.is_none() {
-            DownloadDestination::IntoDirectory(path)
-        } else {
-            DownloadDestination::SaveAs(path)
-        }))
+        item_path(&dialog.GetResult()?).map(Some)
     }
 }
 

@@ -33,6 +33,8 @@ use paint::{Painter, Palette, content_end};
 pub(crate) use recommendation::{
     CommandHistory, CommandHistoryStore, HistorySource, SavedCommand, Suggestion,
 };
+#[cfg(windows)]
+pub(crate) use recommendation::{HistoryRelocationProgress, HistoryRelocationUpdate};
 use search::SearchHighlights;
 pub(crate) use search::{SearchResult, SearchUpdate, literal_regex};
 pub(crate) use selection::{MouseSelection, SelectionPoint};
@@ -1155,7 +1157,7 @@ impl Terminal {
             .flatten();
         let mut suggestions = Vec::<Suggestion>::new();
         for command in history
-            .matching(&prefix)
+            .matching(&prefix, !history_only)
             .into_iter()
             .chain(builtins.map(Arc::from))
         {
