@@ -7,6 +7,7 @@ mod file_dialog;
 mod file_drop;
 mod files;
 mod icons;
+mod keys;
 #[cfg(windows)]
 mod local;
 mod model;
@@ -17,25 +18,25 @@ mod terminal;
 #[cfg(windows)]
 mod update;
 mod view;
+mod window_state;
 
 use std::sync::{Arc, atomic::AtomicBool};
 
 use alacritty_terminal::grid::Scroll;
-use alacritty_terminal::index::Direction;
-use alacritty_terminal::term::TermMode;
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::operation;
 #[cfg(target_os = "windows")]
 use iced::window::settings::platform::CornerPreference;
 use iced::{Event, Point, Size, Task, event, window};
 use model::{
-    AuthChoice, CommandHistoryAction, ConnectionFilter, Field, FileAction, FileMenuAction,
-    GroupChoice, Password, RemoteEditorAction, SearchAction, SidebarGroup, SidebarGroupHover,
-    TabAction, TerminalContinuationAction, TerminalMenuAction, TerminalSendAction, TreeAction,
-    TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
+    AuthChoice, CloseTarget, CommandHistoryAction, ConnectionFilter, Field, FileAction,
+    FileMenuAction, GroupChoice, Password, RemoteEditorAction, SearchAction, SidebarGroup,
+    SidebarGroupHover, TabAction, TerminalContinuationAction, TerminalMenuAction,
+    TerminalSendAction, TreeAction, TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
 };
-use terminal::keyboard::{ENHANCED_KEYS, KeyEvent, KeyInput};
+use terminal::keyboard::{KeyEvent, KeyInput};
 use uuid::Uuid;
+use window_state::{WindowAction, read_window_state};
 
 const TERMINAL_FOCUS: &str = "terminal-surface";
 const TERMINAL_SEND_TEXT: &str = "terminal-send-text";
@@ -56,6 +57,7 @@ const REMOTE_EDITOR_TEXT: &str = "remote-editor-text";
 const REMOTE_EDITOR_SEARCH: &str = "remote-editor-search";
 const REMOTE_EDITOR_SEARCH_POSITION: &str = "remote-editor-search-position";
 const TAB_STRIP: &str = "session-tabs";
+const TAB_NAME: &str = "session-tab-name";
 const CONNECTION_TREE: &str = "connection-tree";
 const COMMAND_HISTORY_CONNECTION_SEARCH: &str = "command-history-connection-search";
 const COMMAND_HISTORY_CONNECTION_TREE: &str = "command-history-connection-tree";
@@ -80,18 +82,7 @@ fn main() -> iced::Result {
     let title = "RsTerminal";
     iced::application(
         || {
-            let fit_window = window::oldest().and_then(|id| {
-                window::monitor_size(id).and_then(move |screen| {
-                    if screen.width < INITIAL_WINDOW_SIZE.width
-                        || screen.height < INITIAL_WINDOW_SIZE.height
-                    {
-                        window::maximize(id, true)
-                            .chain(Task::done(Message::RefreshWindowState(id)))
-                    } else {
-                        Task::none()
-                    }
-                })
-            });
+            let fit_window = window::oldest().and_then(window_state::restore);
             let (events, receiver) = iced::futures::channel::mpsc::unbounded();
             let state = Workspace::load(events);
             let task = Task::batch([Task::run(receiver, Message::Ssh), fit_window]);
@@ -144,6 +135,14 @@ pub(crate) enum Message {
     OpenTabMenu(usize),
     CloseTabMenu,
     RunTabAction(TabAction),
+    ChangeTabName(String),
+    FinishTabRename(bool),
+    ReorderTab {
+        id: usize,
+        slot: usize,
+    },
+    ScrollTabs(f32),
+    ConfirmClose(bool),
     Window(WindowAction),
     ToggleAppearance,
     CommandHistory(CommandHistoryAction),
@@ -315,93 +314,6 @@ pub(crate) enum Message {
     CancelTerminalPaste(usize),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum WindowAction {
-    Drag,
-    Resize(window::Direction),
-    Minimize,
-    MaximizeOrRestore,
-    Close,
-    Fullscreen,
-}
-
-impl WindowAction {
-    fn perform(self, id: window::Id) -> Task<Message> {
-        match self {
-            Self::Drag => window::drag(id),
-            Self::Resize(direction) => window::drag_resize(id, direction),
-            Self::Minimize => window::minimize(id, true),
-            Self::Close => window::close(id),
-            Self::MaximizeOrRestore | Self::Fullscreen => window::mode(id).then(move |mode| {
-                let change = if mode == window::Mode::Fullscreen {
-                    set_window_mode(id, window::Mode::Windowed)
-                } else if matches!(self, Self::Fullscreen) {
-                    set_window_mode(id, window::Mode::Fullscreen)
-                } else {
-                    window::toggle_maximize(id)
-                };
-                change.chain(Task::done(Message::RefreshWindowState(id)))
-            }),
-        }
-    }
-}
-
-fn set_window_mode(id: window::Id, mode: window::Mode) -> Task<Message> {
-    let change_mode = window::set_mode(id, mode);
-    #[cfg(target_os = "windows")]
-    let change_mode = if mode == window::Mode::Fullscreen {
-        set_corner_preference(id, CornerPreference::DoNotRound).chain(change_mode)
-    } else {
-        change_mode.chain(set_corner_preference(id, CornerPreference::Round))
-    };
-    change_mode
-}
-
-fn read_window_state(id: window::Id) -> Task<WindowState> {
-    window::mode(id).then(move |mode| {
-        if mode == window::Mode::Fullscreen {
-            Task::done(WindowState::Fullscreen)
-        } else {
-            window::is_maximized(id).map(|maximized| {
-                if maximized {
-                    WindowState::Maximized
-                } else {
-                    WindowState::Windowed
-                }
-            })
-        }
-    })
-}
-
-#[cfg(target_os = "windows")]
-fn set_corner_preference(id: window::Id, preference: CornerPreference) -> Task<Message> {
-    use iced::window::raw_window_handle::RawWindowHandle;
-    use windows_sys::Win32::Graphics::Dwm::{
-        DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
-    };
-
-    window::run(id, move |window| {
-        let Ok(handle) = window.window_handle() else {
-            return;
-        };
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-            return;
-        };
-        let preference = preference as i32;
-
-        // SAFETY: Iced keeps the HWND valid during the callback, and DWM reads an i32.
-        unsafe {
-            DwmSetWindowAttribute(
-                handle.hwnd.get() as _,
-                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                (&raw const preference).cast(),
-                std::mem::size_of_val(&preference) as u32,
-            );
-        }
-    })
-    .discard()
-}
-
 fn event_message(event: Event, status: event::Status, id: window::Id) -> Option<Message> {
     match event {
         Event::Window(window::Event::Opened { .. } | window::Event::Resized(_)) => {
@@ -444,35 +356,6 @@ fn event_message(event: Event, status: event::Status, id: window::Id) -> Option<
         }),
         _ => None,
     }
-}
-
-fn focus_connection_field(previous: bool, key_path: bool) -> Task<Message> {
-    let mut fields = vec![
-        CONNECTION_NAME,
-        CONNECTION_HOST,
-        CONNECTION_USER,
-        CONNECTION_PORT,
-    ];
-    if key_path {
-        fields.push(CONNECTION_KEY_PATH);
-    }
-    fields.push(CONNECTION_PASSWORD);
-    Task::batch(
-        fields.iter().enumerate().map(|(index, &id)| {
-            operation::is_focused(id).map(move |focused| focused.then_some(index))
-        }),
-    )
-    .collect()
-    .then(move |focused| {
-        let count = fields.len();
-        let next = match (focused.into_iter().flatten().next(), previous) {
-            (Some(index), true) => (index + count - 1) % count,
-            (Some(index), false) => (index + 1) % count,
-            (None, true) => count - 1,
-            (None, false) => 0,
-        };
-        operation::focus(fields[next])
-    })
 }
 
 impl Workspace {
@@ -543,10 +426,7 @@ impl Workspace {
                 self.terminal_focused = true;
                 return operation::focus(TERMINAL_FOCUS);
             }
-            Message::CloseTab(id) => {
-                self.close_tab(id);
-                return self.focus_selected_tab();
-            }
+            Message::CloseTab(id) => return self.request_close(CloseTarget::Tabs(vec![id])),
             Message::OpenTabMenu(id) => {
                 if self.open_tab_menu(id) {
                     return operation::focus(TERMINAL_FOCUS);
@@ -556,37 +436,26 @@ impl Workspace {
                 self.close_tab_menu();
                 return operation::focus(TERMINAL_FOCUS);
             }
-            Message::RunTabAction(action) => {
-                self.run_tab_action(action);
-                return self.focus_selected_tab();
-            }
-            Message::Window(action) => {
-                if matches!(action, WindowAction::Close) {
-                    #[cfg(windows)]
-                    if self
-                        .command_history_dialog
-                        .as_ref()
-                        .is_some_and(|dialog| dialog.location_busy())
-                    {
-                        return Task::none();
-                    }
-                    if self.remote_editor_blocks_window_close() {
-                        return Task::none();
-                    }
-                    self.close_command_history();
-                    if let Err(error) = self.save_group_expansion() {
-                        eprintln!("Could not save collapsed groups: {error}");
-                    }
-                    if let Err(error) = storage::save_sidebar_expanded(self.sidebar_expanded) {
-                        eprintln!("{error}");
-                    }
-                    if let Err(error) = storage::save_file_panel_state(
-                        self.files_expanded,
-                        self.files_height.preferred(),
-                    ) {
-                        eprintln!("{error}");
-                    }
+            Message::RunTabAction(action) => return self.run_tab_action(action),
+            Message::ChangeTabName(name) => {
+                if let Some(draft) = &mut self.tab_rename {
+                    draft.name = name;
                 }
+            }
+            Message::FinishTabRename(save) => return self.finish_tab_rename(save),
+            Message::ReorderTab { id, slot } => self.reorder_tab(id, slot),
+            Message::ScrollTabs(x) => {
+                return operation::scroll_to(
+                    TAB_STRIP,
+                    operation::AbsoluteOffset {
+                        x: Some(x),
+                        y: None,
+                    },
+                );
+            }
+            Message::ConfirmClose(accept) => return self.confirm_close(accept),
+            Message::Window(WindowAction::Close) => return self.request_close(CloseTarget::Window),
+            Message::Window(action) => {
                 return window::oldest().and_then(move |id| action.perform(id));
             }
             Message::ToggleAppearance => self.toggle_appearance(),
@@ -619,7 +488,10 @@ impl Workspace {
             }
             #[cfg(windows)]
             Message::UpdateInstallerOpened(result) => match result {
-                Ok(()) => return Task::done(Message::Window(WindowAction::Close)),
+                Ok(()) => {
+                    self.update_dialog = None;
+                    return self.request_close(CloseTarget::Window);
+                }
                 Err(error) => self.update_dialog = Some(update::State::Failed(error)),
             },
             #[cfg(windows)]
@@ -953,7 +825,18 @@ impl Workspace {
                 let file_dialog_open = self.directory_draft.is_some() || self.file_task.is_some();
                 let remote_editor_open = self.remote_editor.is_some();
                 let redraw = matches!(&event, ssh::Event::Redraw(_));
+                let refresh_close = matches!(
+                    &event,
+                    ssh::Event::RemoteFileEdited(..)
+                        | ssh::Event::FileOperationFinished(..)
+                        | ssh::Event::DirectoryCreated(..)
+                        | ssh::Event::Closed(..)
+                        | ssh::Event::TransportClosed(..)
+                );
                 self.ssh_event(event);
+                if refresh_close {
+                    self.refresh_close_prompt();
+                }
                 self.check_terminal_send_dialog();
                 self.check_terminal_menu();
                 let search = if redraw {
@@ -1166,455 +1049,4 @@ impl Workspace {
             }
         }
     }
-
-    fn key_pressed(&mut self, input: &KeyInput) -> Task<Message> {
-        if self.completion_enter == Some(input.physical_key) {
-            if input.event == KeyEvent::Repeat {
-                return Task::none();
-            }
-            self.completion_enter = None;
-        }
-        let key = input.key.as_ref();
-        let modifiers = input.modifiers;
-        let text = input.text.as_deref();
-        if let Some(prompt) = self.trust.front() {
-            return if key == Key::Named(Named::Escape) {
-                Task::done(Message::TrustHost {
-                    id: prompt.id,
-                    accept: false,
-                })
-            } else {
-                Task::none()
-            };
-        }
-        #[cfg(windows)]
-        if let Some(state) = &self.update_dialog {
-            return if key == Key::Named(Named::Escape) && modifiers.is_empty() && !state.busy() {
-                Task::done(Message::CloseUpdate)
-            } else {
-                Task::none()
-            };
-        }
-        if self.command_history_dialog.is_some() {
-            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
-                Task::done(Message::CommandHistory(CommandHistoryAction::Cancel))
-            } else {
-                Task::none()
-            };
-        }
-        if self.terminal_send_dialog.is_some() {
-            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
-                Task::done(Message::TerminalSend(TerminalSendAction::Cancel))
-            } else {
-                Task::none()
-            };
-        }
-        if self.tab_menu.is_some() {
-            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
-                Task::done(Message::CloseTabMenu)
-            } else {
-                Task::none()
-            };
-        }
-        if self.terminal_menu.is_some() {
-            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
-                Task::done(Message::CloseTerminalMenu)
-            } else {
-                Task::none()
-            };
-        }
-        if let Some(draft) = &self.directory_draft {
-            return match key {
-                Key::Named(Named::Escape) if modifiers.is_empty() && !draft.saving() => {
-                    Task::done(Message::CloseDirectoryEditor)
-                }
-                Key::Named(Named::Tab)
-                    if (modifiers - keyboard::Modifiers::SHIFT).is_empty() && !draft.saving() =>
-                {
-                    operation::is_focused(DIRECTORY_NAME).then(|focused| {
-                        operation::focus(if focused {
-                            DIRECTORY_PERMISSIONS
-                        } else {
-                            DIRECTORY_NAME
-                        })
-                    })
-                }
-                _ => Task::none(),
-            };
-        }
-        if self.file_menu.is_some() || self.file_task.is_some() {
-            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
-                if self.file_menu.is_some() {
-                    Task::done(Message::CloseFileMenu)
-                } else {
-                    Task::done(Message::CloseFileTask)
-                }
-            } else {
-                Task::none()
-            };
-        }
-        if let Some(editor) = &self.remote_editor {
-            let action = if key == Key::Named(Named::Escape) && modifiers.is_empty() {
-                if editor.confirmation.is_some() {
-                    Some(RemoteEditorAction::Cancel)
-                } else if let Some(search) = &editor.search {
-                    let action = if search.input.position_input.is_some() {
-                        SearchAction::CancelPosition
-                    } else {
-                        SearchAction::Close
-                    };
-                    Some(RemoteEditorAction::Search(action))
-                } else {
-                    Some(RemoteEditorAction::Close)
-                }
-            } else if modifiers == keyboard::Modifiers::CTRL {
-                match key {
-                    Key::Character(value) if value.eq_ignore_ascii_case("s") => {
-                        Some(RemoteEditorAction::Save)
-                    }
-                    Key::Character(value) if value.eq_ignore_ascii_case("f") => {
-                        Some(RemoteEditorAction::OpenSearch {
-                            use_selection: false,
-                        })
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            return action.map_or_else(Task::none, |action| {
-                Task::done(Message::RemoteEditor(action))
-            });
-        }
-        if self.tree_menu.is_some() || self.management.is_some() {
-            return if key == Key::Named(Named::Escape) {
-                Task::done(if self.management.is_some() {
-                    Message::CloseManagement
-                } else {
-                    Message::CloseTreeMenu
-                })
-            } else {
-                Task::none()
-            };
-        }
-        if self.editor.is_some() || self.group_draft.is_some() {
-            return match key {
-                Key::Named(Named::Escape) if modifiers.is_empty() => {
-                    Task::done(Message::CloseEditor)
-                }
-                Key::Named(Named::Tab) if (modifiers - keyboard::Modifiers::SHIFT).is_empty() => {
-                    if let Some(draft) = &self.editor {
-                        focus_connection_field(
-                            modifiers.shift(),
-                            draft.auth == AuthChoice::PrivateKey,
-                        )
-                    } else {
-                        operation::focus(GROUP_NAME)
-                    }
-                }
-                _ => Task::none(),
-            };
-        }
-        if key == Key::Named(Named::Escape)
-            && modifiers.is_empty()
-            && self.file_path_input.is_some()
-        {
-            return self.focus_terminal();
-        }
-        if let Some(id) = self.active {
-            let session = self.sessions.get(&id);
-            if self.terminal_focused
-                && let Some(tab) = session
-                    .filter(|session| session.continuation.is_some())
-                    .and_then(|session| session.terminal_id())
-            {
-                if key == Key::Named(Named::Escape) && modifiers.is_empty() {
-                    return self.terminal_continuation_action(
-                        id,
-                        tab,
-                        TerminalContinuationAction::Cancel,
-                    );
-                }
-                return operation::focus(TERMINAL_FOCUS);
-            }
-            let searching = session.is_some_and(|session| session.search.is_some());
-            if searching && key == Key::Named(Named::Escape) && modifiers.is_empty() {
-                return self
-                    .cancel_terminal_search_position(id)
-                    .unwrap_or_else(|| self.close_terminal_search(id));
-            }
-            if modifiers == keyboard::Modifiers::CTRL
-                && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("f"))
-            {
-                if self.terminal_focused
-                    && let Some(task) = self.open_terminal_search(id)
-                {
-                    return task;
-                }
-                if searching && !self.terminal_focused {
-                    return operation::is_focused(TERMINAL_SEARCH).then(move |focused| {
-                        if focused {
-                            Task::done(Message::OpenTerminalSearch(id))
-                        } else {
-                            Task::none()
-                        }
-                    });
-                }
-            }
-        }
-        let Some(id) = self.active.filter(|_| self.terminal_focused) else {
-            return if key == Key::Named(Named::Tab) && modifiers.shift() {
-                operation::focus_previous()
-            } else if key == Key::Named(Named::Tab) {
-                operation::focus_next()
-            } else {
-                Task::none()
-            };
-        };
-        if modifiers.is_empty()
-            && let Some(completion) = self
-                .terminal_completion
-                .as_mut()
-                .filter(|menu| !menu.dismissed)
-        {
-            match key {
-                Key::Named(Named::Escape) => {
-                    self.dismiss_terminal_completion();
-                    return Task::none();
-                }
-                Key::Named(Named::ArrowDown) => {
-                    let index = completion
-                        .selected
-                        .map_or(0, |index| (index + 1) % completion.suggestions.len());
-                    completion.selected = Some(index);
-                    return view::reveal_terminal_completion(completion.scroll_id(), index);
-                }
-                Key::Named(Named::ArrowUp) => {
-                    let index = completion
-                        .selected
-                        .and_then(|index| index.checked_sub(1))
-                        .unwrap_or(completion.suggestions.len() - 1);
-                    completion.selected = Some(index);
-                    return view::reveal_terminal_completion(completion.scroll_id(), index);
-                }
-                Key::Named(Named::Enter) => {
-                    if let Some(index) = completion.selected {
-                        if input.event == KeyEvent::Press {
-                            let (session, tab) = (completion.session, completion.tab);
-                            let suggestion = completion.suggestions[index].clone();
-                            self.completion_enter = Some(input.physical_key);
-                            self.accept_terminal_suggestion(session, tab, &suggestion);
-                        }
-                        return Task::none();
-                    }
-                }
-                _ => {}
-            }
-        }
-        let continuation_shortcut =
-            key == Key::Named(Named::Enter) && modifiers == keyboard::Modifiers::SHIFT;
-        if continuation_shortcut && let Some(task) = self.start_terminal_continuation(id) {
-            return task;
-        }
-        let Some(session) = self.sessions.get_mut(&id) else {
-            return Task::none();
-        };
-        if key == Key::Named(Named::Escape)
-            && modifiers.is_empty()
-            && session
-                .screen
-                .as_ref()
-                .is_some_and(|screen| screen.clear_selection())
-        {
-            return Task::none();
-        }
-        let clipboard_shortcut = modifiers.control() && !modifiers.alt() && !modifiers.logo();
-        if clipboard_shortcut
-            && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("c"))
-            && let Some(copy) = session.copy_terminal_selection()
-        {
-            return copy;
-        }
-        let Some(tab) = session.terminal_id().filter(|_| session.is_connected()) else {
-            return Task::none();
-        };
-        if session
-            .screen
-            .as_ref()
-            .is_some_and(|screen| screen.modes().intersects(ENHANCED_KEYS))
-        {
-            if clipboard_shortcut
-                && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("v"))
-            {
-                return session.paste_from_clipboard(id, tab, !modifiers.shift());
-            }
-            self.send_protocol_key(id, tab, input);
-            return Task::none();
-        }
-        if continuation_shortcut {
-            session.input_error = Some("Multiline editing is unavailable at the current prompt.");
-            return Task::none();
-        }
-        if clipboard_shortcut
-            && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("z"))
-        {
-            let redo = modifiers.shift();
-            let handled = session.handle_command_input(if redo {
-                terminal::Input::Redo
-            } else {
-                terminal::Input::Undo
-            });
-            if handled || redo {
-                return Task::none();
-            }
-        }
-        if clipboard_shortcut
-            && !modifiers.shift()
-            && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("x"))
-            && let Some(cut) = session.cut_terminal_selection()
-        {
-            return cut;
-        }
-        if clipboard_shortcut
-            && modifiers.shift()
-            && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("a"))
-            && session.handle_command_input(terminal::Input::SelectCommand(
-                terminal::CommandSelectionTarget::All,
-            ))
-        {
-            return Task::none();
-        }
-        let selection_input = match (&key, modifiers) {
-            (Key::Named(key @ (Named::ArrowLeft | Named::ArrowRight)), modifiers) => {
-                let direction = if *key == Named::ArrowLeft {
-                    Direction::Left
-                } else {
-                    Direction::Right
-                };
-                if modifiers.is_empty() {
-                    Some(terminal::Input::CollapseSelection(direction))
-                } else if modifiers == keyboard::Modifiers::SHIFT {
-                    Some(terminal::Input::SelectCommand(
-                        terminal::CommandSelectionTarget::Step(direction),
-                    ))
-                } else {
-                    None
-                }
-            }
-            (Key::Named(key @ (Named::Home | Named::End)), modifiers)
-                if modifiers == keyboard::Modifiers::SHIFT =>
-            {
-                let direction = if *key == Named::Home {
-                    Direction::Left
-                } else {
-                    Direction::Right
-                };
-                Some(terminal::Input::SelectCommand(
-                    terminal::CommandSelectionTarget::Edge(direction),
-                ))
-            }
-            _ => None,
-        };
-        if let Some(input) = selection_input
-            && session.handle_command_input(input)
-        {
-            return Task::none();
-        }
-        let Some(screen) = &session.screen else {
-            return Task::none();
-        };
-        if clipboard_shortcut
-            && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("v"))
-        {
-            return session.paste_from_clipboard(id, tab, !modifiers.shift());
-        }
-        if modifiers.shift() {
-            match key {
-                Key::Named(Named::PageUp) => {
-                    screen.scroll(Scroll::PageUp);
-                    return Task::none();
-                }
-                Key::Named(Named::PageDown) => {
-                    screen.scroll(Scroll::PageDown);
-                    return Task::none();
-                }
-                _ => {}
-            }
-        }
-        let application_cursor = screen.modes().contains(TermMode::APP_CURSOR);
-        if let Some(bytes) = terminal_key(key, modifiers, text, application_cursor) {
-            session.send_user_input(terminal::Input::Key(bytes));
-        }
-        Task::none()
-    }
-}
-
-fn terminal_key(
-    key: Key<&str>,
-    modifiers: keyboard::Modifiers,
-    text: Option<&str>,
-    application_cursor: bool,
-) -> Option<Vec<u8>> {
-    use Named::*;
-    if modifiers.logo() {
-        return None;
-    }
-    let mut bytes = match key {
-        Key::Named(key) => match key {
-            Enter => b"\r".to_vec(),
-            Escape => b"\x1b".to_vec(),
-            Backspace => b"\x7f".to_vec(),
-            Space if modifiers.control() && !modifiers.alt() => vec![0],
-            Space => b" ".to_vec(),
-            Tab if modifiers.shift() => b"\x1b[Z".to_vec(),
-            Tab => b"\t".to_vec(),
-            ArrowUp | ArrowDown | ArrowRight | ArrowLeft | Home | End => {
-                let direction = match key {
-                    ArrowUp => b'A',
-                    ArrowDown => b'B',
-                    ArrowRight => b'C',
-                    ArrowLeft => b'D',
-                    Home => b'H',
-                    End => b'F',
-                    _ => unreachable!(),
-                };
-                terminal::cursor_key(direction, application_cursor).to_vec()
-            }
-            Delete => terminal::DELETE_KEY.to_vec(),
-            Insert => b"\x1b[2~".to_vec(),
-            PageUp => b"\x1b[5~".to_vec(),
-            PageDown => b"\x1b[6~".to_vec(),
-            F1 => b"\x1bOP".to_vec(),
-            F2 => b"\x1bOQ".to_vec(),
-            F3 => b"\x1bOR".to_vec(),
-            F4 => b"\x1bOS".to_vec(),
-            F5 => b"\x1b[15~".to_vec(),
-            F6 => b"\x1b[17~".to_vec(),
-            F7 => b"\x1b[18~".to_vec(),
-            F8 => b"\x1b[19~".to_vec(),
-            F9 => b"\x1b[20~".to_vec(),
-            F10 => b"\x1b[21~".to_vec(),
-            F11 => b"\x1b[23~".to_vec(),
-            F12 => b"\x1b[24~".to_vec(),
-            _ => return None,
-        },
-        Key::Character(value) if modifiers.control() && !modifiers.alt() => {
-            let [byte] = value.as_bytes() else {
-                return None;
-            };
-            let control = match byte.to_ascii_uppercase() {
-                b'@'..=b'_' => byte.to_ascii_uppercase() & 0x1f,
-                b' ' => 0,
-                b'?' => 0x7f,
-                _ => return None,
-            };
-            vec![control]
-        }
-        Key::Character(value) => text.unwrap_or(value).as_bytes().to_vec(),
-        _ => return None,
-    };
-    if modifiers.alt() && !modifiers.control() {
-        bytes.insert(0, 0x1b);
-    }
-    (!bytes.is_empty()).then_some(bytes)
 }

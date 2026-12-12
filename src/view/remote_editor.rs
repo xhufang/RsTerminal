@@ -262,11 +262,6 @@ pub(super) fn confirmation(
             "Save your changes to the remote file before closing?",
             "Discard",
         ),
-        EditorConfirmation::CloseWindow => (
-            "Discard unsaved changes?",
-            "Your changes to the remote file have not been saved.",
-            "Discard",
-        ),
     };
     let closing_editor = matches!(kind, EditorConfirmation::Close { .. });
     let mut actions = row![

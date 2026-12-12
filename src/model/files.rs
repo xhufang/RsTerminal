@@ -120,7 +120,7 @@ pub(crate) struct DirectoryDraft {
     pub name: String,
     pub permissions: String,
     pub error: Option<String>,
-    tab: Uuid,
+    pub(super) tab: Uuid,
     pending: Option<(Uuid, oneshot::Sender<()>)>,
 }
 

@@ -85,6 +85,8 @@ impl Record {
 pub(crate) struct SavedCommand {
     pub key: String,
     pub command: Arc<str>,
+    pub recorded_at: Option<SystemTime>,
+    pub use_count: u64,
 }
 
 #[derive(Default)]
@@ -261,6 +263,8 @@ impl CommandHistoryStore {
             .map(|record| SavedCommand {
                 key: record.key(),
                 command: record.entry.command,
+                recorded_at: record.recorded_at,
+                use_count: record.use_count,
             })
             .collect())
     }

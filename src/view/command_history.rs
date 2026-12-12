@@ -3,7 +3,7 @@ use std::time::Duration;
 
 #[cfg(windows)]
 use iced::border;
-use iced::widget::{Column, column, container, row, scrollable, text, text_input};
+use iced::widget::{Column, button, column, container, row, scrollable, text, text_input};
 #[cfg(windows)]
 use iced::widget::{progress_bar, tooltip};
 use iced::{Alignment, Element, Length, Size};
@@ -16,6 +16,7 @@ use crate::icons::Icon;
 #[cfg(windows)]
 use crate::model::CommandHistoryLocation;
 use crate::model::{CommandHistoryAction, CommandHistoryDialog, Workspace};
+use crate::storage::HistoryOrder;
 use crate::style::*;
 #[cfg(windows)]
 use crate::terminal::HistoryRelocationProgress;
@@ -41,6 +42,10 @@ pub(super) fn dialog<'a>(
             panel(
                 draft,
                 connection_tree(state, &connections, view),
+                state
+                    .active
+                    .filter(|id| state.sessions[id].can_insert_history())
+                    .map(|id| state.tab_name(id)),
                 size,
                 colors,
             )
@@ -51,6 +56,7 @@ pub(super) fn dialog<'a>(
 fn panel<'a>(
     draft: &'a CommandHistoryDialog,
     connections: Element<'a, Message>,
+    destination: Option<&'a str>,
     size: Size,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
@@ -70,7 +76,24 @@ fn panel<'a>(
         .style(connection_input)
         .on_input_maybe(draft.selected.is_some().then_some(search_action));
 
+    let order_button = |label: &'static str, order| {
+        button(interface_text(label).size(12))
+            .padding([5, 7])
+            .style(if draft.order == order {
+                selected
+            } else {
+                quiet
+            })
+            .on_press(Message::CommandHistory(CommandHistoryAction::Sort(order)))
+    };
+    let sorting = row![
+        order_button("Most used", HistoryOrder::Frequent),
+        order_button("Most recent", HistoryOrder::Recent),
+    ]
+    .spacing(4);
     let query = draft.search.trim().to_lowercase();
+    let marked_count = draft.marked_count();
+    let can_insert = destination.is_some() && marked_count == 0;
     let mut results = Column::new().width(Length::Fill);
     let mut found = false;
     if let Some(source) = draft.selected {
@@ -91,6 +114,38 @@ fn panel<'a>(
                     container(
                         row![
                             description,
+                            control(
+                                Icon::Copy,
+                                colors.tool,
+                                26,
+                                26,
+                                Message::CommandHistory(CommandHistoryAction::Copy(
+                                    entry.key.clone()
+                                )),
+                                "Copy command",
+                                quiet,
+                            ),
+                            control(
+                                Icon::Terminal,
+                                if can_insert {
+                                    colors.tool
+                                } else {
+                                    colors.offline
+                                },
+                                26,
+                                26,
+                                can_insert.then(|| Message::CommandHistory(
+                                    CommandHistoryAction::Insert(entry.key.clone()),
+                                )),
+                                if marked_count != 0 {
+                                    "Finish or undo pending deletions first"
+                                } else if destination.is_some() {
+                                    "Insert at the active terminal cursor without running"
+                                } else {
+                                    "No active terminal ready for input"
+                                },
+                                quiet,
+                            ),
                             control(
                                 Icon::Close,
                                 if marked {
@@ -140,22 +195,26 @@ fn panel<'a>(
     #[cfg(not(windows))]
     let controls_enabled = true;
     let cancel = controls_enabled.then_some(Message::CommandHistory(CommandHistoryAction::Cancel));
-    let marked = draft.marked_count();
     let mut footer = row![];
-    if marked != 0 {
-        footer = footer
-            .push(interface_text(format!("{marked} marked for deletion")).color(colors.secondary));
+    if marked_count != 0 {
+        footer = footer.push(
+            interface_text(format!("{marked_count} marked for deletion")).color(colors.secondary),
+        );
+    } else if let Some(name) = destination {
+        footer = footer.push(super::clipped_text(
+            interface_text(format!("Insert into {name}")).color(colors.secondary),
+        ));
     }
     let footer = footer
         .push(editor::dialog_actions(
             "OK",
             controls_enabled.then_some(Message::CommandHistory(CommandHistoryAction::Confirm)),
             cancel.clone(),
-            if marked == 0 { accent } else { danger },
+            if marked_count == 0 { accent } else { danger },
         ))
         .align_y(Alignment::Center)
         .spacing(8);
-    let mut commands = column![search].spacing(8).height(Length::Fill);
+    let mut commands = column![search, sorting].spacing(8).height(Length::Fill);
     if let Some(error) = &draft.error {
         commands = commands.push(interface_text(error).color(colors.error));
     }

@@ -92,7 +92,7 @@ impl KeyInput {
         let keypad = self.location == Location::Numpad;
         // A release uses the representation of its press even if modifiers changed.
         if !report_all && self.uses_legacy_encoding() {
-            return crate::terminal_key(
+            return encode_legacy(
                 key,
                 modifiers,
                 self.text.as_deref(),
@@ -182,6 +182,76 @@ impl KeyInput {
         sequence.push(terminator);
         Some(sequence.into_bytes())
     }
+}
+
+pub(crate) fn encode_legacy(
+    key: Key<&str>,
+    modifiers: Modifiers,
+    text: Option<&str>,
+    application_cursor: bool,
+) -> Option<Vec<u8>> {
+    use Named::*;
+    if modifiers.logo() {
+        return None;
+    }
+    let mut bytes = match key {
+        Key::Named(key) => match key {
+            Enter => b"\r".to_vec(),
+            Escape => b"\x1b".to_vec(),
+            Backspace => b"\x7f".to_vec(),
+            Space if modifiers.control() && !modifiers.alt() => vec![0],
+            Space => b" ".to_vec(),
+            Tab if modifiers.shift() => b"\x1b[Z".to_vec(),
+            Tab => b"\t".to_vec(),
+            ArrowUp | ArrowDown | ArrowRight | ArrowLeft | Home | End => {
+                let direction = match key {
+                    ArrowUp => b'A',
+                    ArrowDown => b'B',
+                    ArrowRight => b'C',
+                    ArrowLeft => b'D',
+                    Home => b'H',
+                    End => b'F',
+                    _ => unreachable!(),
+                };
+                super::cursor_key(direction, application_cursor).to_vec()
+            }
+            Delete => super::DELETE_KEY.to_vec(),
+            Insert => b"\x1b[2~".to_vec(),
+            PageUp => b"\x1b[5~".to_vec(),
+            PageDown => b"\x1b[6~".to_vec(),
+            F1 => b"\x1bOP".to_vec(),
+            F2 => b"\x1bOQ".to_vec(),
+            F3 => b"\x1bOR".to_vec(),
+            F4 => b"\x1bOS".to_vec(),
+            F5 => b"\x1b[15~".to_vec(),
+            F6 => b"\x1b[17~".to_vec(),
+            F7 => b"\x1b[18~".to_vec(),
+            F8 => b"\x1b[19~".to_vec(),
+            F9 => b"\x1b[20~".to_vec(),
+            F10 => b"\x1b[21~".to_vec(),
+            F11 => b"\x1b[23~".to_vec(),
+            F12 => b"\x1b[24~".to_vec(),
+            _ => return None,
+        },
+        Key::Character(value) if modifiers.control() && !modifiers.alt() => {
+            let [byte] = value.as_bytes() else {
+                return None;
+            };
+            let control = match byte.to_ascii_uppercase() {
+                b'@'..=b'_' => byte.to_ascii_uppercase() & 0x1f,
+                b' ' => 0,
+                b'?' => 0x7f,
+                _ => return None,
+            };
+            vec![control]
+        }
+        Key::Character(value) => text.unwrap_or(value).as_bytes().to_vec(),
+        _ => return None,
+    };
+    if modifiers.alt() && !modifiers.control() {
+        bytes.insert(0, 0x1b);
+    }
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 fn single_char(value: &str) -> Option<char> {

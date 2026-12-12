@@ -15,6 +15,7 @@ const COLLAPSED_GROUPS: &str = "collapsed-groups.json";
 const CONNECTION_SIDEBAR: &str = "connection-sidebar";
 const FILE_PANEL: &str = "file-panel.json";
 const THEME: &str = "theme";
+const HISTORY_ORDER: &str = "command-history-order.json";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
@@ -195,6 +196,38 @@ fn config_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "Could not locate the RsTerminal configuration directory".into())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HistoryOrder {
+    #[default]
+    Frequent,
+    Recent,
+}
+
+impl HistoryOrder {
+    pub fn load() -> Self {
+        load_preference(HISTORY_ORDER).unwrap_or_default()
+    }
+
+    pub fn save(self) -> Result<(), String> {
+        save_preference(HISTORY_ORDER, &self)
+    }
+}
+
+pub(crate) fn load_preference<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
+    let bytes = fs::read(config_dir().ok()?.join(name)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn save_preference(name: &str, value: &impl Serialize) -> Result<(), String> {
+    let dir = config_dir()?;
+    let save = || -> io::Result<()> {
+        fs::create_dir_all(&dir)?;
+        replace(&dir.join(name), &serde_json::to_vec(value)?)
+    };
+    save().map_err(|error| format!("Could not save {name}: {error}"))
+}
+
 pub(crate) fn load_appearance() -> Appearance {
     let saved = config_dir()
         .ok()
@@ -217,23 +250,32 @@ pub(crate) fn save_appearance(appearance: Appearance) -> Result<(), String> {
         .map_err(|error| format!("Could not save theme: {error}"))
 }
 
-pub(crate) fn load_sidebar_expanded() -> bool {
-    config_dir()
-        .ok()
-        .and_then(|dir| fs::read_to_string(dir.join(CONNECTION_SIDEBAR)).ok())
-        .is_none_or(|value| value.trim() != "collapsed")
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SidebarState {
+    pub expanded: bool,
+    pub width: f32,
 }
 
-pub(crate) fn save_sidebar_expanded(expanded: bool) -> Result<(), String> {
-    let dir = config_dir()?;
-    let value: &[u8] = if expanded {
-        b"expanded\n"
-    } else {
-        b"collapsed\n"
-    };
-    fs::create_dir_all(&dir)
-        .and_then(|()| replace(&dir.join(CONNECTION_SIDEBAR), value))
-        .map_err(|error| format!("Could not save the connection sidebar state: {error}"))
+impl SidebarState {
+    pub fn load(default_width: f32) -> Self {
+        // Older releases stored only "expanded" or "collapsed".
+        let saved = config_dir()
+            .ok()
+            .and_then(|dir| fs::read_to_string(dir.join(CONNECTION_SIDEBAR)).ok());
+        saved
+            .as_deref()
+            .and_then(|value| serde_json::from_str(value).ok())
+            .unwrap_or_else(|| Self {
+                expanded: saved
+                    .as_deref()
+                    .is_none_or(|value| value.trim() != "collapsed"),
+                width: default_width,
+            })
+    }
+
+    pub fn save(expanded: bool, width: f32) -> Result<(), String> {
+        save_preference(CONNECTION_SIDEBAR, &Self { expanded, width })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -243,19 +285,11 @@ pub(crate) struct FilePanelState {
 }
 
 pub(crate) fn load_file_panel_state() -> Option<FilePanelState> {
-    let dir = config_dir().ok()?;
-    let bytes = fs::read(dir.join(FILE_PANEL)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    load_preference(FILE_PANEL)
 }
 
 pub(crate) fn save_file_panel_state(expanded: bool, height: f32) -> Result<(), String> {
-    let dir = config_dir()?;
-    let save = || -> io::Result<()> {
-        let bytes = serde_json::to_vec(&FilePanelState { expanded, height })?;
-        fs::create_dir_all(&dir)?;
-        replace(&dir.join(FILE_PANEL), &bytes)
-    };
-    save().map_err(|error| format!("Could not save the file panel state: {error}"))
+    save_preference(FILE_PANEL, &FilePanelState { expanded, height })
 }
 
 #[cfg(windows)]

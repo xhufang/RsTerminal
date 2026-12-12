@@ -17,7 +17,7 @@ use crate::files::{self, MAX_EDIT_BYTES, RemoteFile, RemoteFileOperation, Remote
 use crate::terminal::literal_regex;
 use crate::{
     Message, REMOTE_EDITOR_SEARCH, REMOTE_EDITOR_SEARCH_POSITION, REMOTE_EDITOR_TEXT,
-    TERMINAL_FOCUS, WindowAction,
+    TERMINAL_FOCUS,
 };
 
 const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
@@ -51,11 +51,10 @@ pub(crate) enum EditorConfirmation {
     Unlock,
     Save { backup: bool },
     Close { backup: bool },
-    CloseWindow,
 }
 
 pub(crate) struct RemoteEditor {
-    session: usize,
+    pub(super) session: usize,
     target: FileTarget,
     path: Vec<u8>,
     pub file_name: String,
@@ -145,6 +144,14 @@ struct SaveAttempt {
 }
 
 impl RemoteEditor {
+    pub(super) fn unsaved(&self) -> bool {
+        self.has_unconfirmed_save()
+            || self
+                .document
+                .as_ref()
+                .is_some_and(RemoteDocument::has_changes)
+    }
+
     pub fn loading(&self) -> bool {
         self.pending.is_some() && self.document.is_none()
     }
@@ -569,10 +576,6 @@ impl Workspace {
                         }
                         EditorConfirmation::Save { backup } => self.save_remote_editor(backup),
                         EditorConfirmation::Close { .. } => self.close_remote_editor(),
-                        EditorConfirmation::CloseWindow => {
-                            self.remote_editor = None;
-                            Task::done(Message::Window(WindowAction::Close))
-                        }
                     };
                 }
                 _ => return Task::none(),
@@ -682,24 +685,6 @@ impl Workspace {
             _ => {}
         }
         Task::none()
-    }
-
-    pub fn remote_editor_blocks_window_close(&mut self) -> bool {
-        let Some(editor) = &mut self.remote_editor else {
-            return false;
-        };
-        if editor.saving() {
-            return true;
-        }
-        if editor
-            .document
-            .as_ref()
-            .is_some_and(RemoteDocument::has_changes)
-        {
-            editor.confirmation = Some(EditorConfirmation::CloseWindow);
-            return true;
-        }
-        false
     }
 
     pub fn remote_editor_connected(&self) -> bool {

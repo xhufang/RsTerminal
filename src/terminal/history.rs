@@ -330,6 +330,10 @@ impl History {
         self.record_history_ends(grid, after);
     }
 
+    pub fn has_prompt(&self) -> bool {
+        self.prompt.is_some()
+    }
+
     pub fn at_prompt(&self, grid: &Grid<Cell>) -> bool {
         let cursor = grid.cursor.point;
         let line = self.origin + cursor.line.0 as i64;

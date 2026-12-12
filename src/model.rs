@@ -1,8 +1,10 @@
+mod closing;
 mod command_history;
 mod file_menu;
 mod files;
 mod remote_editor;
 mod search;
+mod tabs;
 mod terminal_input;
 mod terminal_search;
 mod tree;
@@ -22,6 +24,7 @@ use crate::storage::{self, Auth, Config, Connection, Store, credentials};
 use crate::style::Appearance;
 use crate::terminal::{CommandHistoryStore, HistorySource, Input, Size, Terminal};
 
+pub(crate) use closing::{ClosePrompt, CloseTarget};
 #[cfg(windows)]
 pub(crate) use command_history::CommandHistoryLocation;
 pub(crate) use command_history::{CommandHistoryAction, CommandHistoryDialog};
@@ -30,6 +33,7 @@ use files::{Browser, FilePanelHeight};
 pub(crate) use files::{DirectoryDraft, FileAction, FileColumns, FileSelection};
 pub(crate) use remote_editor::{EditorConfirmation, RemoteEditor, RemoteEditorAction};
 pub(crate) use search::{SearchAction, SearchChange, SearchInput, SearchNavigation};
+pub(crate) use tabs::{TabAction, TabMenu, TabRename};
 use terminal_input::{PressedTerminalKey, TerminalContinuation};
 pub(crate) use terminal_input::{
     TerminalCompletion, TerminalContinuationAction, TerminalMenu, TerminalMenuAction,
@@ -113,6 +117,8 @@ pub(crate) enum SessionTarget {
 }
 
 pub(crate) struct Session {
+    pub tab_name: Option<String>,
+    pub pinned: bool,
     pub target: SessionTarget,
     pub screen: Option<Arc<Terminal>>,
     pub search: Option<TerminalSearch>,
@@ -133,6 +139,8 @@ pub(crate) struct Session {
 impl Session {
     fn new(target: SessionTarget) -> Self {
         Self {
+            tab_name: None,
+            pinned: false,
             target,
             screen: None,
             search: None,
@@ -204,21 +212,6 @@ impl Session {
             tab.resize(size);
         }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum TabAction {
-    Duplicate,
-    Close,
-    CloseOthers,
-    CloseRight,
-    CloseLeft,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct TabMenu {
-    pub tab: usize,
-    pub position: iced::Point,
 }
 
 pub(crate) enum SessionStatus {
@@ -435,6 +428,8 @@ pub(crate) struct Workspace {
     pub group_draft: Option<GroupDraft>,
     pub tree_menu: Option<TreeMenu>,
     pub tab_menu: Option<TabMenu>,
+    pub tab_rename: Option<TabRename>,
+    pub close_prompt: Option<ClosePrompt>,
     pub management: Option<Management>,
     pub tree_click: iced::Point,
     pub selected_group: Option<Uuid>,
@@ -503,6 +498,7 @@ impl Workspace {
             Err(error) => (None, Vec::new(), Vec::new(), Some(error)),
         };
         let file_panel = storage::load_file_panel_state();
+        let sidebar = storage::SidebarState::load(DEFAULT_SIDEBAR_WIDTH);
         Self {
             groups,
             profiles,
@@ -517,6 +513,8 @@ impl Workspace {
             group_draft: None,
             tree_menu: None,
             tab_menu: None,
+            tab_rename: None,
+            close_prompt: None,
             management: None,
             tree_click: iced::Point::ORIGIN,
             selected_group: None,
@@ -540,9 +538,9 @@ impl Workspace {
             terminal_menu: None,
             terminal_send_dialog: None,
             pressed_terminal_keys: HashMap::new(),
-            sidebar_expanded: storage::load_sidebar_expanded(),
+            sidebar_expanded: sidebar.expanded,
             sidebar_group_hover: None,
-            preferred_sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            preferred_sidebar_width: sidebar.width.max(MIN_SIDEBAR_WIDTH),
             sidebar_width_limit: f32::INFINITY,
             files_expanded: file_panel.as_ref().is_none_or(|panel| panel.expanded),
             files_height: FilePanelHeight::new(file_panel.map(|panel| panel.height)),
@@ -692,80 +690,6 @@ impl Workspace {
             session.advance_terminal_paste();
         }
         self.refresh_active_files();
-    }
-
-    pub fn close_tab(&mut self, id: usize) {
-        self.close_tabs([id]);
-    }
-
-    fn close_tabs(&mut self, ids: impl IntoIterator<Item = usize>) {
-        let closing: HashSet<_> = ids.into_iter().collect();
-        if closing.is_empty() {
-            return;
-        }
-        let kept = |id: &usize| !closing.contains(id);
-        let active = self
-            .active
-            .filter(kept)
-            .or_else(|| {
-                let index = self.tabs.iter().position(|&id| Some(id) == self.active)?;
-                self.tabs[index + 1..].iter().copied().find(kept)
-            })
-            .or_else(|| self.tabs.iter().rev().copied().find(kept));
-        self.tabs.retain(kept);
-        self.sessions.retain(|id, _| kept(id));
-        self.reconcile_session_closures();
-        if self.active != active {
-            self.activate(active);
-        }
-    }
-
-    pub fn open_tab_menu(&mut self, tab: usize) -> bool {
-        if !self.can_manage_tree() || self.tree_menu.is_some() || !self.sessions.contains_key(&tab)
-        {
-            return false;
-        }
-        self.tab_menu = Some(TabMenu {
-            tab,
-            position: self.tree_click,
-        });
-        self.terminal_focused = false;
-        true
-    }
-
-    pub fn close_tab_menu(&mut self) {
-        if self.tab_menu.take().is_some() {
-            self.terminal_focused = self.active.is_some();
-        }
-    }
-
-    pub fn run_tab_action(&mut self, action: TabAction) {
-        if !self.trust.is_empty() {
-            return;
-        }
-        let Some(menu) = self.tab_menu.take() else {
-            return;
-        };
-        self.terminal_focused = self.active.is_some();
-        let Some(index) = self.tabs.iter().position(|&tab| tab == menu.tab) else {
-            return;
-        };
-        let closing = match action {
-            TabAction::Duplicate => {
-                self.open_session(self.sessions[&menu.tab].target, index + 1);
-                return;
-            }
-            TabAction::Close => vec![menu.tab],
-            TabAction::CloseOthers => self
-                .tabs
-                .iter()
-                .copied()
-                .filter(|&id| id != menu.tab)
-                .collect(),
-            TabAction::CloseRight => self.tabs[index + 1..].to_vec(),
-            TabAction::CloseLeft => self.tabs[..index].to_vec(),
-        };
-        self.close_tabs(closing);
     }
 
     pub fn start_session(&mut self, id: usize) {
@@ -1236,7 +1160,10 @@ impl Workspace {
             let mut restarting = Vec::new();
             for (&tab_id, session) in &mut self.sessions {
                 if session.target == SessionTarget::Ssh(id) {
-                    *session = Session::new(SessionTarget::Ssh(id));
+                    let mut replacement = Session::new(SessionTarget::Ssh(id));
+                    replacement.tab_name = session.tab_name.take();
+                    replacement.pinned = session.pinned;
+                    *session = replacement;
                     restarting.push(tab_id);
                 }
             }
