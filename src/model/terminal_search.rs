@@ -191,6 +191,7 @@ impl Workspace {
         update: Option<SearchUpdate>,
     ) -> Task<Message> {
         let jump = self.terminal_available(id);
+        let visible = self.pane_visible(id);
         let Some(session) = self.sessions.get_mut(&id) else {
             return Task::none();
         };
@@ -241,7 +242,7 @@ impl Workspace {
             }
             search.result = Some(result);
         }
-        if self.active == Some(id) && output_revision != bounds.output_revision {
+        if visible && output_revision != bounds.output_revision {
             return session.queue_search(id);
         }
         Task::none()
@@ -328,10 +329,12 @@ impl Workspace {
         Task::none()
     }
 
-    pub fn refresh_terminal_search(&mut self) -> Task<Message> {
-        let Some(id) = self.active else {
-            return Task::none();
-        };
+    pub fn refresh_visible_searches(&mut self) -> Task<Message> {
+        let panes: Vec<_> = self.visible_sessions().collect();
+        Task::batch(panes.into_iter().map(|id| self.refresh_pane_search(id)))
+    }
+
+    pub fn refresh_pane_search(&mut self, id: usize) -> Task<Message> {
         let Some(session) = self.sessions.get_mut(&id) else {
             return Task::none();
         };
@@ -339,7 +342,11 @@ impl Workspace {
             return Task::none();
         };
         let Some(bounds) = screen.search_bounds() else {
-            return self.close_terminal_search(id);
+            if self.active == Some(id) {
+                return self.close_terminal_search(id);
+            }
+            session.search = None;
+            return Task::none();
         };
         if search.revision != bounds.revision {
             return session.start_search(id, bounds.revision);

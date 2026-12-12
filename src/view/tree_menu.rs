@@ -8,7 +8,7 @@ use iced::{
 use crate::Message;
 use crate::icons::Icon;
 use crate::model::{
-    FileAction, TabAction, TabMenu, TerminalMenu, TerminalMenuAction, TreeAction, TreeMenu,
+    Edge, FileAction, TabAction, TabMenu, TerminalMenu, TerminalMenuAction, TreeAction, TreeMenu,
     TreeTarget, Workspace,
 };
 use crate::style::{Colors, interface_text, quiet, surface};
@@ -66,22 +66,42 @@ pub(super) fn tab_menu(
     state: &Workspace,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
-    let session = &state.sessions[&menu.tab];
+    let tab = state.tab(menu.tab).expect("open tab");
     let can_close = |action| state.tabs_to_close(menu.tab, action).next().is_some();
+    let can_split = |edge| {
+        state
+            .tab_groups
+            .iter()
+            .find(|group| group.contains(menu.tab))
+            .is_some_and(|group| state.can_split_group(group.id, edge))
+    };
     let actions = [
-        (Icon::Restore, "Duplicate", TabAction::Duplicate, true),
+        (
+            Icon::Restore,
+            "Duplicate session",
+            TabAction::Duplicate,
+            true,
+        ),
         (Icon::Edit, "Rename…", TabAction::Rename, true),
         (
             Icon::Pin,
-            if session.pinned {
-                "Unpin tab"
-            } else {
-                "Pin tab"
-            },
+            if tab.pinned { "Unpin tab" } else { "Pin tab" },
             TabAction::TogglePin,
             true,
         ),
-        (Icon::Close, "Close", TabAction::Close, true),
+        (
+            Icon::Detach,
+            "Move to new group right",
+            TabAction::MoveToSplit(Edge::Right),
+            can_split(Edge::Right),
+        ),
+        (
+            Icon::SplitDown,
+            "Move to new group below",
+            TabAction::MoveToSplit(Edge::Bottom),
+            can_split(Edge::Bottom),
+        ),
+        (Icon::Close, "Close tab", TabAction::Close, true),
         (
             Icon::CloseOthers,
             "Close other tabs",

@@ -107,7 +107,7 @@ impl Terminal {
         send: impl FnOnce(Vec<u8>, Option<Arc<[u8]>>) -> Result<(), &'static str>,
     ) -> Result<bool, &'static str> {
         // Keep input tracking and queueing atomic with respect to incoming output.
-        let mut terminal = self.emulator.lock().unwrap();
+        let mut terminal = self.mutate();
         let mode = *terminal.grid.mode();
         let alternate = mode.contains(TermMode::ALT_SCREEN);
         let mut cut = None;

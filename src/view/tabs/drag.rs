@@ -6,15 +6,21 @@ use iced::advanced::{
     widget::{Tree, tree},
 };
 use iced::time::Instant;
-use iced::{Event, Length, Rectangle, Renderer, Size, Theme, mouse, window};
+use iced::{Event, Length, Point, Rectangle, Renderer, Size, Theme, mouse, window};
 
-use super::{Message, TAB_WIDTH, Workspace};
+use super::{Message, Workspace};
+use crate::model::TabGroup;
+use crate::view::panes::drop_target;
 
-pub(super) struct TabDrag<'a>(pub &'a Workspace);
+pub(super) struct TabDrag<'a> {
+    pub state: &'a Workspace,
+    pub group: &'a TabGroup,
+    pub width: f32,
+}
 
 struct Drag {
     id: usize,
-    start: f32,
+    origin: Point,
     slot: Option<usize>,
     next_scroll: Instant,
 }
@@ -54,15 +60,17 @@ impl Widget<Message, Theme, Renderer> for TabDrag<'_> {
     ) {
         let state = tree.state.downcast_mut::<Option<Drag>>();
         let bounds = layout.bounds();
-        let workspace = self.0;
+        let workspace = self.state;
         if state
             .as_ref()
-            .is_some_and(|drag| !workspace.sessions.contains_key(&drag.id))
+            .is_some_and(|drag| !self.group.contains(drag.id))
             || workspace.close_prompt.is_some()
             || workspace.tab_rename.is_some()
             || !workspace.trust.is_empty()
         {
-            *state = None;
+            if state.take().is_some() {
+                shell.publish(Message::DragTab(None));
+            }
             return;
         }
         match event {
@@ -71,16 +79,17 @@ impl Widget<Message, Theme, Renderer> for TabDrag<'_> {
                     return;
                 };
                 let x = point.x - bounds.x;
-                let Some(&id) = workspace.tabs.get((x / TAB_WIDTH) as usize) else {
+                let Some(tab) = self.group.tabs.get((x / self.width) as usize) else {
                     return;
                 };
                 // Let the close button and horizontal scrollbar handle their own presses.
-                if !workspace.sessions[&id].pinned && x % TAB_WIDTH >= TAB_WIDTH - 21.0 {
+                if !tab.pinned && x % self.width >= self.width - 21.0 {
                     return;
                 }
+                shell.publish(Message::DragTab(Some(tab.id)));
                 *state = Some(Drag {
-                    id,
-                    start: x,
+                    id: tab.id,
+                    origin: Point::new(point.x - (viewport.x - bounds.x), point.y),
                     slot: None,
                     next_scroll: Instant::now(),
                 });
@@ -92,19 +101,33 @@ impl Widget<Message, Theme, Renderer> for TabDrag<'_> {
                 let Some(point) = cursor.land().position() else {
                     return;
                 };
+                if point.y < bounds.y
+                    || point.y > bounds.y + bounds.height
+                    || point.x < viewport.x - 12.0
+                    || point.x > viewport.x + viewport.width + 12.0
+                {
+                    if drag.slot.take().is_some() {
+                        shell.request_redraw();
+                    }
+                    return;
+                }
                 let x = point.x - bounds.x;
-                if drag.slot.is_none() && (x - drag.start).abs() < 5.0 {
+                if drag.slot.is_none()
+                    && (point.x - (viewport.x - bounds.x) - drag.origin.x).abs() < 5.0
+                {
                     return;
                 }
                 // Scrollable supplies both the cursor and viewport in content coordinates.
-                let slot = workspace.tab_slot(drag.id, (x / TAB_WIDTH).round() as usize);
+                let slot = self
+                    .group
+                    .tab_slot(drag.id, (x / self.width).round() as usize);
                 if drag.slot != Some(slot) {
                     drag.slot = Some(slot);
                     shell.request_redraw();
                 }
                 let offset = viewport.x - bounds.x;
-                let boundary = workspace.pinned_count() as f32 * TAB_WIDTH;
-                let (first, last) = if workspace.sessions[&drag.id].pinned {
+                let boundary = self.group.pinned_count() as f32 * self.width;
+                let (first, last) = if workspace.tab(drag.id).is_some_and(|t| t.pinned) {
                     (0.0, boundary)
                 } else {
                     (boundary, bounds.width)
@@ -119,17 +142,32 @@ impl Widget<Message, Theme, Renderer> for TabDrag<'_> {
                 };
                 let now = Instant::now();
                 if now >= drag.next_scroll {
-                    shell.publish(Message::ScrollTabs(target));
+                    shell.publish(Message::ScrollTabs(self.group.id, target));
                     drag.next_scroll = now + Duration::from_millis(16);
                 }
                 shell.request_redraw_at(drag.next_scroll);
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if let Some(drag) = state.take() {
-                    if let Some(slot) = drag.slot {
-                        shell.publish(Message::ReorderTab { id: drag.id, slot });
-                    } else if cursor.is_over(bounds) {
-                        shell.publish(Message::SelectSession(drag.id));
+                    shell.publish(Message::DragTab(None));
+                    let point = cursor.land().position().map(|mut point| {
+                        point.x -= viewport.x - bounds.x;
+                        point
+                    });
+                    if let Some(point) = point {
+                        if drag.origin.distance(point) < 5.0 {
+                            shell.publish(Message::SelectTab(drag.id));
+                        } else if let Some((_, action)) = drop_target(workspace, drag.id, point) {
+                            shell.publish(action);
+                        } else if workspace.group_bounds(self.group.id).is_some_and(|r| {
+                            r.contains(point) && point.y < r.y + crate::model::TAB_HEIGHT
+                        }) {
+                            if let Some(slot) = drag.slot {
+                                shell.publish(Message::ReorderTab { id: drag.id, slot });
+                            } else {
+                                shell.publish(Message::SelectTab(drag.id));
+                            }
+                        }
                     }
                     shell.capture_event();
                     shell.request_redraw();
@@ -138,6 +176,7 @@ impl Widget<Message, Theme, Renderer> for TabDrag<'_> {
             Event::Window(window::Event::Unfocused)
             | Event::Mouse(mouse::Event::CursorLeft | mouse::Event::ButtonPressed(_)) => {
                 if state.take().is_some() {
+                    shell.publish(Message::DragTab(None));
                     shell.request_redraw();
                 }
             }
@@ -184,7 +223,7 @@ impl Widget<Message, Theme, Renderer> for TabDrag<'_> {
             return;
         };
         let bounds = layout.bounds();
-        let x = (slot as f32 * TAB_WIDTH - 1.5).clamp(0.0, (bounds.width - 3.0).max(0.0));
+        let x = (slot as f32 * self.width - 1.5).clamp(0.0, (bounds.width - 3.0).max(0.0));
         renderer.fill_quad(
             renderer::Quad {
                 bounds: Rectangle {
@@ -194,7 +233,7 @@ impl Widget<Message, Theme, Renderer> for TabDrag<'_> {
                 },
                 ..renderer::Quad::default()
             },
-            self.0.appearance.colors().accent,
+            self.state.appearance.colors().accent,
         );
     }
 }

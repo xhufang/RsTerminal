@@ -2,6 +2,7 @@ mod closing;
 mod command_history;
 mod file_menu;
 mod files;
+mod panes;
 mod remote_editor;
 mod search;
 mod tabs;
@@ -31,9 +32,10 @@ pub(crate) use command_history::{CommandHistoryAction, CommandHistoryDialog};
 pub(crate) use file_menu::{FileCommand, FileMenu, FileMenuAction, FileTask};
 use files::{Browser, FilePanelHeight};
 pub(crate) use files::{DirectoryDraft, FileAction, FileColumns, FileSelection};
+pub(crate) use panes::{Divider, Edge, PaneAction, PaneLayout, PaneMenu, Regions, TAB_HEIGHT};
 pub(crate) use remote_editor::{EditorConfirmation, RemoteEditor, RemoteEditorAction};
 pub(crate) use search::{SearchAction, SearchChange, SearchInput, SearchNavigation};
-pub(crate) use tabs::{TabAction, TabMenu, TabRename};
+pub(crate) use tabs::{TabAction, TabGroup, TabMenu, TabRename};
 use terminal_input::{PressedTerminalKey, TerminalContinuation};
 pub(crate) use terminal_input::{
     TerminalCompletion, TerminalContinuationAction, TerminalMenu, TerminalMenuAction,
@@ -109,7 +111,7 @@ impl Profile {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionTarget {
     Ssh(usize),
     #[cfg(windows)]
@@ -117,8 +119,7 @@ pub(crate) enum SessionTarget {
 }
 
 pub(crate) struct Session {
-    pub tab_name: Option<String>,
-    pub pinned: bool,
+    size: Size,
     pub target: SessionTarget,
     pub screen: Option<Arc<Terminal>>,
     pub search: Option<TerminalSearch>,
@@ -139,8 +140,7 @@ pub(crate) struct Session {
 impl Session {
     fn new(target: SessionTarget) -> Self {
         Self {
-            tab_name: None,
-            pinned: false,
+            size: Size::default(),
             target,
             screen: None,
             search: None,
@@ -422,7 +422,15 @@ pub(crate) struct Workspace {
     pub groups: Vec<Group>,
     pub profiles: Vec<Profile>,
     pub sessions: HashMap<usize, Session>,
-    pub tabs: Vec<usize>,
+    pub tab_groups: Vec<TabGroup>,
+    pub group_layout: PaneLayout,
+    pub active_group: usize,
+    pub group_zoomed: bool,
+    empty_group_opened: Option<(usize, iced::time::Instant)>,
+    pub pane_bounds: iced::Rectangle,
+    pub pane_chooser: Option<PaneMenu>,
+    pub drag_tab: Option<usize>,
+    next_group_id: usize,
     pub active: Option<usize>,
     pub editor: Option<ConnectionDraft>,
     pub group_draft: Option<GroupDraft>,
@@ -470,7 +478,6 @@ pub(crate) struct Workspace {
     pub file_drop: crate::file_drop::DropArea,
     pub storage_error: Option<String>,
     pub trust: VecDeque<ssh::TrustPrompt>,
-    terminal_size: Size,
     store: Option<Store>,
     command_history: Option<CommandHistoryStore>,
     ssh: Option<ssh::Runtime>,
@@ -507,7 +514,11 @@ impl Workspace {
             command_history: None,
             storage_error,
             events,
-            tabs: Vec::new(),
+            tab_groups: vec![TabGroup::new(0)],
+            group_layout: PaneLayout::Leaf(0),
+            active_group: 0,
+            group_zoomed: false,
+            empty_group_opened: None,
             active: None,
             editor: None,
             group_draft: None,
@@ -553,7 +564,10 @@ impl Workspace {
             remote_editor: None,
             #[cfg(windows)]
             file_drop: crate::file_drop::DropArea::default(),
-            terminal_size: Size::default(),
+            next_group_id: 1,
+            pane_bounds: iced::Rectangle::default(),
+            pane_chooser: None,
+            drag_tab: None,
             ssh: None,
             test: None,
             next_session_id: 0,
@@ -596,103 +610,121 @@ impl Workspace {
             .and_then(Session::ssh_profile)
     }
 
-    fn tab_for_target(&self, target: SessionTarget) -> Option<usize> {
+    fn session_for_target(&self, target: SessionTarget) -> Option<usize> {
         self.active
             .filter(|id| self.sessions[id].target == target)
             .or_else(|| {
-                self.tabs
+                self.current_group()
+                    .tabs
                     .iter()
                     .rev()
-                    .copied()
-                    .find(|id| self.sessions[id].target == target)
+                    .find(|tab| self.sessions[&tab.id].target == target)
+                    .map(|tab| tab.id)
             })
     }
 
-    fn tab_for_profile(&self, profile: usize) -> Option<usize> {
-        self.tab_for_target(SessionTarget::Ssh(profile))
+    fn session_for_profile(&self, profile: usize) -> Option<usize> {
+        self.session_for_target(SessionTarget::Ssh(profile))
     }
 
-    pub fn click_connection(&mut self, profile: usize) -> bool {
+    fn select_target(&mut self, target: SessionTarget) -> bool {
         self.selected_group = None;
-        let Some(id) = self.tab_for_profile(profile) else {
+        if self.tab_groups.len() > 1 && self.current_group().tabs.is_empty() {
+            self.open_session(target, 0);
+            self.empty_group_opened = self.active.map(|id| (id, iced::time::Instant::now()));
+            return true;
+        }
+        let Some(id) = self.session_for_target(target) else {
             return false;
         };
         self.activate(Some(id));
         true
     }
 
+    fn open_target(&mut self, target: SessionTarget) {
+        self.selected_group = None;
+        // The first press of a double click already opened the empty group.
+        if let Some((id, at)) = self.empty_group_opened.take()
+            && self.active == Some(id)
+            && self.sessions[&id].target == target
+            && at.elapsed() < std::time::Duration::from_millis(600)
+        {
+            return;
+        }
+        self.open_session(target, self.current_group().tabs.len());
+    }
+
+    pub fn click_connection(&mut self, profile: usize) -> bool {
+        profile < self.profiles.len() && self.select_target(SessionTarget::Ssh(profile))
+    }
+
     pub fn double_click_connection(&mut self, profile: usize) {
         if profile < self.profiles.len() {
-            self.selected_group = None;
-            self.open_session(SessionTarget::Ssh(profile), self.tabs.len());
+            self.open_target(SessionTarget::Ssh(profile));
         }
     }
 
     #[cfg(windows)]
     pub fn select_local_session(&mut self, shell: crate::local::Shell) -> bool {
-        self.selected_group = None;
-        let Some(id) = self.tab_for_target(SessionTarget::Local(shell)) else {
-            return false;
-        };
-        self.activate(Some(id));
-        true
+        self.select_target(SessionTarget::Local(shell))
     }
 
     #[cfg(windows)]
     pub fn open_local_session(&mut self, shell: crate::local::Shell) {
-        self.selected_group = None;
-        self.open_session(SessionTarget::Local(shell), self.tabs.len());
+        self.open_target(SessionTarget::Local(shell));
     }
 
     fn open_session(&mut self, target: SessionTarget, index: usize) {
         let id = self.next_session_id;
         self.next_session_id += 1;
         self.sessions.insert(id, Session::new(target));
-        self.tabs.insert(index, id);
+        self.insert_tab(id, index);
         self.start_session(id);
         self.activate(Some(id));
     }
 
-    pub fn select_session(&mut self, id: usize) {
-        if self.sessions.contains_key(&id) {
+    pub fn select_tab(&mut self, tab: usize) {
+        if let Some(tab) = self.tab(tab) {
+            self.activate(Some(tab.id));
+        }
+    }
+
+    pub fn focus_pane(&mut self, id: usize) {
+        if self.active != Some(id) && self.pane_visible(id) {
             self.activate(Some(id));
         }
     }
 
     fn activate(&mut self, active: Option<usize>) {
         if self.active != active {
+            self.dismiss_terminal_completion();
             self.terminal_send_dialog = None;
             self.terminal_menu = None;
-        }
-        if let Some(screen) = self
-            .active
-            .and_then(|id| self.sessions.get(&id))
-            .and_then(|session| session.screen.as_ref())
-        {
-            screen.set_visible(false);
-        }
-        if self.active != active
-            && let Some(session) = active.and_then(|id| self.sessions.get_mut(&id))
-        {
-            session.files.reset_scroll();
-        }
-        #[cfg(windows)]
-        if self.active != active {
+            self.file_path_input = None;
+            #[cfg(windows)]
             self.file_drop.clear();
+        }
+        if let Some(id) = active
+            && let Some(group) = self.tab_groups.iter_mut().find(|g| g.contains(id))
+        {
+            group.selected = Some(id);
+            self.active_group = group.id;
         }
         self.active = active;
         self.terminal_focused = active.is_some();
-        if let Some(session) = active.and_then(|id| self.sessions.get_mut(&id)) {
+        for (&id, session) in &self.sessions {
             if let Some(screen) = &session.screen {
-                screen.set_visible(true);
+                screen.set_visible(self.pane_visible(id));
             }
-            session.resize_terminal(self.terminal_size);
+        }
+        if let Some(session) = active.and_then(|id| self.sessions.get_mut(&id)) {
             session.advance_terminal_paste();
         }
         self.refresh_active_files();
     }
 
     pub fn start_session(&mut self, id: usize) {
+        let visible = self.pane_visible(id);
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -712,14 +744,9 @@ impl Workspace {
                         })
                         .open(HistorySource::Local(shell), shell.name().into())
                 });
-                match crate::local::Tab::open(
-                    shell,
-                    self.terminal_size,
-                    self.events.clone(),
-                    commands,
-                ) {
+                match crate::local::Tab::open(shell, session.size, self.events.clone(), commands) {
                     Ok(tab) => {
-                        tab.screen.set_visible(self.active == Some(id));
+                        tab.screen.set_visible(visible);
                         session.screen = Some(tab.screen.clone());
                         session.search = None;
                         session.local_tab = Some(tab);
@@ -758,13 +785,13 @@ impl Workspace {
                 endpoint,
                 root,
                 self.events.clone(),
-                self.terminal_size,
+                session.size,
                 commands,
             )
         };
         match start() {
             Ok(tab) => {
-                tab.screen.set_visible(self.active == Some(id));
+                tab.screen.set_visible(visible);
                 session.screen = Some(tab.screen.clone());
                 session.search = None;
                 session.tab = Some(tab);
@@ -793,7 +820,7 @@ impl Workspace {
         });
         if self
             .tab_menu
-            .is_some_and(|menu| !self.sessions.contains_key(&menu.tab))
+            .is_some_and(|menu| self.tab(menu.tab).is_none())
         {
             self.close_tab_menu();
         }
@@ -817,16 +844,16 @@ impl Workspace {
     }
 
     pub fn resize_terminal(&mut self, id: usize, size: Size) {
-        if self.active != Some(id) || self.terminal_size == size {
-            return;
-        }
-        self.terminal_size = size;
-        if let Some(session) = self.sessions.get(&id) {
+        if self.pane_visible(id)
+            && let Some(session) = self.sessions.get_mut(&id)
+            && session.size != size
+        {
+            session.size = size;
             session.resize_terminal(size);
         }
     }
 
-    pub fn ssh_event(&mut self, event: ssh::Event) {
+    pub fn ssh_event(&mut self, event: ssh::Event) -> Option<usize> {
         match event {
             ssh::Event::CommandHistoryChanged(source) => {
                 self.refresh_command_history_completion(source);
@@ -896,15 +923,20 @@ impl Workspace {
                 self.refresh_active_files();
             }
             ssh::Event::Redraw(id) => {
-                if let Some(session) = self.live_session(id) {
-                    if let Some(screen) = &session.screen {
-                        screen.redraw();
-                    }
-                    session.advance_command_history();
-                    session.advance_terminal_paste();
-                    session.advance_paste_setup(None);
+                let (&pane, session) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|(_, session)| session.terminal_id() == Some(id))?;
+                if let Some(screen) = &session.screen {
+                    screen.redraw();
                 }
-                self.refresh_active_files();
+                session.advance_command_history();
+                session.advance_terminal_paste();
+                session.advance_paste_setup(None);
+                if self.active == Some(pane) {
+                    self.refresh_active_files();
+                }
+                return Some(pane);
             }
             ssh::Event::PasteSetupTimedOut(tab, request) => {
                 if let Some(session) = self.live_session(tab) {
@@ -955,6 +987,7 @@ impl Workspace {
                 self.check_file_connection();
             }
         }
+        None
     }
 
     fn live_session(&mut self, id: Uuid) -> Option<&mut Session> {
@@ -1161,8 +1194,7 @@ impl Workspace {
             for (&tab_id, session) in &mut self.sessions {
                 if session.target == SessionTarget::Ssh(id) {
                     let mut replacement = Session::new(SessionTarget::Ssh(id));
-                    replacement.tab_name = session.tab_name.take();
-                    replacement.pinned = session.pinned;
+                    replacement.size = session.size;
                     *session = replacement;
                     restarting.push(tab_id);
                 }
@@ -1172,13 +1204,13 @@ impl Workspace {
                 self.start_session(tab_id);
             }
         }
-        if let Some(tab_id) = self.tab_for_profile(id) {
+        if let Some(tab_id) = self.session_for_profile(id) {
             if !restart {
                 self.start_session(tab_id);
             }
             self.activate(Some(tab_id));
         } else {
-            self.open_session(SessionTarget::Ssh(id), self.tabs.len());
+            self.open_session(SessionTarget::Ssh(id), self.current_group().tabs.len());
         }
         Ok(id)
     }

@@ -497,7 +497,11 @@ impl Workspace {
     }
 
     pub(super) fn open_remote_editor(&mut self, target: FileTarget) {
-        if self.remote_editor.is_some() || !self.can_manage_tree() || !target.can_open() {
+        if self.file_task.is_some()
+            || self.remote_editor.is_some()
+            || !self.can_manage_tree()
+            || !target.can_open()
+        {
             return;
         }
         let Some(session) = self.active else {
@@ -537,7 +541,7 @@ impl Workspace {
     }
 
     pub fn remote_editor_action(&mut self, action: RemoteEditorAction) -> Task<Message> {
-        if self.file_task.is_some() || !self.trust.is_empty() {
+        if self.file_modal() || !self.trust.is_empty() {
             return Task::none();
         }
         let Some(editor) = &mut self.remote_editor else {

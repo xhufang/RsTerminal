@@ -25,7 +25,7 @@ impl Session {
 }
 
 impl Workspace {
-    pub(super) fn tab_warnings(&self, ids: &[usize]) -> Vec<String> {
+    pub(super) fn session_warnings(&self, ids: &[usize]) -> Vec<String> {
         let mut warnings = Vec::new();
         for &id in ids {
             let Some(session) = self.sessions.get(&id) else {
@@ -73,7 +73,7 @@ impl Workspace {
                 }
             }
             if !reasons.is_empty() {
-                warnings.push(format!("{} — {}", self.tab_name(id), reasons.join(", ")));
+                warnings.push(format!("{} — {}", self.pane_label(id), reasons.join(", ")));
             }
         }
         warnings
@@ -81,9 +81,15 @@ impl Workspace {
 
     fn close_warnings(&self, target: &CloseTarget) -> Vec<String> {
         match target {
-            CloseTarget::Tabs(ids) => self.tab_warnings(ids),
+            CloseTarget::Tabs(ids) => self.session_warnings(ids),
             CloseTarget::Window => {
-                let mut warnings = self.tab_warnings(&self.tabs);
+                let mut warnings = self.session_warnings(
+                    &self
+                        .tab_groups
+                        .iter()
+                        .flat_map(|g| g.tabs.iter().map(|tab| tab.id))
+                        .collect::<Vec<_>>(),
+                );
                 if self
                     .terminal_send_dialog
                     .as_ref()
@@ -144,7 +150,11 @@ impl Workspace {
     }
 
     fn finish_close(&mut self, target: CloseTarget) -> Task<Message> {
-        if let CloseTarget::Tabs(ids) = target {
+        let sessions = match target {
+            CloseTarget::Tabs(ids) => Some(ids),
+            CloseTarget::Window => None,
+        };
+        if let Some(ids) = sessions {
             if self
                 .remote_editor
                 .as_ref()
@@ -152,7 +162,7 @@ impl Workspace {
             {
                 self.remote_editor = None;
             }
-            self.close_tabs(ids);
+            self.close_sessions(ids);
             return self.focus_selected_tab();
         }
         self.close_command_history();

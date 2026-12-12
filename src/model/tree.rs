@@ -111,7 +111,8 @@ impl Workspace {
             && self.tab_menu.is_none()
             && self.tab_rename.is_none()
             && self.close_prompt.is_none()
-            && self.file_task.is_none()
+            && !self.file_modal()
+            && self.pane_chooser.is_none()
             && self.remote_editor.is_none()
             && self.management.is_none()
             && self.trust.is_empty()
@@ -190,12 +191,12 @@ impl Workspace {
         };
         let removal = self.removal(index);
         let connections = removal.profiles.iter().filter(|&&removed| removed).count();
-        let closing = self.removed_tabs(&removal);
+        let closing = self.removed_sessions(&removal);
         self.management = Some(Management::Delete(DeleteDraft {
             target,
             name,
             connections,
-            warnings: self.tab_warnings(&closing),
+            warnings: self.session_warnings(&closing),
             error: None,
         }));
     }
@@ -328,9 +329,9 @@ impl Workspace {
         }
     }
 
-    fn removed_tabs(&self, removal: &Removal) -> Vec<usize> {
-        self.tabs
-            .iter()
+    fn removed_sessions(&self, removal: &Removal) -> Vec<usize> {
+        self.sessions
+            .keys()
             .copied()
             .filter(|id| {
                 self.sessions[id]
@@ -372,7 +373,7 @@ impl Workspace {
             .collect();
 
         self.write_config(config)?;
-        self.close_tabs(self.removed_tabs(&removal));
+        self.close_sessions(self.removed_sessions(&removal));
 
         retain_unmarked(&mut self.groups, &removal.groups);
         self.selected_group = self

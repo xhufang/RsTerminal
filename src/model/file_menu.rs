@@ -110,6 +110,8 @@ impl FileTarget {
 }
 
 pub(crate) struct FileTask {
+    pub minimized: bool,
+    pub host: String,
     pub target: FileTarget,
     pub command: FileCommand,
     pub value: String,
@@ -125,8 +127,10 @@ pub(crate) struct FileTask {
 }
 
 impl FileTask {
-    fn new(target: FileTarget, command: FileCommand, value: String) -> Self {
+    fn new(target: FileTarget, command: FileCommand, value: String, host: String) -> Self {
         Self {
+            minimized: false,
+            host,
             target,
             command,
             value,
@@ -244,6 +248,18 @@ impl FileTask {
 }
 
 impl Workspace {
+    pub fn file_modal(&self) -> bool {
+        self.file_task.as_ref().is_some_and(|task| !task.minimized)
+    }
+
+    fn transfer_host(&self, target: &FileTarget) -> String {
+        self.sessions
+            .iter()
+            .find(|(_, session)| session.terminal_id() == Some(target.tab))
+            .map(|(&id, _)| self.pane_label(id))
+            .unwrap_or_default()
+    }
+
     pub fn open_file_menu(&mut self, listing: Uuid, entry: Option<usize>) -> bool {
         if !self.files_expanded || !self.can_manage_tree() || self.tree_menu.is_some() {
             return false;
@@ -417,7 +433,11 @@ impl Workspace {
             #[cfg(not(windows))]
             FileCommand::Download => default_download_directory(),
         };
-        self.file_task = Some(FileTask::new(target, command, value));
+        if self.file_task.is_some() {
+            return Task::none();
+        }
+        let host = self.transfer_host(&target);
+        self.file_task = Some(FileTask::new(target, command, value, host));
         #[cfg(windows)]
         if command == FileCommand::Download {
             return self.choose_download_destination();
@@ -542,7 +562,8 @@ impl Workspace {
             parent: directory,
             items: Vec::new(),
         };
-        let mut task = FileTask::new(target, FileCommand::Upload, String::new());
+        let host = self.transfer_host(&target);
+        let mut task = FileTask::new(target, FileCommand::Upload, String::new(), host);
         task.upload_sources = sources;
         self.file_task = Some(task);
         self.terminal_focused = false;
@@ -596,6 +617,7 @@ impl Workspace {
 
     pub fn close_file_task(&mut self) -> bool {
         if let Some(task) = &mut self.file_task
+            // Only uploads acknowledge cancellation after staged files are removed.
             && task.command == FileCommand::Upload
             && let Some((_, cancel)) = &mut task.pending
         {

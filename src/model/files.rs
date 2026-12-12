@@ -72,8 +72,9 @@ impl FilePanelHeight {
         self.preferred
     }
 
-    pub fn current(&self) -> f32 {
-        self.preferred.min(self.limit)
+    pub fn current(&self, reserved: f32) -> f32 {
+        self.preferred
+            .min((self.limit - reserved).max(MIN_LIST_HEIGHT))
     }
 
     pub fn set_limit(&mut self, height: f32) {
@@ -484,7 +485,11 @@ impl Workspace {
     }
 
     pub(super) fn directory_target(&self) -> Option<(&Tab, &Arc<Listing>)> {
-        if !self.files_expanded || !self.can_manage_tree() || self.tree_menu.is_some() {
+        if self.file_task.is_some()
+            || !self.files_expanded
+            || !self.can_manage_tree()
+            || self.tree_menu.is_some()
+        {
             return None;
         }
         let session = self.active.and_then(|id| self.sessions.get(&id))?;

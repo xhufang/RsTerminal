@@ -89,6 +89,9 @@ pub(crate) enum Icon {
     CollapseSidebar,
     ExpandSidebar,
     Pin,
+    SplitRight,
+    SplitDown,
+    Detach,
     #[cfg(windows)]
     Update,
 }
@@ -216,6 +219,15 @@ const GLYPHS: &[(u8, &str)] = &[
         16,
         "<path d='m9 1 6 6m-7-5-3 5-3 1 6 6 1-3 5-3M5 11l-4 4'/>",
     ),
+    (
+        16,
+        "<rect x='1.5' y='2' width='13' height='12' rx='1.5'/><path d='M8 2v12'/>",
+    ),
+    (
+        16,
+        "<rect x='1.5' y='2' width='13' height='12' rx='1.5'/><path d='M1.5 8h13'/>",
+    ),
+    (16, "<path d='M7 3H2v11h11V9M8 8l6-6M9 2h5v5'/>"),
     #[cfg(windows)]
     (
         16,

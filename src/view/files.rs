@@ -19,6 +19,19 @@ use crate::model::{
 use crate::style::{Colors, accent, connection_input, interface_text, quiet, selected, surface};
 use crate::{FILE_PATH_INPUT, Message};
 
+const FILE_LIST: &str = "active-file-list";
+
+pub(crate) fn restore_file_scroll(first: usize) -> iced::Task<Message> {
+    use iced::widget::operation;
+    operation::scroll_to(
+        FILE_LIST,
+        operation::AbsoluteOffset {
+            x: None,
+            y: Some(first as f32 * ROW_HEIGHT as f32),
+        },
+    )
+}
+
 const HEADER_HEIGHT: u32 = 32;
 const FOOTER_HEIGHT: u32 = 30;
 const ROW_HEIGHT: u32 = 24;
@@ -37,6 +50,7 @@ const MIN_WORKSPACE_HEIGHT: f32 = 112.0;
 pub(super) fn context_menu(
     menu: &FileMenu,
     session: Option<&Session>,
+    busy: bool,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
     use FileMenuAction::{Copy, Run};
@@ -118,6 +132,9 @@ pub(super) fn context_menu(
                 let enabled = current
                     && match action {
                         FileMenuAction::Refresh => menu.can_refresh(session),
+                        Run(_) | FileMenuAction::Open | FileMenuAction::NewDirectory if busy => {
+                            false
+                        }
                         Run(FileCommand::Upload) => menu.can_upload(),
                         _ => true,
                     };
@@ -144,7 +161,13 @@ pub(super) fn height_limit(height: f32) -> f32 {
 pub(super) fn panel(state: &Workspace) -> Element<'_, Message> {
     let colors = state.appearance.colors();
     let session = state.active.and_then(|id| state.sessions.get(&id));
-    let height = state.files_height.current();
+    let reserved = (state.terminal_minimum().height - MIN_WORKSPACE_HEIGHT).max(0.0);
+    let transfer = if state.file_task.as_ref().is_some_and(|task| task.minimized) {
+        28.0
+    } else {
+        0.0
+    };
+    let height = state.files_height.current(reserved + transfer);
     let bar = column![horizontal_rule(colors.rule), header(session, state, colors)];
     let bar: Element<'static, Message> = if state.files_expanded {
         stack![
@@ -195,7 +218,18 @@ fn header(
     colors: &'static Colors,
 ) -> Element<'static, Message> {
     let path = session.map_or(ROOT, |session| session.files.current_path());
-    let path_label = container(label(files::path_label(path), colors.ink))
+    let display = if session.is_none() && state.tab_groups.len() > 1 {
+        "Empty group · Select a terminal to browse files".to_owned()
+    } else if session.is_some_and(|s| s.ssh_profile().is_none()) {
+        "Local terminal · SFTP unavailable".to_owned()
+    } else if let Some(id) = state.active
+        && state.tab_groups.len() > 1
+    {
+        format!("{} · {}", state.pane_label(id), files::path_label(path))
+    } else {
+        files::path_label(path)
+    };
+    let path_label = container(label(display, colors.ink))
         .center_y(24)
         .padding([0, 5]);
     let toggle = Message::Files(FileAction::TogglePanel);
@@ -409,6 +443,14 @@ fn body<'a>(
     columns: &FileColumns,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
+    if session.is_some_and(|session| session.ssh_profile().is_none()) {
+        return container(
+            interface_text("Select an SSH pane to browse its files").color(colors.secondary),
+        )
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into();
+    }
     let available =
         (size.width - 2.0 * f32::from(ROW_PADDING[1]) - COLUMN_GAP * (COLUMNS.len() - 1) as f32)
             .max(0.0);
@@ -603,12 +645,17 @@ fn directory<'a>(
                 }),
         );
     }
-    let list = pane_scroll(entries).on_scroll(move |viewport| {
-        Message::Files(FileAction::Scroll {
-            listing: id,
-            first_row: (viewport.absolute_offset().y / ROW_HEIGHT as f32) as usize,
-        })
-    });
+    let list = pane_scroll(entries)
+        .id(FILE_LIST)
+        .on_scroll(move |viewport| {
+            Message::Files(FileAction::Scroll {
+                listing: id,
+                first_row: (viewport.absolute_offset().y / ROW_HEIGHT as f32) as usize,
+            })
+        });
+    let list = iced::widget::sensor(list)
+        .key(id)
+        .on_show(move |_| Message::RestoreFileScroll(id));
     keyed_column![(id, list)].height(Length::Fill).into()
 }
 

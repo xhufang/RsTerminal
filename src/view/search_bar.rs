@@ -1,4 +1,4 @@
-use iced::widget::{button, container, mouse_area, row, text_input, tooltip};
+use iced::widget::{button, column, container, mouse_area, row, text_input, tooltip};
 use iced::{Alignment, Element, Length, mouse};
 
 use crate::Message;
@@ -23,6 +23,15 @@ pub(super) struct SearchBar<'a> {
 impl<'a> SearchBar<'a> {
     pub(super) fn view(
         self,
+        colors: &'static Colors,
+        message: impl Fn(SearchAction) -> Message + Copy + 'a,
+    ) -> Element<'a, Message> {
+        self.sized_view(false, colors, message)
+    }
+
+    pub(super) fn sized_view(
+        self,
+        compact: bool,
         colors: &'static Colors,
         message: impl Fn(SearchAction) -> Message + Copy + 'a,
     ) -> Element<'a, Message> {
@@ -61,32 +70,45 @@ impl<'a> SearchBar<'a> {
                 (self.matches > 0).then(|| message(SearchAction::Navigate(target))),
             )
         };
-        container(
-            row![
-                query,
-                match_case,
-                self.count(colors, message),
-                navigation(Icon::FirstMatch, "First match", SearchNavigation::First),
-                navigation(
-                    Icon::Up,
-                    "Previous match (Shift+Enter)",
-                    SearchNavigation::Previous
-                ),
-                navigation(Icon::Down, "Next match (Enter)", SearchNavigation::Next),
-                navigation(Icon::LastMatch, "Last match", SearchNavigation::Last),
-                icon_button(
-                    Icon::Close,
-                    "Close (Esc)",
-                    Some(message(SearchAction::Close))
-                ),
+        let count = self.count(colors, message);
+        let controls = row![
+            navigation(Icon::FirstMatch, "First match", SearchNavigation::First),
+            navigation(
+                Icon::Up,
+                "Previous match (Shift+Enter)",
+                SearchNavigation::Previous
+            ),
+            navigation(Icon::Down, "Next match (Enter)", SearchNavigation::Next),
+            navigation(Icon::LastMatch, "Last match", SearchNavigation::Last),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(if compact { 2 } else { 6 });
+        let close = icon_button(
+            Icon::Close,
+            "Close (Esc)",
+            Some(message(SearchAction::Close)),
+        );
+        let content: Element<'a, Message> = if compact {
+            column![
+                row![query, match_case, close]
+                    .align_y(Alignment::Center)
+                    .spacing(4),
+                row![container(count).width(Length::Fill).clip(true), controls]
+                    .align_y(Alignment::Center),
             ]
-            .align_y(Alignment::Center)
-            .spacing(6),
-        )
-        .padding([5, 8])
-        .width(Length::Fill)
-        .style(move |_| surface(colors.title_bar))
-        .into()
+            .spacing(2)
+            .into()
+        } else {
+            row![query, match_case, count, controls, close]
+                .align_y(Alignment::Center)
+                .spacing(6)
+                .into()
+        };
+        container(content)
+            .padding([5, 8])
+            .width(Length::Fill)
+            .style(move |_| surface(colors.title_bar))
+            .into()
     }
 
     fn count(
