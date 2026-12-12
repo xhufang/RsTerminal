@@ -9,7 +9,7 @@ use crate::Message;
 use crate::icons::Icon;
 use crate::model::{
     FileAction, TabAction, TabMenu, TerminalMenu, TerminalMenuAction, TreeAction, TreeMenu,
-    TreeTarget,
+    TreeTarget, Workspace,
 };
 use crate::style::{Colors, interface_text, quiet, surface};
 
@@ -63,35 +63,42 @@ pub(super) fn menu(menu: TreeMenu, colors: &'static Colors) -> Element<'static, 
 
 pub(super) fn tab_menu(
     menu: TabMenu,
-    tabs: &[usize],
+    state: &Workspace,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
-    let index = tabs.iter().position(|&tab| tab == menu.tab);
+    let session = &state.sessions[&menu.tab];
+    let can_close = |action| state.tabs_to_close(menu.tab, action).next().is_some();
     let actions = [
+        (Icon::Restore, "Duplicate", TabAction::Duplicate, true),
+        (Icon::Edit, "Rename…", TabAction::Rename, true),
         (
-            Icon::Restore,
-            "Duplicate",
-            TabAction::Duplicate,
-            index.is_some(),
+            Icon::Pin,
+            if session.pinned {
+                "Unpin tab"
+            } else {
+                "Pin tab"
+            },
+            TabAction::TogglePin,
+            true,
         ),
-        (Icon::Close, "Close", TabAction::Close, index.is_some()),
+        (Icon::Close, "Close", TabAction::Close, true),
         (
             Icon::CloseOthers,
             "Close other tabs",
             TabAction::CloseOthers,
-            tabs.len() > 1,
+            can_close(TabAction::CloseOthers),
         ),
         (
             Icon::CloseRight,
             "Close tabs to the right",
             TabAction::CloseRight,
-            index.is_some_and(|index| index + 1 < tabs.len()),
+            can_close(TabAction::CloseRight),
         ),
         (
             Icon::CloseLeft,
             "Close tabs to the left",
             TabAction::CloseLeft,
-            index.is_some_and(|index| index > 0),
+            can_close(TabAction::CloseLeft),
         ),
     ];
     context_menu(
@@ -236,11 +243,13 @@ pub(super) fn context_menu(
     .into()
 }
 
-pub(super) fn click_position() -> Element<'static, Message> {
-    Element::new(ClickPosition)
+pub(super) fn click_position(confirming_close: bool) -> Element<'static, Message> {
+    Element::new(ClickPosition { confirming_close })
 }
 
-struct ClickPosition;
+struct ClickPosition {
+    confirming_close: bool,
+}
 
 impl Widget<Message, Theme, Renderer> for ClickPosition {
     fn size(&self) -> Size<Length> {
@@ -267,6 +276,17 @@ impl Widget<Message, Theme, Renderer> for ClickPosition {
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
+        // An editor behind the close confirmation may still have keyboard focus.
+        // Escape is handled by the window subscription even for captured key presses.
+        if self.confirming_close
+            && matches!(
+                event,
+                Event::Keyboard(keyboard::Event::KeyPressed { .. }) | Event::InputMethod(_)
+            )
+        {
+            shell.capture_event();
+            return;
+        }
         // Record window coordinates before the sidebar scrollable translates its cursor.
         if matches!(
             event,

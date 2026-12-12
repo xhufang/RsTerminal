@@ -50,6 +50,7 @@ pub(crate) struct DeleteDraft {
     pub target: TreeTarget,
     pub name: String,
     pub connections: usize,
+    pub warnings: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -108,6 +109,8 @@ impl Workspace {
             && self.directory_draft.is_none()
             && self.file_menu.is_none()
             && self.tab_menu.is_none()
+            && self.tab_rename.is_none()
+            && self.close_prompt.is_none()
             && self.file_task.is_none()
             && self.remote_editor.is_none()
             && self.management.is_none()
@@ -187,10 +190,12 @@ impl Workspace {
         };
         let removal = self.removal(index);
         let connections = removal.profiles.iter().filter(|&&removed| removed).count();
+        let closing = self.removed_tabs(&removal);
         self.management = Some(Management::Delete(DeleteDraft {
             target,
             name,
             connections,
+            warnings: self.tab_warnings(&closing),
             error: None,
         }));
     }
@@ -323,6 +328,18 @@ impl Workspace {
         }
     }
 
+    fn removed_tabs(&self, removal: &Removal) -> Vec<usize> {
+        self.tabs
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.sessions[id]
+                    .ssh_profile()
+                    .is_some_and(|profile| removal.profiles[profile])
+            })
+            .collect()
+    }
+
     fn delete_entry(&mut self, target: TreeTarget) -> Result<(), String> {
         let index = self
             .tree_index(target)
@@ -355,17 +372,7 @@ impl Workspace {
             .collect();
 
         self.write_config(config)?;
-        let closing: Vec<_> = self
-            .tabs
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.sessions[id]
-                    .ssh_profile()
-                    .is_some_and(|profile| removal.profiles[profile])
-            })
-            .collect();
-        self.close_tabs(closing);
+        self.close_tabs(self.removed_tabs(&removal));
 
         retain_unmarked(&mut self.groups, &removal.groups);
         self.selected_group = self

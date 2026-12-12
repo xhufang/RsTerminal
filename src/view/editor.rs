@@ -548,9 +548,12 @@ pub(super) fn delete_dialog<'a>(
         );
     } else {
         form = form.push(
-            interface_text("This removes the saved connection and closes its open tab.")
+            interface_text("This removes the saved connection and closes all its tabs.")
                 .color(colors.secondary),
         );
+    }
+    for warning in &draft.warnings {
+        form = form.push(interface_text(warning).color(colors.error));
     }
     if let Some(error) = &draft.error {
         form = form.push(interface_text(error).color(colors.error));

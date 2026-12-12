@@ -88,6 +88,7 @@ pub(crate) enum Icon {
     Crosshair,
     CollapseSidebar,
     ExpandSidebar,
+    Pin,
     #[cfg(windows)]
     Update,
 }
@@ -211,6 +212,10 @@ const GLYPHS: &[(u8, &str)] = &[
     ),
     (16, "<path d='M3 2v12M11 4l-4 4 4 4'/>"),
     (16, "<path d='M3 2v12M7 4l4 4-4 4'/>"),
+    (
+        16,
+        "<path d='m9 1 6 6m-7-5-3 5-3 1 6 6 1-3 5-3M5 11l-4 4'/>",
+    ),
     #[cfg(windows)]
     (
         16,
@@ -219,7 +224,7 @@ const GLYPHS: &[(u8, &str)] = &[
 ];
 
 impl Icon {
-    pub fn draw(self, color: Color) -> Svg<'static> {
+    pub fn draw<'a>(self, color: Color) -> Svg<'a> {
         static HANDLES: OnceLock<Vec<svg::Handle>> = OnceLock::new();
         let handles = HANDLES.get_or_init(|| {
             GLYPHS.iter().map(|(size, path)| {

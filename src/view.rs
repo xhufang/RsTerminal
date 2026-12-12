@@ -6,6 +6,7 @@ mod files;
 mod remote_editor;
 mod resize;
 mod search_bar;
+mod tabs;
 mod terminal_completion;
 mod terminal_continuation;
 mod terminal_scrollbar;
@@ -30,7 +31,7 @@ use crate::storage::Connection;
 use crate::style::*;
 use crate::terminal::{CELL_HEIGHT, HistorySource, RowNumber, Screen, ScreenRow, Size};
 use crate::{
-    COMMAND_HISTORY_CONNECTION_TREE, CONNECTION_TREE, Message, TAB_STRIP, TERMINAL_SEARCH,
+    COMMAND_HISTORY_CONNECTION_TREE, CONNECTION_TREE, Message, TERMINAL_SEARCH,
     TERMINAL_SEARCH_POSITION,
 };
 use resize::{ResizeEdge, ResizeTarget};
@@ -47,7 +48,7 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     let colors = state.appearance.colors();
     let connections = ConnectionTree::new(state, ConnectionTreeView::Sidebar);
     let session = state.active.map(|id| (id, &state.sessions[&id]));
-    let mut workspace = column![tab_bar(state)]
+    let mut workspace = column![tabs::tab_bar(state)]
         .width(Length::Fill)
         .height(Length::Fill);
     if let Some(error) = state
@@ -142,7 +143,10 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
         layers = layers.push(tree_menu::menu(menu, colors));
     }
     if let Some(menu) = state.tab_menu {
-        layers = layers.push(tree_menu::tab_menu(menu, &state.tabs, colors));
+        layers = layers.push(tree_menu::tab_menu(menu, state, colors));
+    }
+    if let Some(draft) = &state.tab_rename {
+        layers = layers.push(tabs::rename_dialog(draft, state, colors));
     }
     if let Some(menu) = state.terminal_menu {
         layers = layers.push(tree_menu::terminal_menu(menu, colors));
@@ -170,7 +174,9 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     if let Some(file) = &state.remote_editor {
         let connected = state.remote_editor_connected();
         layers = layers.push(remote_editor::dialog(file, connected, colors));
-        if let Some(confirmation) = file.confirmation {
+        if let Some(confirmation) = file.confirmation
+            && state.close_prompt.is_none()
+        {
             layers = layers.push(remote_editor::confirmation(confirmation, connected, colors));
         }
     }
@@ -204,7 +210,12 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     if let Some(prompt) = state.trust.front() {
         layers = layers.push(editor::host_verification(prompt, colors));
     }
-    layers.push(tree_menu::click_position()).into()
+    if let Some(prompt) = &state.close_prompt {
+        layers = layers.push(tabs::close_dialog(prompt, state, colors));
+    }
+    layers
+        .push(tree_menu::click_position(state.close_prompt.is_some()))
+        .into()
 }
 
 fn sidebar<'a>(state: &'a Workspace, connections: &ConnectionTree<'a>) -> Element<'a, Message> {
@@ -764,78 +775,6 @@ fn connection_contents<'a>(
         .push(space().width(10))
         .align_y(Alignment::Center)
         .height(36)
-}
-
-fn tab_bar(state: &Workspace) -> Element<'_, Message> {
-    let colors = state.appearance.colors();
-    let mut tabs = row![].align_y(Alignment::Center);
-    for &id in &state.tabs {
-        let active = state.active == Some(id);
-        let name = match state.sessions[&id].target {
-            SessionTarget::Ssh(profile) => state.profiles[profile].connection.name.as_str(),
-            #[cfg(windows)]
-            SessionTarget::Local(shell) => shell.name(),
-        };
-        let select =
-            button(container(clipped_text(interface_text(name).color(colors.ink))).center_y(32))
-                .width(Length::Fill)
-                .height(32)
-                .padding(Padding::default().left(10))
-                .style(quiet)
-                .on_press(Message::SelectSession(id));
-        let close = control(
-            Icon::Close,
-            colors.tool,
-            20,
-            20,
-            Message::CloseTab(id),
-            "Close tab",
-            quiet,
-        );
-        let background = if active {
-            colors.terminal
-        } else {
-            colors.tab_bar
-        };
-        let stripe = container(space().height(2))
-            .width(Length::Fill)
-            .style(move |_| surface(if active { colors.focus } else { colors.tab_bar }));
-        let tab = container(column![
-            stripe,
-            row![select, close]
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-            horizontal_rule(if active { background } else { colors.rule }),
-        ])
-        .width(TAB_WIDTH - 1.0)
-        .style(move |_| surface(background));
-        tabs = tabs
-            .push(mouse_area(tab).on_right_press(Message::OpenTabMenu(id)))
-            .push(vertical_rule(colors.rule, 35));
-    }
-    let add = control(
-        Icon::Plus,
-        colors.tool,
-        32,
-        34,
-        Message::OpenEditor(None),
-        "New connection tab",
-        quiet,
-    );
-    if state.storage_error.is_none() {
-        tabs = tabs.push(add);
-    }
-    let rail = column![space().height(34), horizontal_rule(colors.rule)].width(Length::Fill);
-    let tabs = scrollable(tabs)
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new().width(3).scroller_width(3),
-        ))
-        .id(TAB_STRIP)
-        .width(Length::Fill)
-        .height(35);
-    container(stack![rail, tabs])
-        .style(move |_| surface(colors.tab_bar))
-        .into()
 }
 
 fn terminal<'a>(

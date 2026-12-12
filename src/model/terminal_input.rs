@@ -736,6 +736,8 @@ impl Workspace {
             && self.management.is_none()
             && self.tree_menu.is_none()
             && self.tab_menu.is_none()
+            && self.tab_rename.is_none()
+            && self.close_prompt.is_none()
             && self.file_menu.is_none()
             && self.directory_draft.is_none()
             && self.file_task.is_none()

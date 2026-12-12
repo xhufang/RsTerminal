@@ -1,12 +1,15 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 #[cfg(windows)]
 use std::path::PathBuf;
 
+use alacritty_terminal::grid::Scroll;
 use iced::widget::operation;
-use iced::{Rectangle, Task};
+use iced::{Rectangle, Task, clipboard};
 
-use super::{SessionTarget, Workspace};
-use crate::terminal::{CommandHistoryStore, HistorySource, SavedCommand};
+use super::{Session, SessionTarget, Workspace};
+use crate::storage::HistoryOrder;
+use crate::terminal::{CommandHistoryStore, HistorySource, Input, SavedCommand};
 #[cfg(windows)]
 use crate::terminal::{HistoryRelocationProgress, HistoryRelocationUpdate};
 use crate::{
@@ -24,6 +27,9 @@ pub(crate) enum CommandHistoryAction {
     ToggleLocalGroup,
     SearchConnections(String),
     Search(String),
+    Sort(HistoryOrder),
+    Copy(String),
+    Insert(String),
     Toggle {
         source: HistorySource,
         key: String,
@@ -97,6 +103,7 @@ pub(crate) struct CommandHistoryDialog {
     pub local_group_expanded: bool,
     pub connection_query: String,
     pub entries: Vec<SavedCommand>,
+    pub order: HistoryOrder,
     pub search: String,
     pub error: Option<String>,
     pub selected: Option<HistorySource>,
@@ -121,6 +128,16 @@ impl CommandHistoryDialog {
         self.marked.values().map(HashSet::len).sum()
     }
 
+    fn sort(&mut self) {
+        self.entries.sort_by_key(|entry| {
+            let count = match self.order {
+                HistoryOrder::Frequent => entry.use_count,
+                HistoryOrder::Recent => 0,
+            };
+            Reverse((count, entry.recorded_at))
+        });
+    }
+
     fn select(&mut self, source: HistorySource, history: &CommandHistoryStore) {
         let Some(connection) = self
             .connections
@@ -143,6 +160,9 @@ impl CommandHistoryDialog {
                 self.error = Some(error);
                 Vec::new()
             });
+        if self.order == HistoryOrder::Recent {
+            self.sort();
+        }
     }
 
     fn toggle(&mut self, source: HistorySource, key: String) {
@@ -152,6 +172,12 @@ impl CommandHistoryDialog {
                 marked.insert(key);
             }
         }
+    }
+}
+
+impl Session {
+    pub fn can_insert_history(&self) -> bool {
+        self.is_connected() && self.continuation.is_none() && self.remaining_paste_lines() == 0
     }
 }
 
@@ -224,6 +250,48 @@ impl Workspace {
             CommandHistoryAction::Search(search) => {
                 dialog.search = search;
                 return scroll_to_start(COMMAND_HISTORY_LIST);
+            }
+            CommandHistoryAction::Sort(order) => {
+                dialog.order = order;
+                dialog.sort();
+                if let Err(error) = order.save() {
+                    dialog.error = Some(error);
+                }
+                return scroll_to_start(COMMAND_HISTORY_LIST);
+            }
+            CommandHistoryAction::Copy(key) => {
+                if let Some(entry) = dialog.entries.iter().find(|entry| entry.key == key) {
+                    return clipboard::write(entry.command.to_string());
+                }
+            }
+            CommandHistoryAction::Insert(key) => {
+                if dialog.marked_count() != 0 || !self.trust.is_empty() {
+                    return Task::none();
+                }
+                let Some(entry) = dialog.entries.iter().find(|entry| entry.key == key) else {
+                    return Task::none();
+                };
+                let Some(session) = self
+                    .active
+                    .and_then(|id| self.sessions.get_mut(&id))
+                    .filter(|session| session.can_insert_history())
+                else {
+                    dialog.error = Some("No active terminal is ready for input.".into());
+                    return Task::none();
+                };
+                match session.send_terminal(Input::InsertHistory(&entry.command)) {
+                    Ok(true) => {
+                        session.input_error = None;
+                        session.search = None;
+                        if let Some(screen) = &session.screen {
+                            screen.scroll(Scroll::Bottom);
+                        }
+                        self.command_history_dialog = None;
+                        return self.focus_terminal();
+                    }
+                    Ok(false) => dialog.error = Some("The terminal is not ready.".into()),
+                    Err(error) => dialog.error = Some(error.into()),
+                }
             }
             CommandHistoryAction::Toggle { source, key } => dialog.toggle(source, key),
             #[cfg(windows)]
@@ -361,6 +429,7 @@ impl Workspace {
             local_group_expanded: self.local_group_expanded || self.profiles.is_empty(),
             connection_query: String::new(),
             entries: Vec::new(),
+            order: HistoryOrder::load(),
             search: String::new(),
             error: None,
             selected: None,
