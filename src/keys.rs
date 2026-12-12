@@ -135,7 +135,14 @@ impl Workspace {
                 _ => Task::none(),
             };
         }
-        if self.file_menu.is_some() || self.file_task.is_some() {
+        if let Some(menu) = self.pane_chooser {
+            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
+                Task::done(Message::Pane(menu.group, crate::model::PaneAction::Cancel))
+            } else {
+                Task::none()
+            };
+        }
+        if self.file_menu.is_some() || self.file_modal() {
             return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
                 if self.file_menu.is_some() {
                     Task::done(Message::CloseFileMenu)

@@ -28,7 +28,7 @@ pub(super) struct TerminalSurface {
     pub session: usize,
     pub tab: Option<Uuid>,
     pub revision: u64,
-    pub rows: Vec<ScreenRow>,
+    pub rows: Arc<[ScreenRow]>,
     pub columns: usize,
     pub shift: bool,
     pub terminal: Option<Arc<Terminal>>,
@@ -270,7 +270,16 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
             },
             wrapping: text::Wrapping::None,
         };
-        if pointer.content.as_ref() != Some(&self.content)
+        let unchanged = match (&pointer.content, &self.content) {
+            (Some(ScreenContent::Rich(old)), ScreenContent::Rich(new)) => {
+                Arc::ptr_eq(old, new) || old == new
+            }
+            (Some(ScreenContent::Plain(old)), ScreenContent::Plain(new)) => {
+                Arc::ptr_eq(old, new) || old == new
+            }
+            _ => false,
+        };
+        if !unchanged
             || matches!(
                 pointer.paragraph.compare(format.with_content(())),
                 text::Difference::Shape
@@ -354,7 +363,7 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                         moved: false,
                     });
                     shell.publish(if extend {
-                        Message::FocusTerminal
+                        Message::FocusTerminal(self.session)
                     } else {
                         self.select(point, false)
                     });

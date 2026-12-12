@@ -45,7 +45,7 @@ pub(super) fn dialog<'a>(
                 state
                     .active
                     .filter(|id| state.sessions[id].can_insert_history())
-                    .map(|id| state.tab_name(id)),
+                    .map(|id| state.session_name(id)),
                 size,
                 colors,
             )

@@ -95,7 +95,7 @@ pub(crate) enum TerminalMenuAction {
 
 #[derive(Clone, Copy)]
 pub(crate) struct TerminalMenu {
-    session: usize,
+    pub session: usize,
     tab: Option<Uuid>,
     pub position: Point,
     pub can_copy: bool,
@@ -740,7 +740,8 @@ impl Workspace {
             && self.close_prompt.is_none()
             && self.file_menu.is_none()
             && self.directory_draft.is_none()
-            && self.file_task.is_none()
+            && !self.file_modal()
+            && self.pane_chooser.is_none()
             && self.remote_editor.is_none()
     }
 

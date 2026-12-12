@@ -18,6 +18,7 @@ pub(super) fn editor(
     session: usize,
     tab: uuid::Uuid,
     content: &EditorContent,
+    active: bool,
     foreground: Color,
     background: Color,
     selection: Color,
@@ -30,7 +31,11 @@ pub(super) fn editor(
         action,
     };
     let editor = text_editor(content)
-        .id(TERMINAL_FOCUS)
+        .id(if active {
+            TERMINAL_FOCUS.to_owned()
+        } else {
+            format!("draft-{session}")
+        })
         .min_height(CELL_HEIGHT * content.line_count().clamp(1, 2) as f32)
         .font(TERMINAL_FONT)
         .size(TERMINAL_FONT_SIZE)

@@ -176,7 +176,7 @@ impl Terminal {
     }
 
     pub fn reveal_search_match(&self, revision: u64, item: SearchMatch) -> bool {
-        let mut terminal = self.emulator.lock().unwrap();
+        let mut terminal = self.mutate();
         let Some(bounds) = terminal.search_bounds() else {
             return false;
         };

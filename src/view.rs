@@ -3,6 +3,7 @@ mod command_history;
 mod connection_rail;
 mod editor;
 mod files;
+mod panes;
 mod remote_editor;
 mod resize;
 mod search_bar;
@@ -23,9 +24,8 @@ use iced::{Alignment, Color, Element, Length, Padding, Theme, border, mouse};
 
 use crate::icons::Icon;
 use crate::model::{
-    CommandHistoryAction, CommandHistoryDialog, ConnectionFilter, Management, Session,
-    SessionStatus, SessionTarget, TerminalCompletion, TerminalContinuationAction, TerminalSearch,
-    TreeTarget, Workspace,
+    CommandHistoryAction, CommandHistoryDialog, ConnectionFilter, Management, SessionStatus,
+    SessionTarget, TerminalContinuationAction, TerminalSearch, TreeTarget, Workspace,
 };
 use crate::storage::Connection;
 use crate::style::*;
@@ -34,6 +34,7 @@ use crate::{
     COMMAND_HISTORY_CONNECTION_TREE, CONNECTION_TREE, Message, TERMINAL_SEARCH,
     TERMINAL_SEARCH_POSITION,
 };
+pub(crate) use files::restore_file_scroll;
 use resize::{ResizeEdge, ResizeTarget};
 use search_bar::SearchBar;
 pub(crate) use terminal_completion::reveal_terminal_completion;
@@ -42,15 +43,20 @@ use terminal_selection::TerminalSurface;
 
 const TREE_ICON_SIZE: u32 = 16;
 const SIDEBAR_RAIL_WIDTH: f32 = 40.0;
-pub(crate) const TAB_WIDTH: f32 = 180.0;
+pub(crate) fn tab_width(state: &Workspace, width: f32) -> f32 {
+    let badge = if state.tab_groups.len() > 1 {
+        24.0
+    } else {
+        0.0
+    };
+    (width - badge - panes::GROUP_BUTTON_WIDTH).clamp(96.0, 180.0)
+}
 
 pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     let colors = state.appearance.colors();
     let connections = ConnectionTree::new(state, ConnectionTreeView::Sidebar);
     let session = state.active.map(|id| (id, &state.sessions[&id]));
-    let mut workspace = column![tabs::tab_bar(state)]
-        .width(Length::Fill)
-        .height(Length::Fill);
+    let mut workspace = column![].width(Length::Fill).height(Length::Fill);
     if let Some(error) = state
         .storage_error
         .as_ref()
@@ -59,19 +65,7 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     {
         workspace = workspace.push(container(text(error).size(13).color(colors.error)).padding(12));
     }
-    if let Some((id, session)) = session {
-        workspace = workspace.push(terminal(
-            id,
-            session,
-            state.terminal_focused,
-            state.keyboard_modifiers.shift(),
-            state.appearance,
-            state
-                .terminal_completion
-                .as_ref()
-                .filter(|completion| completion.session == id && !completion.dismissed),
-        ));
-    }
+    workspace = workspace.push(panes::grid(state));
     let divider = if state.sidebar_expanded {
         Element::new(ResizeEdge {
             target: ResizeTarget::Sidebar(state.sidebar_width()),
@@ -88,8 +82,15 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             .clip(true)
     ]
     .height(Length::Fill);
-    if session.is_none_or(|(_, session)| session.ssh_profile().is_some()) {
+    if state.visible_sessions().next().is_none()
+        || state
+            .visible_sessions()
+            .any(|id| state.sessions[&id].ssh_profile().is_some())
+    {
         body = body.push(files::panel(state));
+    }
+    if let Some(task) = state.file_task.as_ref().filter(|task| task.minimized) {
+        body = body.push(editor::transfer_status(task, colors));
     }
     let body = sensor(body).on_resize(|size| Message::WorkspaceResized {
         width: size.width,
@@ -148,6 +149,9 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     if let Some(draft) = &state.tab_rename {
         layers = layers.push(tabs::rename_dialog(draft, state, colors));
     }
+    if let Some(menu) = state.pane_chooser {
+        layers = layers.push(panes::chooser(state, menu));
+    }
     if let Some(menu) = state.terminal_menu {
         layers = layers.push(tree_menu::terminal_menu(menu, colors));
     }
@@ -155,6 +159,7 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
         layers = layers.push(files::context_menu(
             menu,
             session.map(|(_, session)| session),
+            state.file_task.is_some(),
             colors,
         ));
     }
@@ -181,6 +186,7 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
         }
     }
     if let Some(task) = &state.file_task
+        && !task.minimized
         && !task.choosing_destination()
     {
         layers = layers.push(editor::file_task_dialog(
@@ -777,14 +783,17 @@ fn connection_contents<'a>(
         .height(36)
 }
 
-fn terminal<'a>(
-    id: usize,
-    session: &'a Session,
-    focused: bool,
-    shift: bool,
-    appearance: Appearance,
-    completion: Option<&'a TerminalCompletion>,
-) -> Element<'a, Message> {
+fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
+    let active = state.active == Some(id);
+    let focused = active && state.terminal_focused;
+    let compact = width < 430.0;
+    let shift = state.keyboard_modifiers.shift();
+    let session = &state.sessions[&id];
+    let completion = state
+        .terminal_completion
+        .as_ref()
+        .filter(|menu| active && menu.session == id && !menu.dismissed);
+    let appearance = state.appearance;
     let colors = appearance.colors();
     let mut layout = Column::new().width(Length::Fill).height(Length::Fill);
     match &session.status {
@@ -931,18 +940,25 @@ fn terminal<'a>(
     if screen.searchable
         && let Some(search) = search
     {
-        layout = layout.push(terminal_search_bar(
-            id,
-            search,
-            session.search_case_sensitive,
-            colors,
-        ));
+        let height = if compact { 68 } else { 40 };
+        if active {
+            let bar =
+                terminal_search_bar(id, search, session.search_case_sensitive, compact, colors);
+            layout = layout.push(container(bar).height(height));
+        } else {
+            let title = format!("Find: {}  ·  {}", search.input.query, search.match_count());
+            let bar = container(clipped_text(interface_text(title).color(colors.secondary)))
+                .padding([0, 8])
+                .center_y(height)
+                .style(move |_| surface(colors.title_bar));
+            layout = layout.push(mouse_area(bar).on_press(Message::ResumeTerminalSearch(id)));
+        }
     }
     let feedback_at_bottom = screen
         .continuation_position
         .or(screen.cursor)
         .is_some_and(|(row, _)| row < 2);
-    let gutter = terminal_gutter(id, &screen.rows, colors);
+    let gutter = terminal_gutter(id, &screen.rows, screen.gutter_digits, colors);
     let background = screen.background;
     let content = Element::new(TerminalSurface {
         session: id,
@@ -970,6 +986,7 @@ fn terminal<'a>(
                 id,
                 tab,
                 &draft.content,
+                active,
                 screen.foreground,
                 background,
                 colors.selected,
@@ -997,7 +1014,10 @@ fn terminal<'a>(
         .clip(true)
         .style(move |_| surface(background));
     let resized = move |size| Message::ResizeTerminal(id, Size::from_pixels(size));
-    let grid = sensor(grid).key(id).on_show(resized).on_resize(resized);
+    let grid = sensor(grid)
+        .key((id, session.terminal_id()))
+        .on_show(resized)
+        .on_resize(resized);
     let tab = session.terminal_id();
     let position = screen.scroll_position;
     let scrollbar = Element::new(VerticalScrollbar {
@@ -1010,7 +1030,7 @@ fn terminal<'a>(
                 fraction,
             })
         },
-        focus: Message::FocusTerminal,
+        focus: Message::FocusTerminal(id),
         colors,
     });
     let terminal = mouse_area(
@@ -1022,7 +1042,7 @@ fn terminal<'a>(
         .height(Length::Fill)
         .style(move |_| surface(colors.terminal)),
     )
-    .on_press(Message::FocusTerminal)
+    .on_press(Message::FocusTerminal(id))
     .on_scroll(move |delta| {
         let lines = match delta {
             mouse::ScrollDelta::Lines { y, .. } => y * 3.0,
@@ -1053,6 +1073,7 @@ fn terminal_search_bar<'a>(
     id: usize,
     search: &'a TerminalSearch,
     case_sensitive: bool,
+    compact: bool,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
     SearchBar {
@@ -1065,12 +1086,15 @@ fn terminal_search_bar<'a>(
         searching: search.searching(),
         failed: search.failed,
     }
-    .view(colors, move |action| Message::TerminalSearch(id, action))
+    .sized_view(compact, colors, move |action| {
+        Message::TerminalSearch(id, action)
+    })
 }
 
 fn terminal_gutter(
     session: usize,
     rows: &[ScreenRow],
+    digits: u32,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
     let mut numbers = String::new();
@@ -1118,7 +1142,7 @@ fn terminal_gutter(
             .size(11)
             .line_height(iced::Pixels(CELL_HEIGHT))
             .color(colors.terminal_muted)
-            .width(52)
+            .width(digits as f32 * 6.6 + 2.0)
             .align_x(Alignment::End)
             .wrapping(text::Wrapping::None),
         toggles,

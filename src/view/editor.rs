@@ -268,7 +268,7 @@ fn transfer_dialog<'a>(
     };
     let percentage_label = percent.map_or_else(|| "—".into(), |value| format!("{}%", value as u32));
     let mut form = column![
-        interface_text(task.target.label()).color(colors.secondary),
+        interface_text(format!("{} · {}", task.host, task.target.label())).color(colors.secondary),
         column![
             transfer_progress_row("Total size", total_label, colors),
             transfer_progress_row(transferred, transfer_size_label(progress.bytes), colors),
@@ -307,16 +307,22 @@ fn transfer_dialog<'a>(
                 .on_press(Message::CloseFileTask),
         ]
     } else if task.running() {
-        dialog_actions(
-            if cancelling {
+        row![
+            space().width(Length::Fill),
+            button(interface_text(if cancelling {
                 "Canceling…"
             } else {
-                "Working…"
-            },
-            None,
-            cancel.clone(),
-            accent,
-        )
+                "Cancel"
+            }))
+            .padding([7, 10])
+            .style(quiet)
+            .on_press_maybe(cancel.clone()),
+            button(interface_text("Run in background"))
+                .padding([7, 10])
+                .style(accent)
+                .on_press(Message::MinimizeTransfer(true)),
+        ]
+        .spacing(8)
     } else {
         #[cfg(windows)]
         let retry = can_run.then_some(Message::ChooseUploadSources);
@@ -325,6 +331,53 @@ fn transfer_dialog<'a>(
         dialog_actions("Choose files again…", retry, cancel.clone(), accent)
     };
     dialog(title, form.push(actions), 460, cancel, colors)
+}
+
+pub(super) fn transfer_status(
+    task: &FileTask,
+    colors: &'static Colors,
+) -> Element<'static, Message> {
+    let status = if let Some(error) = &task.error {
+        error.to_owned()
+    } else if task.transfer_complete.is_some() {
+        "Complete".to_owned()
+    } else if task.cancelling() {
+        "Canceling…".to_owned()
+    } else {
+        let progress = task.transfer_progress;
+        match progress.total {
+            TransferTotal::Known(n) if n > 0 => {
+                format!("{:.0}%", 100.0 * progress.bytes as f64 / n as f64)
+            }
+            _ => transfer_size_label(progress.bytes),
+        }
+    };
+    let title = format!("{} · {} · {}", task.host, task.target.label(), status);
+    let color = if task.error.is_some() {
+        colors.error
+    } else {
+        colors.ink
+    };
+    let icon = if task.command == FileCommand::Upload {
+        Icon::Upload
+    } else {
+        Icon::Download
+    };
+    button(
+        row![
+            icon.draw(color),
+            super::clipped_text(interface_text(title).color(color)),
+            interface_text("Details").color(colors.accent),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(28)
+    .padding([4, 12])
+    .style(quiet)
+    .on_press(Message::MinimizeTransfer(false))
+    .into()
 }
 
 fn transfer_progress_row(

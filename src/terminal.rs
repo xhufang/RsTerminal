@@ -70,12 +70,14 @@ pub(crate) struct ScrollPosition {
     pub page: usize,
 }
 
+#[derive(Clone)]
 pub(crate) struct Screen {
     pub content: ScreenContent,
     pub foreground: Color,
     pub background: Color,
     pub cursor_color: Color,
-    pub rows: Vec<ScreenRow>,
+    pub rows: Arc<[ScreenRow]>,
+    pub gutter_digits: u32,
     pub cursor: Option<(usize, usize)>,
     pub completion_position: Option<(usize, usize)>,
     pub continuation_position: Option<(usize, usize)>,
@@ -93,7 +95,8 @@ impl Screen {
             foreground: colors.terminal_foreground,
             background: colors.terminal,
             cursor_color: colors.terminal_cursor,
-            rows: Vec::new(),
+            rows: Arc::default(),
+            gutter_digits: 2,
             cursor: None,
             completion_position: None,
             continuation_position: None,
@@ -195,6 +198,7 @@ impl EventListener for Replies {
 }
 
 struct Emulator {
+    cached_screen: Option<(Appearance, Screen)>,
     grid: Term<Replies>,
     parser: Processor,
     sequence_parser: Parser,
@@ -264,6 +268,7 @@ impl Terminal {
         };
         Self {
             emulator: Mutex::new(Emulator {
+                cached_screen: None,
                 grid: Term::new(config, &size, replies.clone()),
                 parser: Processor::new(),
                 sequence_parser: Parser::new(),
@@ -291,7 +296,7 @@ impl Terminal {
     }
 
     pub fn advance(&self, bytes: &[u8]) -> Vec<u8> {
-        let mut terminal = self.emulator.lock().unwrap();
+        let mut terminal = self.mutate();
         for chunk in bytes.chunks(OUTPUT_CHUNK_BYTES) {
             terminal.advance(chunk);
         }
@@ -300,6 +305,14 @@ impl Terminal {
         }
         terminal.observe_prompt();
         std::mem::take(&mut *terminal.replies.0.lock().unwrap())
+    }
+
+    // A snapshot belongs to the same lock as its grid. An output event in
+    // one pane therefore only invalidates the painter for that pane.
+    fn mutate(&self) -> std::sync::MutexGuard<'_, Emulator> {
+        let mut terminal = self.emulator.lock().unwrap();
+        terminal.cached_screen = None;
+        terminal
     }
 
     pub fn sync_deadline(&self) -> Option<Instant> {
@@ -312,7 +325,7 @@ impl Terminal {
     }
 
     pub fn finish_sync(&self) -> Vec<u8> {
-        let mut terminal = self.emulator.lock().unwrap();
+        let mut terminal = self.mutate();
         terminal.parse(Processor::stop_sync);
         terminal.output_revision = terminal.output_revision.wrapping_add(1);
         terminal.observe_prompt();
@@ -320,7 +333,7 @@ impl Terminal {
     }
 
     pub fn resize(&self, size: Size) {
-        let mut terminal = self.emulator.lock().unwrap();
+        let mut terminal = self.mutate();
         let Emulator {
             grid,
             history,
@@ -355,7 +368,7 @@ impl Terminal {
     }
 
     pub fn scroll(&self, scroll: Scroll) {
-        let mut terminal = self.emulator.lock().unwrap();
+        let mut terminal = self.mutate();
         if !terminal.grid.mode().contains(TermMode::ALT_SCREEN) {
             let Emulator { grid, history, .. } = &mut *terminal;
             history.scroll(grid.grid(), scroll);
@@ -363,7 +376,7 @@ impl Terminal {
     }
 
     pub fn seek_scroll(&self, fraction: f32) {
-        let mut terminal = self.emulator.lock().unwrap();
+        let mut terminal = self.mutate();
         if !terminal.grid.mode().contains(TermMode::ALT_SCREEN) {
             let Emulator { grid, history, .. } = &mut *terminal;
             history.seek_scroll(grid.grid(), fraction);
@@ -371,13 +384,13 @@ impl Terminal {
     }
 
     pub fn toggle_output(&self, line: i64) {
-        let mut terminal = self.emulator.lock().unwrap();
+        let mut terminal = self.mutate();
         terminal.history.toggle(line);
         terminal.selection.reset();
     }
 
     pub fn select(&self, revision: u64, point: SelectionPoint, extend: bool) {
-        let mut terminal = self.emulator.lock().unwrap();
+        let mut terminal = self.mutate();
         if revision != terminal.selection.revision {
             return;
         }
@@ -416,7 +429,7 @@ impl Terminal {
     }
 
     pub fn select_mouse(&self, revision: u64, target: MouseSelection) -> bool {
-        let mut terminal = self.emulator.lock().unwrap();
+        let mut terminal = self.mutate();
         let Emulator {
             grid,
             history,
@@ -432,7 +445,7 @@ impl Terminal {
     }
 
     pub fn clear_selection(&self) -> bool {
-        let mut terminal = self.emulator.lock().unwrap();
+        let mut terminal = self.mutate();
         let history =
             (!terminal.grid.mode().contains(TermMode::ALT_SCREEN)).then_some(&terminal.history);
         if terminal.editable_selection().is_none()
@@ -586,7 +599,53 @@ impl Terminal {
         continuation: Option<&ContinuationOrigin>,
         completion: Option<&Suggestion>,
     ) -> Screen {
-        let terminal = self.emulator.lock().unwrap();
+        let mut terminal = self.emulator.lock().unwrap();
+        let mut screen = if let Some(search) = search {
+            Self::paint_screen(&terminal, appearance, Some(search))
+        } else if let Some((theme, screen)) = &terminal.cached_screen
+            && *theme == appearance
+        {
+            screen.clone()
+        } else {
+            let screen = Self::paint_screen(&terminal, appearance, None);
+            terminal.cached_screen = Some((appearance, screen.clone()));
+            screen
+        };
+        if let Some(suggestion) = completion
+            && !self.paste_waiting.load(Ordering::Acquire)
+            && terminal.suggestion_is_current(suggestion)
+        {
+            screen.completion_position = screen.cursor;
+        }
+        if let Some(origin) = continuation
+            && screen.searchable
+            && !screen
+                .scroll_position
+                .is_some_and(|position| position.offset < position.max_offset)
+        {
+            let start = if origin.prompt_revision == terminal.prompt_revision
+                && let Some(input) = terminal.live_command_input()
+            {
+                input.start
+            } else {
+                origin.start
+            };
+            let row = screen
+                .rows
+                .iter()
+                .position(|row| row.line == start.line)
+                .or_else(|| screen.cursor.map(|(row, _)| row))
+                .unwrap_or_else(|| screen.rows.len().saturating_sub(1));
+            screen.continuation_position = Some((row, start.column));
+        }
+        screen
+    }
+
+    fn paint_screen(
+        terminal: &Emulator,
+        appearance: Appearance,
+        search: Option<(&SearchResult, Option<usize>)>,
+    ) -> Screen {
         let content = terminal.grid.renderable_content();
         let grid = terminal.grid.grid();
         let alternate = content.mode.contains(TermMode::ALT_SCREEN);
@@ -601,12 +660,13 @@ impl Terminal {
         let rows = Rows::new(grid, (!alternate).then_some(&terminal.history));
         let selection = terminal.selection.cells(&rows);
         let palette = Palette::new(content.colors, appearance);
-        let mut painter = Painter::new(&palette, grid.columns(), grid.screen_lines());
+        let page = grid.screen_lines();
+        let mut painter = Painter::new(&palette, grid.columns(), page);
+        let mut rendered_rows = Vec::with_capacity(page);
         let mut screen = Screen {
             foreground: palette.foreground,
             background: palette.background,
             cursor_color: palette.cursor,
-            rows: Vec::with_capacity(grid.screen_lines()),
             columns: grid.columns(),
             selection_revision: terminal.selection.revision,
             searchable: !alternate,
@@ -624,6 +684,11 @@ impl Terminal {
             terminal.history.screen_numbers(grid)
         };
         screen.scroll_position = scroll_position;
+        // Derive the width from the live grid, not the scrolled viewport.
+        // Scrolling over a power of ten must not trigger a PTY resize.
+        screen.gutter_digits = screen_numbers
+            .last()
+            .map_or(2, |last| (last.unsigned_abs().max(1).ilog10() + 1).max(2));
         let origin = if alternate {
             1
         } else {
@@ -632,9 +697,9 @@ impl Terminal {
         let end = origin + grid.screen_lines() as i64;
         let mut previous = None;
         let mut padded = Vec::new();
-        while line < end && screen.rows.len() < grid.screen_lines() {
+        while line < end && rendered_rows.len() < page {
             let grid_line = Line((line - origin) as i32);
-            if !screen.rows.is_empty() {
+            if !rendered_rows.is_empty() {
                 painter.newline();
             }
             let prompt_end = if alternate {
@@ -678,9 +743,9 @@ impl Terminal {
                 search,
             );
             if let Some(cursor) = cursor.filter(|cursor| cursor.line == grid_line) {
-                screen.cursor = Some((screen.rows.len(), cursor.column.0));
+                screen.cursor = Some((rendered_rows.len(), cursor.column.0));
             }
-            screen.rows.push(ScreenRow {
+            rendered_rows.push(ScreenRow {
                 line,
                 text_columns: painter.text_columns(),
                 number: (!alternate && (grid_line <= grid.cursor.point.line || has_text)).then(
@@ -707,32 +772,8 @@ impl Terminal {
                 line = terminal.history.next_visible(line);
             }
         }
+        screen.rows = rendered_rows.into();
         screen.content = painter.finish();
-        if let Some(suggestion) = completion
-            && !self.paste_waiting.load(Ordering::Acquire)
-            && terminal.suggestion_is_current(suggestion)
-        {
-            screen.completion_position = screen.cursor;
-        }
-        if let Some(origin) = continuation
-            && !alternate
-            && !scroll_position.is_some_and(|position| position.offset < position.max_offset)
-        {
-            let start = if origin.prompt_revision == terminal.prompt_revision
-                && let Some(input) = terminal.live_command_input()
-            {
-                input.start
-            } else {
-                origin.start
-            };
-            let row = screen
-                .rows
-                .iter()
-                .position(|row| row.line == start.line)
-                .or_else(|| screen.cursor.map(|(row, _)| row))
-                .unwrap_or_else(|| screen.rows.len().saturating_sub(1));
-            screen.continuation_position = Some((row, start.column));
-        }
         screen
     }
 

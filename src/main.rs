@@ -30,8 +30,8 @@ use iced::window::settings::platform::CornerPreference;
 use iced::{Event, Point, Size, Task, event, window};
 use model::{
     AuthChoice, CloseTarget, CommandHistoryAction, ConnectionFilter, Field, FileAction,
-    FileMenuAction, GroupChoice, Password, RemoteEditorAction, SearchAction, SidebarGroup,
-    SidebarGroupHover, TabAction, TerminalContinuationAction, TerminalMenuAction,
+    FileMenuAction, GroupChoice, PaneAction, Password, RemoteEditorAction, SearchAction,
+    SidebarGroup, SidebarGroupHover, TabAction, TerminalContinuationAction, TerminalMenuAction,
     TerminalSendAction, TreeAction, TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
 };
 use terminal::keyboard::{KeyEvent, KeyInput};
@@ -56,7 +56,6 @@ const FILE_TASK_VALUE: &str = "file-task-value";
 const REMOTE_EDITOR_TEXT: &str = "remote-editor-text";
 const REMOTE_EDITOR_SEARCH: &str = "remote-editor-search";
 const REMOTE_EDITOR_SEARCH_POSITION: &str = "remote-editor-search-position";
-const TAB_STRIP: &str = "session-tabs";
 const TAB_NAME: &str = "session-tab-name";
 const CONNECTION_TREE: &str = "connection-tree";
 const COMMAND_HISTORY_CONNECTION_SEARCH: &str = "command-history-connection-search";
@@ -64,6 +63,10 @@ const COMMAND_HISTORY_CONNECTION_TREE: &str = "command-history-connection-tree";
 const COMMAND_HISTORY_SEARCH: &str = "command-history-search";
 const COMMAND_HISTORY_LIST: &str = "command-history-list";
 const INITIAL_WINDOW_SIZE: Size = Size::new(1273.0, 827.0);
+
+fn tab_strip(group: usize) -> String {
+    format!("session-tabs-{group}")
+}
 
 fn main() -> iced::Result {
     #[cfg(windows)]
@@ -129,7 +132,7 @@ pub(crate) enum Message {
     SelectLocalSession(local::Shell),
     #[cfg(windows)]
     OpenLocalSession(local::Shell),
-    SelectSession(usize),
+    SelectTab(usize),
     RetrySession(usize),
     CloseTab(usize),
     OpenTabMenu(usize),
@@ -141,7 +144,7 @@ pub(crate) enum Message {
         id: usize,
         slot: usize,
     },
-    ScrollTabs(f32),
+    ScrollTabs(usize, f32),
     ConfirmClose(bool),
     Window(WindowAction),
     ToggleAppearance,
@@ -241,7 +244,13 @@ pub(crate) enum Message {
         id: Uuid,
         accept: bool,
     },
-    FocusTerminal,
+    FocusTerminal(usize),
+    Pane(usize, PaneAction),
+    PaneBounds(iced::Rectangle),
+    ResizePanes(Uuid, f32),
+    DragTab(Option<usize>),
+    MinimizeTransfer(bool),
+    RestoreFileScroll(Uuid),
     OpenTerminalMenu {
         session: usize,
         tab: Option<Uuid>,
@@ -255,6 +264,7 @@ pub(crate) enum Message {
         suggestion: terminal::Suggestion,
     },
     OpenTerminalSearch(usize),
+    ResumeTerminalSearch(usize),
     TerminalSearch(usize, SearchAction),
     TerminalSearchFinished {
         id: usize,
@@ -360,23 +370,45 @@ fn event_message(event: Event, status: event::Status, id: window::Id) -> Option<
 
 impl Workspace {
     fn focus_selected_tab(&mut self) -> Task<Message> {
-        let Some(index) = self.tabs.iter().position(|&id| self.active == Some(id)) else {
-            return Task::none();
+        let Some(index) = self
+            .current_group()
+            .tabs
+            .iter()
+            .position(|tab| self.active == Some(tab.id))
+        else {
+            return Task::batch([self.focus_terminal(), self.refresh_visible_searches()]);
         };
+        let width = self
+            .group_bounds(self.active_group)
+            .map_or(180.0, |r| view::tab_width(self, r.width));
         let offset = operation::AbsoluteOffset {
-            x: Some(index as f32 * view::TAB_WIDTH),
+            x: Some(index as f32 * width),
             y: None,
         };
         Task::batch([
             operation::focus(TERMINAL_FOCUS),
-            operation::scroll_to(TAB_STRIP, offset),
-            self.refresh_terminal_search(),
+            operation::scroll_to(tab_strip(self.active_group), offset),
+            self.refresh_visible_searches(),
         ])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        let task = self.handle_message(message);
-        self.refresh_terminal_completion();
+        let refresh_completion = match &message {
+            Message::Ssh(ssh::Event::Redraw(id)) => {
+                self.active
+                    .and_then(|pane| self.sessions[&pane].terminal_id())
+                    == Some(*id)
+            }
+            _ => true,
+        };
+        let previous = self.active;
+        let mut task = self.handle_message(message);
+        if let Some(id) = self.active.filter(|id| Some(*id) != previous) {
+            task = Task::batch([task, self.refresh_pane_search(id)]);
+        }
+        if refresh_completion {
+            self.refresh_terminal_completion();
+        }
         if self.file_path_input.is_some()
             && (self.terminal_focused || self.editable_file_path().is_none())
         {
@@ -411,17 +443,18 @@ impl Workspace {
                 self.open_local_session(shell);
                 return self.focus_selected_tab();
             }
-            Message::SelectSession(id) => {
-                if !self.sessions.contains_key(&id) {
+            Message::SelectTab(id) => {
+                if self.tab(id).is_none() {
                     return Task::none();
                 }
-                self.select_session(id);
+                self.select_tab(id);
                 return self.focus_selected_tab();
             }
             Message::RetrySession(id) => {
                 if !self.sessions.contains_key(&id) {
                     return Task::none();
                 }
+                self.focus_pane(id);
                 self.start_session(id);
                 self.terminal_focused = true;
                 return operation::focus(TERMINAL_FOCUS);
@@ -444,9 +477,9 @@ impl Workspace {
             }
             Message::FinishTabRename(save) => return self.finish_tab_rename(save),
             Message::ReorderTab { id, slot } => self.reorder_tab(id, slot),
-            Message::ScrollTabs(x) => {
+            Message::ScrollTabs(group, x) => {
                 return operation::scroll_to(
-                    TAB_STRIP,
+                    tab_strip(group),
                     operation::AbsoluteOffset {
                         x: Some(x),
                         y: None,
@@ -824,7 +857,6 @@ impl Workspace {
             Message::Ssh(event) => {
                 let file_dialog_open = self.directory_draft.is_some() || self.file_task.is_some();
                 let remote_editor_open = self.remote_editor.is_some();
-                let redraw = matches!(&event, ssh::Event::Redraw(_));
                 let refresh_close = matches!(
                     &event,
                     ssh::Event::RemoteFileEdited(..)
@@ -833,14 +865,14 @@ impl Workspace {
                         | ssh::Event::Closed(..)
                         | ssh::Event::TransportClosed(..)
                 );
-                self.ssh_event(event);
+                let redrawn = self.ssh_event(event);
                 if refresh_close {
                     self.refresh_close_prompt();
                 }
                 self.check_terminal_send_dialog();
                 self.check_terminal_menu();
-                let search = if redraw {
-                    self.refresh_terminal_search()
+                let search = if let Some(id) = redrawn.filter(|id| self.pane_visible(*id)) {
+                    self.refresh_pane_search(id)
                 } else {
                     Task::none()
                 };
@@ -857,12 +889,47 @@ impl Workspace {
                     self.trust.pop_front().unwrap().respond(accept);
                 }
             }
-            Message::FocusTerminal => return self.focus_terminal(),
+            Message::FocusTerminal(id) => {
+                if self.pane_visible(id) {
+                    self.focus_pane(id);
+                    return self.focus_terminal();
+                }
+            }
+            Message::Pane(id, action) => return self.pane_action(id, action),
+            Message::PaneBounds(bounds) => self.pane_bounds = bounds,
+            Message::DragTab(tab) => self.drag_tab = tab,
+            Message::ResizePanes(divider, ratio) => {
+                self.group_layout.resize(divider, ratio);
+            }
+            Message::MinimizeTransfer(minimized) => {
+                if let Some(task) = &mut self.file_task {
+                    task.minimized = minimized;
+                    if minimized {
+                        self.terminal_focused =
+                            self.active.is_some() && self.remote_editor.is_none();
+                        return self.focus_after_file_dialog();
+                    }
+                    self.terminal_focused = false;
+                    return operation::focus(TERMINAL_FOCUS);
+                }
+            }
+            Message::RestoreFileScroll(listing) => {
+                if let Some(session) = self.active.and_then(|id| self.sessions.get(&id))
+                    && session
+                        .files
+                        .listing
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == listing)
+                {
+                    return view::restore_file_scroll(session.files.first_row);
+                }
+            }
             Message::OpenTerminalMenu {
                 session,
                 tab,
                 position,
             } => {
+                self.focus_pane(session);
                 if self.open_terminal_menu(session, tab, position) {
                     return operation::focus(TERMINAL_FOCUS);
                 }
@@ -875,7 +942,15 @@ impl Workspace {
                 suggestion,
             } => self.accept_terminal_suggestion(session, tab, &suggestion),
             Message::OpenTerminalSearch(id) => {
+                self.focus_pane(id);
                 return self.open_terminal_search(id).unwrap_or_else(Task::none);
+            }
+            Message::ResumeTerminalSearch(id) => {
+                if self.pane_visible(id) && self.sessions[&id].search.is_some() {
+                    self.focus_pane(id);
+                    self.terminal_focused = false;
+                    return operation::focus(TERMINAL_SEARCH);
+                }
             }
             Message::TerminalSearch(id, action) => {
                 return self.terminal_search_action(id, action);
@@ -921,14 +996,10 @@ impl Workspace {
             }
             Message::ResizeTerminal(id, size) => self.resize_terminal(id, size),
             Message::ScrollTerminal(id, lines) => {
-                if self.active == Some(id) {
-                    if let Some(screen) = self
-                        .sessions
-                        .get(&id)
-                        .and_then(|session| session.screen.as_ref())
-                    {
-                        screen.scroll(Scroll::Delta(lines));
-                    }
+                if self.pane_visible(id)
+                    && let Some(screen) = self.sessions.get(&id).and_then(|s| s.screen.as_ref())
+                {
+                    screen.scroll(Scroll::Delta(lines));
                 }
             }
             Message::SeekTerminalScroll {
@@ -936,7 +1007,7 @@ impl Workspace {
                 tab,
                 fraction,
             } => {
-                if self.active == Some(session)
+                if self.pane_visible(session)
                     && let Some(session) = self.sessions.get(&session)
                     && session.terminal_id() == tab
                     && let Some(screen) = &session.screen
@@ -945,6 +1016,7 @@ impl Workspace {
                 }
             }
             Message::ToggleOutput { session, line } => {
+                self.focus_pane(session);
                 if self.active == Some(session)
                     && let Some(screen) = self
                         .sessions

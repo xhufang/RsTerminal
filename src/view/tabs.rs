@@ -5,11 +5,13 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Length, Padding, border};
 
-use super::{TAB_WIDTH, clipped_text, control, editor, horizontal_rule, vertical_rule};
+use super::{clipped_text, control, editor, horizontal_rule, vertical_rule};
 use crate::icons::Icon;
-use crate::model::{ClosePrompt, CloseTarget, SessionStatus, TabRename, Workspace};
+use crate::model::{
+    ClosePrompt, CloseTarget, PaneAction, SessionStatus, TabGroup, TabRename, Workspace,
+};
 use crate::style::*;
-use crate::{Message, TAB_NAME, TAB_STRIP};
+use crate::{Message, TAB_NAME, tab_strip};
 
 mod drag;
 
@@ -48,13 +50,19 @@ pub(super) fn close_dialog<'a>(
     editor::dialog(title, form.push(actions), 480, cancel, colors)
 }
 
-pub(super) fn tab_bar(state: &Workspace) -> Element<'_, Message> {
+pub(super) fn tab_bar<'a>(
+    state: &'a Workspace,
+    group: &'a TabGroup,
+    width: f32,
+) -> Element<'a, Message> {
     let colors = state.appearance.colors();
     let mut tabs = row![].align_y(Alignment::Center);
-    for &id in &state.tabs {
-        let active = state.active == Some(id);
+    for tab in &group.tabs {
+        let id = tab.id;
+        let active = group.selected == Some(id);
+        let focused = active && state.active_group == group.id;
         let session = &state.sessions[&id];
-        let name = state.tab_name(id);
+        let name = state.tab_name(tab);
         let (color, status) = match &session.status {
             SessionStatus::Connecting => (iced::color!(0xe4ad25), "Connecting".to_owned()),
             SessionStatus::Connected => (colors.online, "Connected".to_owned()),
@@ -68,7 +76,7 @@ pub(super) fn tab_bar(state: &Workspace) -> Element<'_, Message> {
         let mut title = row![dot, clipped_text(interface_text(name).color(colors.ink))]
             .spacing(7)
             .align_y(Alignment::Center);
-        if session.pinned {
+        if tab.pinned {
             title = title.push(Icon::Pin.draw(colors.accent).width(14).height(14));
         }
         let select = button(container(title).center_y(32))
@@ -76,11 +84,12 @@ pub(super) fn tab_bar(state: &Workspace) -> Element<'_, Message> {
             .height(32)
             .padding(Padding::default().left(10).right(5))
             .style(quiet)
-            .on_press(Message::SelectSession(id));
+            .on_press(Message::SelectTab(id));
+        let description = format!("{name} — {status}");
         let select = tooltip(
             select,
             container(
-                interface_text(format!("{name} — {status}"))
+                interface_text(description)
                     .size(12)
                     .color(colors.tooltip_ink),
             )
@@ -95,7 +104,7 @@ pub(super) fn tab_bar(state: &Workspace) -> Element<'_, Message> {
             ..surface(colors.tooltip)
         });
         let mut content = row![select].align_y(Alignment::Center).width(Length::Fill);
-        if !session.pinned {
+        if !tab.pinned {
             content = content.push(control(
                 Icon::Close,
                 colors.tool,
@@ -113,13 +122,21 @@ pub(super) fn tab_bar(state: &Workspace) -> Element<'_, Message> {
         };
         let stripe = container(space().height(2))
             .width(Length::Fill)
-            .style(move |_| surface(if active { colors.focus } else { colors.tab_bar }));
+            .style(move |_| {
+                surface(if focused {
+                    colors.focus
+                } else if active {
+                    colors.tool
+                } else {
+                    colors.tab_bar
+                })
+            });
         let tab = container(column![
             stripe,
             content,
             horizontal_rule(if active { background } else { colors.rule }),
         ])
-        .width(TAB_WIDTH - 1.0)
+        .width(width - 1.0)
         .style(move |_| surface(background));
         tabs = tabs
             .push(mouse_area(tab).on_right_press(Message::OpenTabMenu(id)))
@@ -138,14 +155,40 @@ pub(super) fn tab_bar(state: &Workspace) -> Element<'_, Message> {
         tabs = tabs.push(add);
     }
     let rail = column![space().height(34), horizontal_rule(colors.rule)].width(Length::Fill);
-    let tabs = scrollable(stack![tabs, Element::new(drag::TabDrag(state))])
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new().width(3).scroller_width(3),
-        ))
-        .id(TAB_STRIP)
-        .width(Length::Fill)
-        .height(35);
-    container(stack![rail, tabs])
+    let tabs = scrollable(stack![
+        tabs,
+        Element::new(drag::TabDrag {
+            state,
+            group,
+            width
+        })
+    ])
+    .direction(scrollable::Direction::Horizontal(
+        scrollable::Scrollbar::new().width(3).scroller_width(3),
+    ))
+    .id(tab_strip(group.id))
+    .width(Length::Fill)
+    .height(35);
+    let tools = super::panes::group_button(state, group.id);
+    let mut bar = row![].align_y(Alignment::Center);
+    if state.tab_groups.len() > 1 {
+        let color = if state.active_group == group.id {
+            colors.focus
+        } else {
+            colors.secondary
+        };
+        let label = interface_text(state.group_label(group.id))
+            .size(12)
+            .color(color);
+        bar = bar.push(
+            button(container(label).center_x(24).center_y(34))
+                .padding(0)
+                .style(quiet)
+                .on_press(Message::Pane(group.id, PaneAction::Focus)),
+        );
+    }
+    container(bar.push(stack![rail, tabs].width(Length::Fill)).push(tools))
+        .height(35)
         .style(move |_| surface(colors.tab_bar))
         .into()
 }
