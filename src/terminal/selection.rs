@@ -1,9 +1,12 @@
 use std::ops::Range;
+use std::sync::LazyLock;
 
 use alacritty_terminal::grid::{Dimensions, Grid};
 use alacritty_terminal::index::Line;
 use alacritty_terminal::term::cell::{Cell, Flags};
+use regex_automata::meta::Regex;
 
+use super::highlight;
 use super::history::History;
 use super::paint::{append_cell, content_end};
 
@@ -198,20 +201,9 @@ impl<'a> Rows<'a> {
         {
             return None;
         }
-        let mut start = point;
-        let mut last = point;
-        if word_cell(cell) {
-            while let Some(previous) = self.adjacent_character(start, Self::previous_cell)
-                && word_cell(&self.cells(previous.line)[previous.column])
-            {
-                start = previous;
-            }
-            while let Some(next) = self.adjacent_character(last, Self::next_cell)
-                && word_cell(&self.cells(next.line)[next.column])
-            {
-                last = next;
-            }
-        }
+        let (start, last) = self
+            .structured_word(point)
+            .unwrap_or_else(|| self.word_span(point, word_cell));
         let mut end = last.column + 1;
         if self
             .cells(last.line)
@@ -227,6 +219,73 @@ impl<'a> Rows<'a> {
                 column: end,
             },
         ))
+    }
+
+    fn word_span(
+        &self,
+        point: SelectionPoint,
+        mut include: impl FnMut(&Cell) -> bool,
+    ) -> (SelectionPoint, SelectionPoint) {
+        let mut start = point;
+        let mut last = point;
+        if include(&self.cells(point.line)[point.column]) {
+            while let Some(previous) = self.adjacent_character(start, Self::previous_cell)
+                && include(&self.cells(previous.line)[previous.column])
+            {
+                start = previous;
+            }
+            while let Some(next) = self.adjacent_character(last, Self::next_cell)
+                && include(&self.cells(next.line)[next.column])
+            {
+                last = next;
+            }
+        }
+        (start, last)
+    }
+
+    fn structured_word(&self, point: SelectionPoint) -> Option<(SelectionPoint, SelectionPoint)> {
+        // Bound the temporary map even for a single, very long wrapped log record.
+        const MAX_CELLS: usize = 4096;
+        let mut count = 0;
+        let mut separator = false;
+        let (mut current, last) = self.word_span(point, |cell| {
+            if !word_cell(cell) {
+                if cell.flags.contains(Flags::HIDDEN)
+                    || !matches!(cell.c, '.' | ':' | '/' | '\\' | '[' | ']')
+                {
+                    return false;
+                }
+                separator = true;
+            }
+            count += 1;
+            count <= MAX_CELLS
+        });
+        if count > MAX_CELLS {
+            return None;
+        }
+        if !separator || current == last {
+            return Some((current, last));
+        }
+
+        // Keep a byte-to-cell map only for the clicked token, including soft wraps.
+        let mut text = String::with_capacity(count);
+        let mut positions = Vec::with_capacity(count);
+        let mut clicked = 0;
+        loop {
+            if current == point {
+                clicked = text.len();
+            }
+            append_cell(&mut text, &self.cells(current.line)[current.column]);
+            positions.push((text.len(), current));
+            if current == last {
+                break;
+            }
+            current = self.adjacent_character(current, Self::next_cell)?;
+        }
+        let range = structured_range(&text, clicked)?;
+        let start = positions.partition_point(|&(end, _)| end <= range.start);
+        let last = positions.partition_point(|&(end, _)| end < range.end);
+        Some((positions[start].1, positions[last].1))
     }
 
     fn adjacent_character(
@@ -319,4 +378,26 @@ impl<'a> Rows<'a> {
 fn word_cell(cell: &Cell) -> bool {
     !cell.flags.contains(Flags::HIDDEN)
         && (cell.c.is_alphanumeric() || matches!(cell.c, '_' | '-' | '~' | '$' | '%' | '+' | '#'))
+}
+
+fn structured_range(text: &str, clicked: usize) -> Option<Range<usize>> {
+    if (text.contains(':') || text.bytes().any(|b| b.is_ascii_digit()))
+        && let Some(address) = highlight::address_at(text, clicked)
+    {
+        return Some(address);
+    }
+
+    // Colons and brackets delimit log fields, except for a Windows drive prefix.
+    static PATH_OR_CLASS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:\b[A-Za-z]:)?[^:\[\]]*[/\\][^:\[\]]*",
+            r"|[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+",
+        ))
+        .expect("valid path or qualified name pattern")
+    });
+    PATH_OR_CLASS.find_iter(text).find_map(|found| {
+        let value = text[found.range()].trim_end_matches('.');
+        let range = found.start()..found.start() + value.len();
+        range.contains(&clicked).then_some(range)
+    })
 }

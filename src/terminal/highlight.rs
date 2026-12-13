@@ -369,19 +369,23 @@ pub(super) fn log(text: &str, continuation: bool, colors: &Palette, marks: &mut 
                 colors.magenta,
                 false,
             );
-        } else if let Some(address) = field.get_group_by_name("address") {
-            let start = body + address.start;
-            let candidate_end = body + address.end;
-            let candidate = text[start..candidate_end].trim_end_matches('.');
-            if address_boundary(text, start, candidate_end) && is_address(candidate) {
-                mark(marks, start..start + candidate.len(), colors.cyan, false);
-            }
+        } else if let Some(address) = field.get_group_by_name("address")
+            && let Some(range) = address_range(text, body + address.start, body + address.end)
+        {
+            mark(marks, range, colors.cyan, false);
         }
     }
     true
 }
 
-fn address_boundary(text: &str, start: usize, end: usize) -> bool {
+pub(super) fn address_at(text: &str, byte: usize) -> Option<Range<usize>> {
+    LOG_FIELDS.captures_iter(text).find_map(|field| {
+        let address = field.get_group_by_name("address")?;
+        address_range(text, address.start, address.end).filter(|range| range.contains(&byte))
+    })
+}
+
+fn address_range(text: &str, start: usize, end: usize) -> Option<Range<usize>> {
     let part_of_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
     let bytes = text.as_bytes();
     let before = start.checked_sub(1).and_then(|index| bytes.get(index));
@@ -392,10 +396,15 @@ fn address_boundary(text: &str, start: usize, end: usize) -> bool {
             .and_then(|index| bytes.get(index))
             .is_some_and(u8::is_ascii_digit);
     let next_octet = after == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit);
-    !(before.is_some_and(part_of_word)
+    if before.is_some_and(part_of_word)
         || after.is_some_and(part_of_word)
         || previous_octet
-        || next_octet)
+        || next_octet
+    {
+        return None;
+    }
+    let candidate = text[start..end].trim_end_matches('.');
+    is_address(candidate).then_some(start..start + candidate.len())
 }
 
 fn is_address(address: &str) -> bool {

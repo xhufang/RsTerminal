@@ -18,11 +18,17 @@ pub(super) struct ObservedPrompt {
     pub submitted_command: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct ScrollAnchor {
+    line: i64,
+    new_output: bool,
+}
+
 pub(super) struct History {
     pub origin: i64,
     local_shell: Option<WindowsShell>,
     archived: VecDeque<Box<[Cell]>>,
-    top: Option<i64>,
+    top: Option<ScrollAnchor>,
     first_number: i64,
     // Each entry is the physical row immediately after a complete history line.
     history_ends: VecDeque<i64>,
@@ -143,7 +149,7 @@ impl History {
         }
     }
 
-    pub fn advance(&mut self, grid: &Grid<Cell>, before: usize, pinned: usize) {
+    pub fn advance(&mut self, grid: &Grid<Cell>, before: usize, pinned: usize, cursor_moved: bool) {
         let after = grid.history_size();
         if before > 0 && (after < before || pinned == 0) {
             self.archived.clear();
@@ -161,6 +167,10 @@ impl History {
         } else {
             added
         };
+        if let Some(top) = &mut self.top {
+            // Ignore control-only updates such as color changes while browsing history.
+            top.new_output |= scrolled > 0 || cursor_moved;
+        }
         self.origin += scrolled as i64;
         if scrolled > added {
             // The native grid discarded rows at its physical indexing limit.
@@ -227,7 +237,12 @@ impl History {
                     .take_while(|&line| line <= self.origin),
             );
             let remap = |line| previous.remap(line, &rows);
-            self.top = self.top.and_then(remap);
+            self.top = self.top.and_then(|top| {
+                Some(ScrollAnchor {
+                    line: remap(top.line)?,
+                    ..top
+                })
+            });
             self.prompts.retain_mut(|(line, _)| {
                 if let Some(mapped) = remap(*line) {
                     *line = mapped;
@@ -268,6 +283,7 @@ impl History {
                 .partition_point(|&line| line <= self.origin);
             self.history_ends.truncate(end);
         }
+        self.resume_if_at_bottom(grid);
     }
 
     pub fn reset_anchors(&mut self) {
@@ -390,6 +406,10 @@ impl History {
 
     pub fn is_scrolled(&self) -> bool {
         self.top.is_some()
+    }
+
+    pub fn has_new_output(&self) -> bool {
+        self.top.is_some_and(|top| top.new_output)
     }
 
     pub fn editable_input<'a>(
@@ -603,7 +623,7 @@ impl History {
         Some(self.prompts[index].1)
     }
 
-    pub fn toggle(&mut self, line: i64) {
+    pub fn toggle(&mut self, grid: &Grid<Cell>, line: i64) {
         if let Ok(index) = self
             .blocks
             .binary_search_by_key(&line, |block| block.heading)
@@ -611,6 +631,7 @@ impl History {
             let block = &mut self.blocks[index];
             block.collapsed = !block.collapsed;
             self.rebuild_folds();
+            self.resume_if_at_bottom(grid);
         }
     }
 
@@ -670,11 +691,27 @@ impl History {
         (first, bottom.max(first))
     }
 
+    fn resume_if_at_bottom(&mut self, grid: &Grid<Cell>) {
+        if let Some(top) = self.top {
+            let (first, bottom) = self.scroll_bounds(grid);
+            if first == bottom || self.rank(top.line) >= bottom {
+                self.top = None;
+            }
+        }
+    }
+
+    fn set_top(&mut self, top: i64, bottom: i64) {
+        self.top = (top < bottom).then(|| ScrollAnchor {
+            line: self.line_at_rank(top),
+            new_output: self.has_new_output(),
+        });
+    }
+
     pub fn viewport(&self, grid: &Grid<Cell>) -> (i64, Option<ScrollPosition>) {
         let (first, bottom) = self.scroll_bounds(grid);
         let top = self
             .top
-            .map_or(bottom, |line| self.rank(line).clamp(first, bottom));
+            .map_or(bottom, |anchor| self.rank(anchor.line).clamp(first, bottom));
         let max_offset = (bottom - first) as usize;
         let position = (max_offset > 0).then_some(ScrollPosition {
             offset: (top - first) as usize,
@@ -702,21 +739,26 @@ impl History {
         if !(top..top + page).contains(&rank) {
             let (first, bottom) = self.scroll_bounds(grid);
             let top = (rank - page / 3).clamp(first, bottom);
-            self.top = (top != bottom).then(|| self.line_at_rank(top));
+            self.set_top(top, bottom);
         }
     }
 
     pub fn seek_scroll(&mut self, grid: &Grid<Cell>, fraction: f32) {
+        if fraction >= 1.0 {
+            self.top = None;
+            return;
+        }
         let (first, bottom) = self.scroll_bounds(grid);
-        let offset = (fraction.clamp(0.0, 1.0) * (bottom - first) as f32).round() as i64;
+        let offset = (fraction.max(0.0) * (bottom - first) as f32).round() as i64;
         let top = first + offset;
-        self.top = (top != bottom).then(|| self.line_at_rank(top));
+        self.set_top(top, bottom);
     }
 
     pub fn scroll(&mut self, grid: &Grid<Cell>, scroll: Scroll) {
         let delta = match scroll {
             Scroll::Top => {
-                self.top = Some(self.first(grid));
+                let (first, bottom) = self.scroll_bounds(grid);
+                self.set_top(first, bottom);
                 return;
             }
             Scroll::Bottom => {
@@ -730,9 +772,9 @@ impl History {
         let (first, bottom) = self.scroll_bounds(grid);
         let current = self
             .top
-            .map_or(bottom, |line| self.rank(line).clamp(first, bottom));
+            .map_or(bottom, |anchor| self.rank(anchor.line).clamp(first, bottom));
         let top = (current - delta).clamp(first, bottom);
-        self.top = (top != bottom).then(|| self.line_at_rank(top));
+        self.set_top(top, bottom);
     }
 }
 

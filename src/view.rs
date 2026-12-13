@@ -789,6 +789,8 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
     let compact = width < 430.0;
     let shift = state.keyboard_modifiers.shift();
     let session = &state.sessions[&id];
+    let show_focus =
+        focused && session.is_connected() && state.tab_groups.len() > 1 && !state.group_zoomed;
     let completion = state
         .terminal_completion
         .as_ref()
@@ -954,10 +956,12 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
             layout = layout.push(mouse_area(bar).on_press(Message::ResumeTerminalSearch(id)));
         }
     }
-    let feedback_at_bottom = screen
-        .continuation_position
-        .or(screen.cursor)
-        .is_some_and(|(row, _)| row < 2);
+    let scrolled = screen.is_scrolled();
+    let feedback_at_bottom = !scrolled
+        && screen
+            .continuation_position
+            .or(screen.cursor)
+            .is_some_and(|(row, _)| row < 2);
     let gutter = terminal_gutter(id, &screen.rows, screen.gutter_digits, colors);
     let background = screen.background;
     let content = Element::new(TerminalSurface {
@@ -1040,7 +1044,13 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
         .padding(Padding::from(8u16).right(2.0))
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| surface(colors.terminal)),
+        .style(move |_| {
+            let mut style = surface(colors.terminal);
+            if show_focus {
+                style.border = border::rounded(0).width(1).color(colors.focus);
+            }
+            style
+        }),
     )
     .on_press(Message::FocusTerminal(id))
     .on_scroll(move |delta| {
@@ -1050,9 +1060,43 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
         };
         Message::ScrollTerminal(id, lines.round() as i32)
     });
-    // Input feedback is drawn over the terminal so showing or clearing it
-    // cannot resize the PTY while a draft is still anchored to the shell.
+    // Overlay controls and feedback must not resize the PTY or move a draft.
     let mut layers = stack![terminal];
+    if scrolled {
+        let jump = control(
+            Icon::LastMatch,
+            if screen.new_output {
+                colors.accent
+            } else {
+                colors.tool
+            },
+            28,
+            28,
+            Message::SeekTerminalScroll {
+                session: id,
+                tab,
+                fraction: 1.0,
+            },
+            if screen.new_output {
+                "New output · Scroll to bottom"
+            } else {
+                "Scroll to bottom"
+            },
+            if screen.new_output {
+                accent
+            } else {
+                scroll_button
+            },
+        );
+        layers = layers.push(
+            container(jump)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding::default().right(20).bottom(12))
+                .align_x(Alignment::End)
+                .align_y(Alignment::End),
+        );
+    }
     if has_feedback {
         let feedback = opaque(container(feedback).style(move |_| surface(background)));
         layers = layers.push(
@@ -1067,6 +1111,16 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
         );
     }
     layout.push(layers).into()
+}
+
+fn scroll_button(theme: &Theme, status: button::Status) -> button::Style {
+    let colors = colors(theme);
+    let mut style = quiet(theme, status);
+    style
+        .background
+        .get_or_insert(colors.panel.scale_alpha(0.82).into());
+    style.border = border::rounded(7).width(1).color(colors.rule);
+    style
 }
 
 fn terminal_search_bar<'a>(
