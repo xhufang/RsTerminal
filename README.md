@@ -2,41 +2,63 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-RsTerminal is a desktop terminal built with Rust that brings SSH sessions and SFTP file management together in a single window, alongside local PowerShell and Command Prompt tabs. It currently supports Windows desktop only.
+RsTerminal is a Windows desktop terminal built with Rust. Run SSH sessions side by side, transfer and edit remote files over SFTP, and open local PowerShell and Command Prompt tabs in the same window.
 
-![RsTerminal interface with the connection tree, an SSH terminal, and the remote file browser](design/RsTerminal-Demo.png)
+[Download for Windows (x64 / ARM64)](https://github.com/xhufang/RsTerminal/releases)
 
-The screenshot shows demo data.
+![RsTerminal with API logs on the left, a web server health check on the right, and the web server's files below](design/RsTerminal-Workspace.png)
 
-## Features
+*Demo API keeps streaming logs on the left. Selecting Demo Web on the right switches the file panel to that session's `/srv/demo/web` directory. The screenshots use sample hosts, commands, and file contents.*
 
-### Connections
+## Connections and split panes
 
-- Organize hosts in nested groups, with a sidebar that searches by name or IP and filters by connected or disconnected state.
-- Authenticate with a password or a private key. Optionally store passwords in Windows Credential Manager instead of plain config files.
-- Verify the server's host key on first connection and detect key changes afterwards.
-- Open several tabs in one window, each with its own terminal and file browser. Tabs can be duplicated, closed, or closed in bulk from the tab context menu.
+Select **New connection**, enter the host, port, and username, and choose password or private key authentication. Saving the connection opens a session. Verify the host key fingerprint the first time you connect. RsTerminal checks for changes on subsequent connections. Select **Remember credentials** to store the password or key passphrase in Windows Credential Manager.
 
-### Terminal
+| Task | How to do it |
+| --- | --- |
+| Find a host | Search the sidebar by name or IP, filter by connection status, or organize hosts in nested groups. |
+| View two sessions side by side | Open two tabs, right-click one, and choose **Move to new group right**. To stack them vertically, choose **Move to new group below**. |
+| Adjust the layout | Drag tabs between groups or drag a divider to resize them. Use the **Group** menu to maximize, balance, or merge groups. |
+| Open another shell on the same host | Right-click a tab and select **Duplicate session**. Each shell can run its own commands. |
+| Open a local shell | Expand **local** and select PowerShell or Command Prompt. To run as administrator, choose `admin:powershell` or `admin:cmd` and accept the UAC prompt. |
 
-- Full ANSI color support with a built-in JetBrains Mono font and light or dark themes.
-- Syntax highlighting for shell prompts, paths, `ls -l` listings, and common log output such as timestamps, log levels, HTTP status codes, durations, and IP addresses.
-- Long command output can be collapsed per command, and logical line numbers run down the left side of the grid.
-- Mouse selection and copy, plus a multi-line paste confirmation that lets you paste as a block or run the lines one by one, waiting for each shell prompt.
-- Each session keeps up to 20,000 logical lines of scrollback.
+You can pin and rename tabs or close several at once. RsTerminal asks for confirmation before closing if a command may still be running, a transfer is in progress, or a file has unsaved changes.
 
-### Files
+## Terminal and search
 
-- Browse remote directories over SFTP with name, modified time, type, size, permissions, and owner columns. Directories are listed first.
-- Upload and download files and folders, including nested directory trees, with progress and the ability to cancel.
-- Create folders (with octal permissions), rename, move, and delete items. Right-click to copy a name or path, either to the clipboard or straight into the terminal.
-- Drag and drop files from Explorer into the file browser to upload them.
-- The file browser can follow the terminal's current directory automatically.
+- Use ANSI colors, the bundled JetBrains Mono font, and light or dark themes. RsTerminal remembers the window position, size, and maximized state across launches.
+- Highlight shell prompts, paths, `ls -l` listings, and log fields such as timestamps, log levels, HTTP status codes, durations, and IP addresses.
+- Each session keeps up to 20,000 logical lines of scrollback. The left margin shows line numbers and arrows to collapse or expand each command's output.
+- Press `Ctrl+F` to search terminal output, with optional case matching. Use `Enter` for the next match and `Shift+Enter` for the previous one. Double-click the current match number to jump to a specific result.
+- Select text and press `Ctrl+C` to copy it. When pasting multiple lines, review them in **Send Text** and paste as a block or run one line at a time, waiting for each shell prompt.
 
-### Local shells
+## Command history and completion
 
-- Open local PowerShell and Command Prompt tabs next to SSH sessions.
-- Launch elevated (administrator) PowerShell and Command Prompt tabs through a UAC prompt without running the whole application as administrator.
+Right-click in the terminal and choose **Command History** to browse commands by SSH connection or local shell. Search by keyword and sort by frequency or recency.
+
+![Command History showing recent commands from Demo API with Demo Web as the insertion target](design/RsTerminal-Command-History.png)
+
+To reuse the Demo API health check on Demo Web, open the history window from the Demo Web terminal and select Demo API on the left. Check that the footer says **Insert into Demo Web**, then click the terminal icon next to the `curl` command. RsTerminal inserts it at the cursor **without running it**, so you can change the host or port first.
+
+- As you type, use `↑` and `↓` to select a suggestion, `Enter` to accept it, or `Esc` to dismiss the list.
+- Command history stays on your computer. Copy commands, delete multiple entries, or use **Storage location** to change the history folder.
+
+## SFTP file management
+
+- The file panel shows the active SSH session's remote directory. Follow the shell's working directory or enter a path manually. Directories appear first, with columns for modification time, type, size, permissions, and owner.
+- Drag files or folders from Windows File Explorer to upload them. Uploads and downloads support nested directories, progress reporting, and cancellation.
+- Choose **Run in background** to keep working in the terminal or switch sessions during a transfer. Select **Details** at the bottom of the window to check progress.
+- Set octal permissions when creating a directory. Right-click an item to rename, move, or delete it, copy its name or path to the clipboard, or send it to the terminal.
+
+## Remote file editing
+
+Right-click a text file such as `app.toml` in the file panel and choose **Open**. Files open in read-only mode. Press `Ctrl+F` to find a setting.
+
+![Remote editor showing the UTF-8 file app.toml in read-only mode](design/RsTerminal-Remote-Editor.png)
+
+Click **Read-only** and confirm to enable editing. Press `Ctrl+S` to save and optionally select **Back up original file**. If the editor detects that the remote file has changed, it stops the save and keeps your edits.
+
+The editor supports UTF-8 text files up to **2 MiB**. Saving requires an SFTP server that supports atomic file replacement. Use **Download** to work on larger files locally.
 
 ## License
 

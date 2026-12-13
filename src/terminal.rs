@@ -84,6 +84,7 @@ pub(crate) struct Screen {
     pub columns: usize,
     pub selection_revision: u64,
     pub scroll_position: Option<ScrollPosition>,
+    pub new_output: bool,
     pub searchable: bool,
 }
 
@@ -103,8 +104,14 @@ impl Screen {
             columns: 0,
             selection_revision: 0,
             scroll_position: None,
+            new_output: false,
             searchable: false,
         }
+    }
+
+    pub fn is_scrolled(&self) -> bool {
+        self.scroll_position
+            .is_some_and(|position| position.offset < position.max_offset)
     }
 }
 
@@ -385,7 +392,8 @@ impl Terminal {
 
     pub fn toggle_output(&self, line: i64) {
         let mut terminal = self.mutate();
-        terminal.history.toggle(line);
+        let Emulator { grid, history, .. } = &mut *terminal;
+        history.toggle(grid.grid(), line);
         terminal.selection.reset();
     }
 
@@ -619,9 +627,7 @@ impl Terminal {
         }
         if let Some(origin) = continuation
             && screen.searchable
-            && !screen
-                .scroll_position
-                .is_some_and(|position| position.offset < position.max_offset)
+            && !screen.is_scrolled()
         {
             let start = if origin.prompt_revision == terminal.prompt_revision
                 && let Some(input) = terminal.live_command_input()
@@ -669,6 +675,7 @@ impl Terminal {
             cursor_color: palette.cursor,
             columns: grid.columns(),
             selection_revision: terminal.selection.revision,
+            new_output: terminal.history.has_new_output(),
             searchable: !alternate,
             ..Screen::empty(appearance)
         };
@@ -1286,6 +1293,7 @@ impl Emulator {
 
     fn parse(&mut self, parse: impl FnOnce(&mut Processor, &mut Term<Replies>)) {
         let before = self.grid.grid().history_size();
+        let cursor = self.grid.grid().cursor.point;
         let alternate = self.grid.mode().contains(TermMode::ALT_SCREEN);
         if !alternate && before > 0 {
             // The grid advances a pinned display offset even when it replaces old scrollback.
@@ -1314,7 +1322,9 @@ impl Emulator {
             if alternate {
                 self.history.leave_alternate(self.grid.grid());
             } else {
-                self.history.advance(self.grid.grid(), before, pinned);
+                let grid = self.grid.grid();
+                self.history
+                    .advance(grid, before, pinned, grid.cursor.point != cursor);
             }
             self.history.compact(self.grid.grid_mut(), synchronized);
         } else if !alternate {
@@ -1469,6 +1479,59 @@ mod tests {
         Location,
         key::{NativeCode, Physical},
     };
+
+    #[test]
+    fn new_output_stays_marked_until_scrolling_back_to_the_bottom() {
+        let terminal = Terminal::new(
+            Size {
+                columns: 40,
+                rows: 3,
+            },
+            None,
+            None,
+        );
+        let screen = || terminal.screen(Appearance::Dark, None, None, None);
+        let _ = terminal.advance(b"one\r\ntwo\r\nthree\r\nfour\r\n");
+        terminal.scroll(Scroll::Top);
+        assert!(screen().is_scrolled());
+        let _ = terminal.advance(b"\x1b[32m");
+        assert!(!screen().new_output);
+        let _ = terminal.advance(b"five\r\n");
+        terminal.scroll(Scroll::Delta(-1));
+        assert!(screen().new_output);
+        terminal.seek_scroll(1.0);
+        let _ = terminal.advance(b"six\r\n");
+        assert!(!screen().is_scrolled());
+        terminal.scroll(Scroll::PageUp);
+        assert!(!screen().new_output);
+    }
+
+    #[test]
+    fn double_click_selects_wrapped_tokens_without_surrounding_log_punctuation() {
+        for (text, expected) in [
+            ("host=192.0.2.10:8080,", "192.0.2.10:8080"),
+            ("[/srv/日志/api.log]", "/srv/日志/api.log"),
+            (r"C:\logs\api.log", r"C:\logs\api.log"),
+            ("(com.example.UserService)", "com.example.UserService"),
+            ("key=value", "value"),
+        ] {
+            let terminal = Terminal::new(
+                Size {
+                    columns: 12,
+                    rows: 4,
+                },
+                None,
+                None,
+            );
+            let _ = terminal.advance(text.as_bytes());
+            let screen = terminal.screen(Appearance::Light, None, None, None);
+            let point = SelectionPoint { line: 1, column: 8 };
+            assert!(terminal.select_mouse(screen.selection_revision, MouseSelection::Word(point)));
+            assert_eq!(terminal.selected_text().as_deref(), Some(expected));
+            assert!(terminal.select_mouse(screen.selection_revision, MouseSelection::Line(1)));
+            assert_eq!(terminal.selected_text().as_deref(), Some(text));
+        }
+    }
 
     #[test]
     fn keeps_continuation_input_available_while_browsing_scrollback() {
