@@ -16,9 +16,9 @@ use iced::{
 use uuid::Uuid;
 
 use crate::Message;
-use crate::style::{TERMINAL_FONT, TERMINAL_FONT_SIZE};
+use crate::style::TERMINAL_FONT;
 use crate::terminal::{
-    CELL_HEIGHT, CELL_WIDTH, MouseSelection, ScreenContent, ScreenRow, SelectionPoint, Terminal,
+    MouseSelection, ScreenContent, ScreenRow, SelectionPoint, Terminal, TerminalMetrics,
 };
 
 const DRAG_THRESHOLD: f32 = 3.0;
@@ -26,6 +26,7 @@ const CARET_ECHO_TIMEOUT: Duration = Duration::from_millis(600);
 
 pub(super) struct TerminalSurface {
     pub session: usize,
+    pub metrics: TerminalMetrics,
     pub tab: Option<Uuid>,
     pub revision: u64,
     pub rows: Arc<[ScreenRow]>,
@@ -87,7 +88,7 @@ impl TerminalSurface {
                 None,
             ));
         }
-        let index = (y / CELL_HEIGHT) as usize;
+        let index = (y / self.metrics.cell_height) as usize;
         let Some(row) = self.rows.get(index) else {
             return Some((
                 SelectionPoint {
@@ -119,7 +120,7 @@ impl TerminalSurface {
             }
             if !run.rtl && x >= run.line_w {
                 row.text_columns.column_at(run.text.len())
-                    + ((x - run.line_w) / CELL_WIDTH).round() as usize
+                    + ((x - run.line_w) / self.metrics.cell_width).round() as usize
             } else {
                 paragraph
                     .buffer()
@@ -128,7 +129,7 @@ impl TerminalSurface {
                     .map_or(0, |caret| row.text_columns.column_at(caret.index))
             }
         } else {
-            (x / CELL_WIDTH).round() as usize
+            (x / self.metrics.cell_width).round() as usize
         };
         Some((
             SelectionPoint {
@@ -146,11 +147,11 @@ impl TerminalSurface {
 
     fn cursor_x(&self, paragraph: &Paragraph, index: usize, column: usize) -> f32 {
         let Some((row, run)) = self.rows.get(index).zip(row_layout(paragraph, index)) else {
-            return column as f32 * CELL_WIDTH;
+            return column as f32 * self.metrics.cell_width;
         };
         let text_end = row.text_columns.column_at(run.text.len());
         if column > text_end {
-            return run.line_w + (column - text_end) as f32 * CELL_WIDTH;
+            return run.line_w + (column - text_end) as f32 * self.metrics.cell_width;
         }
         let byte = row.text_columns.byte_at(column);
         if let Some(glyph) = run
@@ -259,8 +260,8 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
         let format = text::Text {
             content: (),
             bounds,
-            size: Pixels(TERMINAL_FONT_SIZE),
-            line_height: text::LineHeight::Absolute(Pixels(CELL_HEIGHT)),
+            size: Pixels(self.metrics.font_size),
+            line_height: text::LineHeight::Absolute(Pixels(self.metrics.cell_height)),
             font: TERMINAL_FONT,
             align_x: text::Alignment::Default,
             align_y: alignment::Vertical::Top,
@@ -405,7 +406,7 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                 let Some(position) = cursor.position_over(bounds).filter(|&position| {
                     viewport.contains(position)
                         && drag.origin.distance(position) < DRAG_THRESHOLD
-                        && position.y - bounds.y < self.rows.len() as f32 * CELL_HEIGHT
+                        && position.y - bounds.y < self.rows.len() as f32 * self.metrics.cell_height
                 }) else {
                     pointer.click = None;
                     return;
@@ -530,6 +531,8 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
         };
         let pointer = tree.state.downcast_ref::<Pointer>();
         let paragraph = &pointer.paragraph;
+        let font_size = self.metrics.font_size;
+        let cell_height = self.metrics.cell_height;
         renderer.with_layer(clip, |renderer| {
             if let ScreenContent::Rich(spans) = &self.content {
                 for (index, span) in spans.iter().enumerate() {
@@ -548,10 +551,10 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                                 highlight.background,
                             );
                         }
-                        let baseline = region.y + (CELL_HEIGHT + TERMINAL_FONT_SIZE) / 2.0;
+                        let baseline = region.y + (cell_height + font_size) / 2.0;
                         for offset in [
-                            span.underline.then_some(TERMINAL_FONT_SIZE * 0.08),
-                            span.strikethrough.then_some(TERMINAL_FONT_SIZE / 2.0),
+                            span.underline.then_some(font_size * 0.08),
+                            span.strikethrough.then_some(font_size / 2.0),
                         ]
                         .into_iter()
                         .flatten()
@@ -596,10 +599,13 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                             .map(|row| (row, point.column))
                     })
                     .unwrap_or((row, column));
-                let height = 16.0;
+                let height = self.metrics.scaled(16.0);
                 let x = bounds.x + self.cursor_x(paragraph, row, column);
-                let y = bounds.y + row as f32 * CELL_HEIGHT + (CELL_HEIGHT - height) / 2.0;
-                let cursor = Rectangle::new(Point::new(x, y), Size::new(2.0, height));
+                let y = bounds.y + row as f32 * cell_height + (cell_height - height) / 2.0;
+                let cursor = Rectangle::new(
+                    Point::new(x, y),
+                    Size::new(self.metrics.scaled(2.0), height),
+                );
                 renderer.fill_quad(
                     renderer::Quad {
                         bounds: cursor,

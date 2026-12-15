@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io::{self, ErrorKind, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -407,7 +407,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         let notice = format!(
             "Downloaded {} items to {}",
             items.len(),
-            directory.display()
+            download_path_label(&directory)
         );
         Ok(download_notice(notice, skipped))
     }
@@ -465,7 +465,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             }
         }
         Ok(download_notice(
-            format!("Downloaded to {}", output.display()),
+            format!("Downloaded to {}", download_path_label(&output)),
             skipped,
         ))
     }
@@ -925,6 +925,19 @@ async fn download_location(path: &Path) -> io::Result<PathBuf> {
     Ok(directory)
 }
 
+fn download_path_label(path: &Path) -> String {
+    // Keep the canonical path for I/O. Only drive and UNC paths have a familiar short form.
+    let mut label = path.to_string_lossy().into_owned();
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        match prefix.kind() {
+            Prefix::VerbatimDisk(_) => label.replace_range(..r"\\?\".len(), ""),
+            Prefix::VerbatimUNC(..) => label.replace_range(..r"\\?\UNC\".len(), r"\\"),
+            _ => {}
+        }
+    }
+    label
+}
+
 fn download_notice(notice: String, skipped: usize) -> String {
     if skipped == 0 {
         notice
@@ -937,7 +950,7 @@ async fn check_download_destination(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path).await {
         Ok(_) => Err(io::Error::new(
             ErrorKind::AlreadyExists,
-            format!("Local item already exists: {}", path.display()),
+            format!("Local item already exists: {}", download_path_label(path)),
         )),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),

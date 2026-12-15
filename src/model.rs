@@ -23,7 +23,7 @@ use zeroize::Zeroize;
 use crate::ssh::{self, Endpoint};
 use crate::storage::{self, Auth, Config, Connection, Store, credentials};
 use crate::style::Appearance;
-use crate::terminal::{CommandHistoryStore, HistorySource, Input, Size, Terminal};
+use crate::terminal::{CommandHistoryStore, HistorySource, Input, Size, Terminal, TerminalMetrics};
 
 pub(crate) use closing::{ClosePrompt, CloseTarget};
 #[cfg(windows)]
@@ -39,7 +39,7 @@ pub(crate) use tabs::{TabAction, TabGroup, TabMenu, TabRename};
 use terminal_input::{PressedTerminalKey, TerminalContinuation};
 pub(crate) use terminal_input::{
     TerminalCompletion, TerminalContinuationAction, TerminalMenu, TerminalMenuAction,
-    TerminalSendAction, TerminalSendDialog,
+    TerminalSendAction, TerminalSendDialog, TerminalZoomAction, TerminalZoomPanel,
 };
 pub(crate) use terminal_search::TerminalSearch;
 use tree::GroupTree;
@@ -161,6 +161,12 @@ impl Session {
 
     pub fn is_connected(&self) -> bool {
         matches!(self.status, SessionStatus::Connected)
+    }
+
+    fn mark_activity(&self) {
+        if let Some(screen) = &self.screen {
+            screen.mark_activity();
+        }
     }
 
     pub fn ssh_profile(&self) -> Option<usize> {
@@ -397,7 +403,7 @@ impl ConnectionFilter {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum WindowState {
     #[default]
     Windowed,
@@ -448,11 +454,18 @@ pub(crate) struct Workspace {
     #[cfg(windows)]
     pub local_group_expanded: bool,
     pub window_state: WindowState,
+    #[cfg(windows)]
+    pub fullscreen_origin: Option<crate::window_state::FullscreenOrigin>,
+    #[cfg(windows)]
+    pub window_transition: Option<crate::window_state::WindowTransition>,
     pub appearance: Appearance,
     pub appearance_error: Option<String>,
     #[cfg(windows)]
     pub update_dialog: Option<crate::update::State>,
     pub window_state_request: u64,
+    pub terminal_metrics: TerminalMetrics,
+    pub terminal_zoom_panel: Option<TerminalZoomPanel>,
+    terminal_zoom_remainder: f32,
     pub terminal_focused: bool,
     pub terminal_completion: Option<TerminalCompletion>,
     pub command_history_dialog: Option<CommandHistoryDialog>,
@@ -536,11 +549,18 @@ impl Workspace {
             #[cfg(windows)]
             local_group_expanded: false,
             window_state: WindowState::default(),
+            #[cfg(windows)]
+            fullscreen_origin: None,
+            #[cfg(windows)]
+            window_transition: None,
             appearance: storage::load_appearance(),
             appearance_error: None,
             #[cfg(windows)]
             update_dialog: None,
             window_state_request: 0,
+            terminal_metrics: TerminalMetrics::new(storage::load_terminal_font_size()),
+            terminal_zoom_panel: None,
+            terminal_zoom_remainder: 0.0,
             terminal_focused: false,
             terminal_completion: None,
             command_history_dialog: None,
@@ -714,7 +734,7 @@ impl Workspace {
         self.terminal_focused = active.is_some();
         for (&id, session) in &self.sessions {
             if let Some(screen) = &session.screen {
-                screen.set_visible(self.pane_visible(id));
+                screen.set_pane_state(self.pane_visible(id), active == Some(id));
             }
         }
         if let Some(session) = active.and_then(|id| self.sessions.get_mut(&id)) {
@@ -725,6 +745,7 @@ impl Workspace {
 
     pub fn start_session(&mut self, id: usize) {
         let visible = self.pane_visible(id);
+        let active = self.active == Some(id);
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -746,7 +767,7 @@ impl Workspace {
                 });
                 match crate::local::Tab::open(shell, session.size, self.events.clone(), commands) {
                     Ok(tab) => {
-                        tab.screen.set_visible(visible);
+                        tab.screen.set_pane_state(visible, active);
                         session.screen = Some(tab.screen.clone());
                         session.search = None;
                         session.local_tab = Some(tab);
@@ -791,7 +812,7 @@ impl Workspace {
         };
         match start() {
             Ok(tab) => {
-                tab.screen.set_visible(visible);
+                tab.screen.set_pane_state(visible, active);
                 session.screen = Some(tab.screen.clone());
                 session.search = None;
                 session.tab = Some(tab);
@@ -868,14 +889,18 @@ impl Workspace {
                 }
             }
             ssh::Event::Verify(prompt) => {
-                if self.test.as_ref().is_some_and(|(id, _)| *id == prompt.id)
-                    || self.sessions.values().any(|session| {
-                        session
-                            .tab
-                            .as_ref()
-                            .is_some_and(|tab| tab.transport_id() == prompt.id)
-                    })
-                {
+                let mut waiting = self.test.as_ref().is_some_and(|(id, _)| *id == prompt.id);
+                // Multiple tabs can be blocked on the same host key decision.
+                for session in self.sessions.values().filter(|session| {
+                    session
+                        .tab
+                        .as_ref()
+                        .is_some_and(|tab| tab.transport_id() == prompt.id)
+                }) {
+                    session.mark_activity();
+                    waiting = true;
+                }
+                if waiting {
                     self.trust.push_back(prompt);
                 } else {
                     prompt.respond(false);
@@ -900,6 +925,7 @@ impl Workspace {
                     if let Some(tab) = &session.tab
                         && tab.transport_id() == id
                     {
+                        session.mark_activity();
                         self.pressed_terminal_keys
                             .retain(|_, pressed| pressed.tab != tab.id);
                         session.tab = None;
@@ -964,6 +990,7 @@ impl Workspace {
                 self.pressed_terminal_keys
                     .retain(|_, pressed| pressed.tab != id);
                 if let Some(session) = self.live_session(id) {
+                    session.mark_activity();
                     session.tab = None;
                     session.clear_terminal_continuation();
                     session.cancel_terminal_paste();

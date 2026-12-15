@@ -1,5 +1,5 @@
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{TermMode, cell::Flags};
@@ -32,6 +32,9 @@ pub(crate) struct SearchMatch {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SearchResult {
+    // Different queries can share both grid revisions. Identify the actual
+    // match set without comparing or retaining its contents in the screen cache.
+    pub(super) generation: u64,
     pub revision: u64,
     pub output_revision: u64,
     pub refresh_from: i64,
@@ -52,6 +55,11 @@ pub(crate) struct SearchBounds {
 }
 
 impl SearchResult {
+    fn next_generation() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn matches(&self) -> &[SearchMatch] {
         &self.matches[self.first..]
     }
@@ -60,6 +68,9 @@ impl SearchResult {
         let expired = self
             .matches()
             .partition_point(|item| item.start.line < line);
+        if expired > 0 {
+            self.generation = Self::next_generation();
+        }
         self.first += expired;
         if self.first > 0 && self.first >= self.matches.len().div_ceil(2) {
             self.matches.drain(..self.first);
@@ -74,6 +85,7 @@ impl SearchResult {
             .partition_point(|item| item.start.line < update.from);
         self.matches.truncate(self.first + keep);
         self.matches.extend(update.result.matches);
+        self.generation = update.result.generation;
         self.output_revision = update.result.output_revision;
         self.refresh_from = update.result.refresh_from;
     }
@@ -172,7 +184,7 @@ impl SearchText {
 
 impl Terminal {
     pub fn search_bounds(&self) -> Option<SearchBounds> {
-        self.emulator.lock().unwrap().search_bounds()
+        self.emulator.lock().search_bounds()
     }
 
     pub fn reveal_search_match(&self, revision: u64, item: SearchMatch) -> bool {
@@ -206,7 +218,7 @@ impl Terminal {
 
         let mut screen = SearchText::default();
         let (screen_start, mut update) = {
-            let terminal = self.emulator.lock().unwrap();
+            let terminal = self.emulator.lock();
             let bounds = terminal.search_bounds()?;
             if revision != bounds.revision {
                 return None;
@@ -225,6 +237,7 @@ impl Terminal {
             let update = SearchUpdate {
                 from,
                 result: SearchResult {
+                    generation: SearchResult::next_generation(),
                     revision,
                     output_revision: bounds.output_revision,
                     refresh_from: stable_end,
@@ -245,7 +258,7 @@ impl Terminal {
                 return None;
             }
             let complete = {
-                let terminal = self.emulator.lock().unwrap();
+                let terminal = self.emulator.lock();
                 let bounds = terminal.search_bounds()?;
                 if revision != bounds.revision {
                     return None;

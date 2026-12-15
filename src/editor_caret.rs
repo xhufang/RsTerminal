@@ -15,8 +15,8 @@ use iced::{
 };
 
 use crate::Message;
-use crate::style::{TERMINAL_FONT, TERMINAL_FONT_SIZE};
-use crate::terminal::{CELL_HEIGHT, CELL_WIDTH, ScrollPosition};
+use crate::style::TERMINAL_FONT;
+use crate::terminal::{ScrollPosition, TerminalMetrics};
 
 pub(crate) type EditorContent = text_editor::Content<EditorRenderer>;
 
@@ -223,7 +223,7 @@ pub(crate) fn with_selection_caret<'a>(
         editor: editor.into(),
         enabled,
         color,
-        continuation_prompt: false,
+        continuation_prompt: None,
         scroll: None,
         highlights: None,
     })
@@ -240,7 +240,7 @@ pub(crate) fn with_editor_scroll<'a>(
         editor: editor.into(),
         enabled,
         color,
-        continuation_prompt: false,
+        continuation_prompt: None,
         scroll: Some(scroll),
         highlights,
     })
@@ -249,12 +249,13 @@ pub(crate) fn with_editor_scroll<'a>(
 pub(crate) fn with_continuation_prompt<'a>(
     editor: impl Into<Element<'a, Message, Theme, EditorRenderer>>,
     color: Color,
+    metrics: TerminalMetrics,
 ) -> Element<'a, Message> {
     Element::new(SelectionCaret {
         editor: editor.into(),
         enabled: true,
         color,
-        continuation_prompt: true,
+        continuation_prompt: Some(metrics),
         scroll: None,
         highlights: None,
     })
@@ -264,7 +265,7 @@ struct SelectionCaret<'a> {
     editor: Element<'a, Message, Theme, EditorRenderer>,
     enabled: bool,
     color: Color,
-    continuation_prompt: bool,
+    continuation_prompt: Option<TerminalMetrics>,
     scroll: Option<&'a EditorScroll>,
     highlights: Option<EditorHighlights<'a>>,
 }
@@ -392,7 +393,7 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
     ) {
         let show = self.enabled && tree.state.downcast_ref::<EditorFocus>().0;
         let mut paint = EditorRenderer::new(renderer, show);
-        paint.continuation_prompt = self.continuation_prompt;
+        paint.continuation_prompt = self.continuation_prompt.is_some();
         paint.measure_scroll = self.scroll.is_some();
         self.editor.as_widget().draw(
             &tree.children[0],
@@ -425,24 +426,27 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
                 Draw::Other(draw) => draw(renderer),
             }
         }
-        let prompt_x = (layout.bounds().x - 2.0 * CELL_WIDTH).max(viewport.x);
-        for y in paint.continuation_rows {
-            renderer.fill_text(
-                text::Text {
-                    content: String::from(">"),
-                    bounds: Size::new(CELL_WIDTH * 2.0, CELL_HEIGHT),
-                    size: Pixels(TERMINAL_FONT_SIZE),
-                    line_height: text::LineHeight::Absolute(Pixels(CELL_HEIGHT)),
-                    font: TERMINAL_FONT,
-                    align_x: text::Alignment::Default,
-                    align_y: iced::alignment::Vertical::Top,
-                    shaping: text::Shaping::Basic,
-                    wrapping: text::Wrapping::None,
-                },
-                Point::new(prompt_x, y),
-                self.color,
-                *viewport,
-            );
+        if let Some(metrics) = self.continuation_prompt {
+            let width = 2.0 * metrics.cell_width;
+            let prompt_x = (layout.bounds().x - width).max(viewport.x);
+            for y in paint.continuation_rows {
+                renderer.fill_text(
+                    text::Text {
+                        content: String::from(">"),
+                        bounds: Size::new(width, metrics.cell_height),
+                        size: Pixels(metrics.font_size),
+                        line_height: text::LineHeight::Absolute(Pixels(metrics.cell_height)),
+                        font: TERMINAL_FONT,
+                        align_x: text::Alignment::Default,
+                        align_y: iced::alignment::Vertical::Top,
+                        shaping: text::Shaping::Basic,
+                        wrapping: text::Wrapping::None,
+                    },
+                    Point::new(prompt_x, y),
+                    self.color,
+                    *viewport,
+                );
+            }
         }
         if let Some(bounds) = paint.caret.and_then(|caret| caret.intersection(viewport)) {
             renderer.with_layer(bounds, |renderer| {

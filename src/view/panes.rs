@@ -18,7 +18,7 @@ use super::{
     tree_menu::{self, MenuItem},
 };
 use crate::Message;
-use crate::icons::Icon;
+use crate::icons::{Icon, project_logo};
 use crate::model::{Divider, Edge, PaneAction, PaneMenu, Regions, TAB_HEIGHT, TabGroup, Workspace};
 use crate::style::{interface_text, quiet, surface};
 
@@ -156,26 +156,32 @@ pub(super) fn grid(state: &Workspace) -> Element<'_, Message> {
             } else {
                 let multiple = state.tab_groups.len() > 1;
                 let focused = state.active_group == group_id;
-                let title = if multiple {
-                    format!("Group {}", state.group_label(group_id))
+                let (heading, hint) = if multiple {
+                    let title = format!("Group {}", state.group_label(group_id));
+                    let color = if focused { colors.accent } else { colors.tool };
+                    (
+                        column![
+                            Icon::Terminal.draw(color).width(24).height(24),
+                            interface_text(title).color(colors.ink),
+                        ],
+                        "Select a connection or drop a tab here",
+                    )
                 } else {
-                    "RsTerminal".to_owned()
+                    let title = row![
+                        project_logo(),
+                        interface_text("RsTerminal").color(colors.ink),
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(4);
+                    (
+                        column![title],
+                        "Double-click a connection to open a terminal",
+                    )
                 };
-                let hint = if multiple {
-                    "Select a connection or drop a tab here"
-                } else {
-                    "Double-click a connection to open a terminal"
-                };
-                let empty = column![
-                    Icon::Terminal
-                        .draw(if focused { colors.accent } else { colors.tool })
-                        .width(24)
-                        .height(24),
-                    interface_text(title).color(colors.ink),
-                    interface_text(hint).size(12).color(colors.secondary)
-                ]
-                .spacing(8)
-                .align_x(Alignment::Center);
+                let empty = heading
+                    .push(interface_text(hint).size(12).color(colors.secondary))
+                    .spacing(8)
+                    .align_x(Alignment::Center);
                 let pane = container(empty)
                     .center_x(body.width)
                     .center_y(body.height)

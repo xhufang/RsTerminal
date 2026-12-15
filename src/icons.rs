@@ -3,6 +3,14 @@ use std::sync::OnceLock;
 use iced::Color;
 use iced::widget::{Svg, svg};
 
+pub(crate) fn project_logo() -> Svg<'static> {
+    static LOGO: OnceLock<svg::Handle> = OnceLock::new();
+    let handle = LOGO.get_or_init(|| {
+        svg::Handle::from_memory(include_bytes!("../design/RsTerminal-Icon.svg").as_slice())
+    });
+    svg(handle.clone()).width(24).height(24)
+}
+
 #[cfg(all(windows, target_env = "msvc"))]
 pub(crate) fn set_native_icon(id: iced::window::Id) -> iced::Task<crate::Message> {
     use iced::window::raw_window_handle::RawWindowHandle;
@@ -56,6 +64,7 @@ pub(crate) enum Icon {
     Maximize,
     Restore,
     Fullscreen,
+    ExitFullscreen,
     Edit,
     Filter,
     FolderPlus,
@@ -117,6 +126,7 @@ const GLYPHS: &[(u8, &str)] = &[
         "<rect x='2' y='5' width='9' height='9' rx='1'/><path d='M5 5V3a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-2'/>",
     ),
     (17, "<path d='M1 6V1h5m5 0h5v5m0 5v5h-5m-5 0H1v-5'/>"),
+    (17, "<path d='M1 6H6V1M11 1V6H16M16 11H11V16M6 16V11H1'/>"),
     (
         16,
         "<path d='m10 3 3 3M2 14l3.5-.8L14 4.7 11.3 2 2.8 10.5Z'/>",

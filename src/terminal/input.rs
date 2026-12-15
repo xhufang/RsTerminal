@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use alacritty_terminal::index::Direction;
 use alacritty_terminal::term::TermMode;
@@ -421,7 +422,7 @@ impl Terminal {
             terminal.clear_input = ClearInput::default();
             // Keep this independent of the scrollback, which can evict a long command's prompt.
             if !terminal.awaiting_prompt {
-                terminal.submitted_at_prompt = terminal.history.has_prompt();
+                terminal.command_started = terminal.history.has_prompt().then(Instant::now);
             }
             terminal.awaiting_prompt = true;
             let Emulator { grid, history, .. } = &mut *terminal;

@@ -8,6 +8,8 @@ use crate::model::{CommandHistoryAction, WindowState};
 use crate::style::*;
 use crate::{Message, WindowAction};
 
+const EXIT_FULLSCREEN: (Icon, &str) = (Icon::ExitFullscreen, "Exit fullscreen");
+
 pub(super) fn frame<'a>(
     body: Element<'a, Message>,
     session: Option<(&'static str, String, bool)>,
@@ -29,7 +31,7 @@ pub(super) fn frame<'a>(
         horizontal_rule(colors.rule),
         body,
         horizontal_rule(colors.rule),
-        status_bar(session, colors),
+        status_bar(session, window_state, colors),
     ];
     let window = container(layout)
         .width(Length::Fill)
@@ -123,7 +125,7 @@ fn title_bar(
     let (size_icon, size_label) = match window_state {
         WindowState::Windowed => (Icon::Maximize, "Maximize"),
         WindowState::Maximized => (Icon::Restore, "Restore window"),
-        WindowState::Fullscreen => (Icon::Restore, "Exit fullscreen"),
+        WindowState::Fullscreen => EXIT_FULLSCREEN,
     };
     let action = |icon, width, message, label| {
         control(
@@ -196,6 +198,7 @@ fn title_bar(
 
 fn status_bar(
     session: Option<(&'static str, String, bool)>,
+    window_state: WindowState,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
     let label = |value: &'static str| text(value).size(13).color(colors.secondary);
@@ -220,13 +223,17 @@ fn status_bar(
     } else {
         bar = bar.push(space().width(Length::Fill));
     }
+    let (fullscreen_icon, fullscreen_label) = match window_state {
+        WindowState::Windowed | WindowState::Maximized => (Icon::Fullscreen, "Enter fullscreen"),
+        WindowState::Fullscreen => EXIT_FULLSCREEN,
+    };
     let fullscreen = control(
-        Icon::Fullscreen,
+        fullscreen_icon,
         colors.tool,
         44,
         24,
         Message::Window(WindowAction::Fullscreen),
-        "Toggle fullscreen",
+        fullscreen_label,
         quiet,
     );
     container(bar.push(fullscreen).align_y(Alignment::Center))

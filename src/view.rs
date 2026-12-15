@@ -16,20 +16,24 @@ mod tree_menu;
 
 use std::{fmt::Write, time::Duration};
 
+use iced::time::Instant;
 use iced::widget::{
     Column, button, column, container, keyed_column, mouse_area, opaque, row, scrollable, sensor,
     space, stack, text, text_input, tooltip,
 };
-use iced::{Alignment, Color, Element, Length, Padding, Theme, border, mouse};
+use iced::{Alignment, Color, Element, Length, Padding, Shadow, Theme, Vector, border};
 
 use crate::icons::Icon;
 use crate::model::{
     CommandHistoryAction, CommandHistoryDialog, ConnectionFilter, Management, SessionStatus,
-    SessionTarget, TerminalContinuationAction, TerminalSearch, TreeTarget, Workspace,
+    SessionTarget, TerminalContinuationAction, TerminalSearch, TerminalZoomAction,
+    TerminalZoomPanel, TreeTarget, Workspace,
 };
 use crate::storage::Connection;
 use crate::style::*;
-use crate::terminal::{CELL_HEIGHT, HistorySource, RowNumber, Screen, ScreenRow, Size};
+use crate::terminal::{
+    HistorySource, MONO_ADVANCE, RowNumber, Screen, ScreenRow, Size, TerminalMetrics,
+};
 use crate::{
     COMMAND_HISTORY_CONNECTION_TREE, CONNECTION_TREE, Message, TERMINAL_SEARCH,
     TERMINAL_SEARCH_POSITION,
@@ -219,9 +223,16 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     if let Some(prompt) = &state.close_prompt {
         layers = layers.push(tabs::close_dialog(prompt, state, colors));
     }
-    layers
-        .push(tree_menu::click_position(state.close_prompt.is_some()))
-        .into()
+    layers = layers.push(tree_menu::click_position(state.close_prompt.is_some()));
+    #[cfg(windows)]
+    if state.pending_window_frame().is_some() {
+        // A fresh sensor reports the first redraw even if the resize event already arrived.
+        layers = layers.push(
+            sensor(space().width(Length::Fill).height(Length::Fill))
+                .on_resize(Message::WindowFrameLayout),
+        );
+    }
+    layers.into()
 }
 
 fn sidebar<'a>(state: &'a Workspace, connections: &ConnectionTree<'a>) -> Element<'a, Message> {
@@ -786,8 +797,8 @@ fn connection_contents<'a>(
 fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
     let active = state.active == Some(id);
     let focused = active && state.terminal_focused;
-    let compact = width < 430.0;
     let shift = state.keyboard_modifiers.shift();
+    let ctrl_held = state.keyboard_modifiers.control();
     let session = &state.sessions[&id];
     let show_focus =
         focused && session.is_connected() && state.tab_groups.len() > 1 && !state.group_zoomed;
@@ -939,33 +950,20 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
             )
         },
     );
-    if screen.searchable
-        && let Some(search) = search
-    {
-        let height = if compact { 68 } else { 40 };
-        if active {
-            let bar =
-                terminal_search_bar(id, search, session.search_case_sensitive, compact, colors);
-            layout = layout.push(container(bar).height(height));
-        } else {
-            let title = format!("Find: {}  ·  {}", search.input.query, search.match_count());
-            let bar = container(clipped_text(interface_text(title).color(colors.secondary)))
-                .padding([0, 8])
-                .center_y(height)
-                .style(move |_| surface(colors.title_bar));
-            layout = layout.push(mouse_area(bar).on_press(Message::ResumeTerminalSearch(id)));
-        }
-    }
+    let metrics = state.terminal_metrics;
+    let search = search.filter(|_| screen.searchable);
     let scrolled = screen.is_scrolled();
-    let feedback_at_bottom = !scrolled
-        && screen
-            .continuation_position
-            .or(screen.cursor)
-            .is_some_and(|(row, _)| row < 2);
-    let gutter = terminal_gutter(id, &screen.rows, screen.gutter_digits, colors);
+    let feedback_at_bottom = search.is_some()
+        || (!scrolled
+            && screen
+                .continuation_position
+                .or(screen.cursor)
+                .is_some_and(|(row, _)| row < 2));
+    let gutter = terminal_gutter(id, &screen.rows, screen.gutter_digits, metrics, colors);
     let background = screen.background;
     let content = Element::new(TerminalSurface {
         session: id,
+        metrics,
         tab: session.terminal_id(),
         revision: screen.selection_revision,
         rows: screen.rows,
@@ -986,11 +984,13 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
     let content = if let (Some(draft), Some(tab)) = (&session.continuation, session.terminal_id()) {
         Element::new(terminal_continuation::TerminalContinuation {
             grid: content,
+            metrics,
+            ctrl_held,
             editor: terminal_continuation::editor(
-                id,
-                tab,
+                (id, tab),
                 &draft.content,
                 active,
+                metrics,
                 screen.foreground,
                 background,
                 colors.selected,
@@ -1010,16 +1010,19 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
     };
     let mut grid_layers = stack![content];
     if let (Some(menu), Some(position)) = (completion, screen.completion_position) {
-        grid_layers = grid_layers.push(terminal_completion::anchor(menu, position, colors));
+        grid_layers = grid_layers.push(terminal_completion::anchor(
+            menu, position, metrics, ctrl_held, colors,
+        ));
     }
     let grid = container(grid_layers)
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true)
         .style(move |_| surface(background));
-    let resized = move |size| Message::ResizeTerminal(id, Size::from_pixels(size));
+    let resized = move |size| Message::ResizeTerminal(id, Size::from_pixels(size, metrics));
+    // A zoom changes the PTY grid even when the pane's pixel bounds stay the same.
     let grid = sensor(grid)
-        .key((id, session.terminal_id()))
+        .key((id, session.terminal_id(), metrics))
         .on_show(resized)
         .on_resize(resized);
     let tab = session.terminal_id();
@@ -1053,15 +1056,55 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
         }),
     )
     .on_press(Message::FocusTerminal(id))
-    .on_scroll(move |delta| {
-        let lines = match delta {
-            mouse::ScrollDelta::Lines { y, .. } => y * 3.0,
-            mouse::ScrollDelta::Pixels { y, .. } => y / CELL_HEIGHT,
-        };
-        Message::ScrollTerminal(id, lines.round() as i32)
-    });
+    .on_scroll(move |delta| Message::TerminalWheel(id, delta));
     // Overlay controls and feedback must not resize the PTY or move a draft.
     let mut layers = stack![terminal];
+    let inset = Padding::from(8.0).right(20);
+    let zoom = state
+        .terminal_zoom_panel
+        .filter(|panel| panel.session == id);
+    let mut panels = Column::new()
+        .width(Length::Fill)
+        .padding(inset)
+        .align_x(Alignment::End);
+    if let Some(search) = search {
+        let search_width = (width - inset.x()).clamp(0.0, if active { 540.0 } else { 320.0 });
+        let compact = search_width < 430.0;
+        let search_height = if !active {
+            32.0
+        } else if compact {
+            68.0
+        } else {
+            40.0
+        };
+        let bar = if active {
+            terminal_search_bar(id, search, session.search_case_sensitive, compact, colors)
+        } else {
+            let title = format!("Find: {}  ·  {}", search.input.query, search.match_count());
+            let bar = container(clipped_text(interface_text(title).color(colors.secondary)))
+                .padding([0, 8])
+                .center_y(search_height);
+            mouse_area(bar)
+                .on_press(Message::ResumeTerminalSearch(id))
+                .into()
+        };
+        let panel = container(bar)
+            .width(search_width)
+            .center_y(search_height)
+            .clip(true)
+            .style(move |_| floating_panel(colors.title_bar, colors.rule, 8.0));
+        let mut panel = mouse_area(opaque(panel));
+        if ctrl_held {
+            panel = panel.on_scroll(move |delta| Message::TerminalWheel(id, delta));
+        }
+        panels = panels.push(panel).spacing(8);
+    } else if zoom.is_some() {
+        // Keep the zoom controls' hover state when the search bar opens or closes.
+        panels = panels.push(space());
+    }
+    if let Some(panel) = zoom {
+        panels = panels.push(terminal_zoom_controls(metrics, panel, colors));
+    }
     if scrolled {
         let jump = control(
             Icon::LastMatch,
@@ -1092,7 +1135,7 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
             container(jump)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .padding(Padding::default().right(20).bottom(12))
+                .padding(inset.bottom(12))
                 .align_x(Alignment::End)
                 .align_y(Alignment::End),
         );
@@ -1110,7 +1153,83 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
                 }),
         );
     }
-    layout.push(layers).into()
+    // Keep the controls above the jump button in short splits and give them a
+    // stable position in the widget tree as the user scrolls through history.
+    let mut terminal = stack![layers];
+    if search.is_some() || zoom.is_some() {
+        terminal = terminal.push(panels);
+    }
+    layout.push(terminal).into()
+}
+
+fn terminal_zoom_controls(
+    metrics: TerminalMetrics,
+    panel: TerminalZoomPanel,
+    colors: &'static Colors,
+) -> Element<'static, Message> {
+    let id = panel.session;
+    let zoom = move |action| Message::TerminalZoom(id, action);
+    let adjust = |icon: Icon, step: i8| {
+        let enabled = TerminalMetrics::new(metrics.font_size + f32::from(step)) != metrics;
+        let color = if enabled {
+            colors.ink
+        } else {
+            colors.ink.scale_alpha(0.35)
+        };
+        button(container(icon.draw(color)).center(32))
+            .padding(0)
+            .style(quiet)
+            .on_press_maybe(enabled.then_some(zoom(TerminalZoomAction::Adjust(step))))
+    };
+    let reset = button(
+        container(interface_text("RESET").shaping(text::Shaping::Advanced))
+            .center_x(62)
+            .center_y(32),
+    )
+    .padding(0)
+    .style(move |theme, status| button::Style {
+        text_color: colors.accent,
+        border: border::rounded(16).width(1).color(colors.focus),
+        ..quiet(theme, status)
+    })
+    .on_press(zoom(TerminalZoomAction::Reset));
+    let percent = interface_text(format!("{}%", metrics.scaled(100.0)))
+        .width(Length::Fill)
+        .color(colors.ink);
+    let controls = row![
+        percent,
+        adjust(Icon::Minimize, -1),
+        adjust(Icon::Plus, 1),
+        reset,
+    ]
+    .align_y(Alignment::Center)
+    .spacing(3);
+    let controls = container(controls)
+        .width(236)
+        .padding([6, 12])
+        .style(move |_| floating_panel(colors.panel, colors.rule, 12.0));
+    let controls = mouse_area(opaque(controls))
+        .on_enter(zoom(TerminalZoomAction::Hover(true)))
+        .on_exit(zoom(TerminalZoomAction::Hover(false)))
+        .on_scroll(move |delta| Message::TerminalWheel(id, delta));
+    let deadline = panel.deadline;
+    sensor(controls)
+        .key(deadline)
+        .delay(deadline.saturating_duration_since(Instant::now()))
+        .on_show(move |_| zoom(TerminalZoomAction::Hide(deadline)))
+        .into()
+}
+
+fn floating_panel(background: Color, outline: Color, radius: f32) -> container::Style {
+    container::Style {
+        border: border::rounded(radius).width(1).color(outline),
+        shadow: Shadow {
+            color: Color::BLACK.scale_alpha(0.18),
+            offset: Vector::new(0.0, 3.0),
+            blur_radius: 10.0,
+        },
+        ..surface(background)
+    }
 }
 
 fn scroll_button(theme: &Theme, status: button::Status) -> button::Style {
@@ -1143,14 +1262,17 @@ fn terminal_search_bar<'a>(
     .sized_view(compact, colors, move |action| {
         Message::TerminalSearch(id, action)
     })
+    .into()
 }
 
 fn terminal_gutter(
     session: usize,
     rows: &[ScreenRow],
     digits: u32,
+    metrics: TerminalMetrics,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
+    let number_size = metrics.scaled(11.0);
     let mut numbers = String::new();
     let mut toggles = Column::new().width(18);
     let mut next_button_row = 0;
@@ -1167,8 +1289,8 @@ fn terminal_gutter(
         }
         if let Some((output_line, folded)) = row.fold {
             if index > next_button_row {
-                toggles =
-                    toggles.push(space().height((index - next_button_row) as f32 * CELL_HEIGHT));
+                let gap = (index - next_button_row) as f32 * metrics.cell_height;
+                toggles = toggles.push(space().height(gap));
             }
             let (icon, label) = if folded {
                 (Icon::Right, "Expand output")
@@ -1179,7 +1301,7 @@ fn terminal_gutter(
                 icon,
                 colors.terminal_muted,
                 18,
-                CELL_HEIGHT as u32,
+                metrics.cell_height as u32,
                 Message::ToggleOutput {
                     session,
                     line: output_line,
@@ -1193,10 +1315,10 @@ fn terminal_gutter(
     row![
         text(numbers)
             .font(TERMINAL_FONT)
-            .size(11)
-            .line_height(iced::Pixels(CELL_HEIGHT))
+            .size(number_size)
+            .line_height(iced::Pixels(metrics.cell_height))
             .color(colors.terminal_muted)
-            .width(digits as f32 * 6.6 + 2.0)
+            .width(digits as f32 * number_size * MONO_ADVANCE + 2.0)
             .align_x(Alignment::End)
             .wrapping(text::Wrapping::None),
         toggles,

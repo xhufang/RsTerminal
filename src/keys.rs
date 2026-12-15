@@ -287,7 +287,11 @@ impl Workspace {
                         .selected
                         .map_or(0, |index| (index + 1) % completion.suggestions.len());
                     completion.selected = Some(index);
-                    return view::reveal_terminal_completion(completion.scroll_id(), index);
+                    return view::reveal_terminal_completion(
+                        completion.scroll_id(),
+                        index,
+                        self.terminal_metrics,
+                    );
                 }
                 Key::Named(Named::ArrowUp) => {
                     let index = completion
@@ -295,7 +299,11 @@ impl Workspace {
                         .and_then(|index| index.checked_sub(1))
                         .unwrap_or(completion.suggestions.len() - 1);
                     completion.selected = Some(index);
-                    return view::reveal_terminal_completion(completion.scroll_id(), index);
+                    return view::reveal_terminal_completion(
+                        completion.scroll_id(),
+                        index,
+                        self.terminal_metrics,
+                    );
                 }
                 Key::Named(Named::Enter) => {
                     if let Some(index) = completion.selected {

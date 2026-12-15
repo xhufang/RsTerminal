@@ -9,16 +9,16 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::Message;
 use crate::model::TerminalCompletion;
-use crate::style::{
-    Colors, TERMINAL_FONT, TERMINAL_FONT_SIZE, quiet, scroll_thumb, selected, surface,
-};
-use crate::terminal::{CELL_HEIGHT, CELL_WIDTH};
+use crate::style::{Colors, TERMINAL_FONT, quiet, scroll_thumb, selected, surface};
+use crate::terminal::TerminalMetrics;
 
 const ROW_HEIGHT: f32 = 24.0;
 
 pub(super) fn anchor<'a>(
     completion: &'a TerminalCompletion,
-    position: (usize, usize),
+    (row, column): (usize, usize),
+    metrics: TerminalMetrics,
+    ctrl_held: bool,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
     let widest = completion
@@ -27,17 +27,22 @@ pub(super) fn anchor<'a>(
         .map(|suggestion| suggestion.command().width())
         .max()
         .unwrap_or_default();
-    let content = responsive(move |space| panel(completion, colors, widest, space))
+    let content = responsive(move |space| panel(completion, colors, metrics, widest, space))
         .width(Length::Shrink)
         .height(Length::Shrink);
     Element::new(Anchor {
-        position,
+        zoom_session: ctrl_held.then_some(completion.session),
+        offset: Vector::new(
+            column as f32 * metrics.cell_width,
+            (row + 1) as f32 * metrics.cell_height,
+        ),
         content: content.into(),
     })
 }
 
 struct Anchor<'a> {
-    position: (usize, usize),
+    zoom_session: Option<usize>,
+    offset: Vector,
     content: Element<'a, Message>,
 }
 
@@ -84,12 +89,12 @@ impl Widget<Message, Theme, Renderer> for Anchor<'_> {
         translation: Vector,
     ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
         let bounds = layout.bounds();
-        let (row, column) = self.position;
         let offset = Vector::new(
-            (column as f32 * CELL_WIDTH).min(bounds.width),
-            ((row + 1) as f32 * CELL_HEIGHT).min(bounds.height),
+            self.offset.x.min(bounds.width),
+            self.offset.y.min(bounds.height),
         );
         Some(overlay::Element::new(Box::new(Popup {
+            zoom_session: self.zoom_session,
             anchor: layout.position() + translation + offset,
             grid_width: bounds.width,
             content: self.content.as_widget_mut(),
@@ -99,6 +104,7 @@ impl Widget<Message, Theme, Renderer> for Anchor<'_> {
 }
 
 struct Popup<'a> {
+    zoom_session: Option<usize>,
     anchor: Point,
     grid_width: f32,
     content: &'a mut dyn Widget<Message, Theme, Renderer>,
@@ -157,6 +163,14 @@ impl overlay::Overlay<Message, Theme, Renderer> for Popup<'_> {
         shell: &mut Shell<'_, Message>,
     ) {
         let bounds = layout.bounds();
+        if let Some(id) = self.zoom_session
+            && let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
+            && cursor.is_over(bounds)
+        {
+            shell.publish(Message::TerminalWheel(id, *delta));
+            shell.capture_event();
+            return;
+        }
         self.content.update(
             self.tree, event, layout, cursor, renderer, clipboard, shell, &bounds,
         );
@@ -195,6 +209,7 @@ impl overlay::Overlay<Message, Theme, Renderer> for Popup<'_> {
 fn panel<'a>(
     completion: &'a TerminalCompletion,
     colors: &'static Colors,
+    metrics: TerminalMetrics,
     widest: usize,
     space: Size,
 ) -> Element<'a, Message> {
@@ -205,25 +220,28 @@ fn panel<'a>(
     const SCROLLBAR_SPACING: f32 = 3.0;
 
     let total = completion.suggestions.len();
-    let rows_that_fit = ((space.height - 2.0 * INSET) / ROW_HEIGHT).floor().max(1.0) as usize;
+    let row_height = metrics.scaled(ROW_HEIGHT);
+    let rows_that_fit = ((space.height - 2.0 * INSET) / row_height).floor().max(1.0) as usize;
     let count = total.min(VISIBLE_ROWS).min(rows_that_fit);
-    let height = (count as f32 * ROW_HEIGHT + 2.0 * INSET).min(space.height);
-    let scrolls = total as f32 * ROW_HEIGHT + 2.0 * INSET > height;
+    let height = (count as f32 * row_height + 2.0 * INSET).min(space.height);
+    let scrolls = total as f32 * row_height + 2.0 * INSET > height;
     let mut text_margin = 2.0 * (INSET + ROW_PADDING + 1.0);
     if scrolls {
         text_margin += SCROLLBAR_WIDTH + SCROLLBAR_SPACING;
     }
-    let width = space
-        .width
-        .min((widest as f32 * CELL_WIDTH + text_margin).ceil().max(360.0));
-    let label_columns = ((width - text_margin) / CELL_WIDTH).max(0.0) as usize;
+    let width = space.width.min(
+        (widest as f32 * metrics.cell_width + text_margin)
+            .ceil()
+            .max(360.0),
+    );
+    let label_columns = ((width - text_margin) / metrics.cell_width).max(0.0) as usize;
 
     let mut commands = Column::new();
     for (index, suggestion) in completion.suggestions.iter().enumerate() {
         let label = container(
             text(completion_label(suggestion.command(), label_columns))
                 .font(TERMINAL_FONT)
-                .size(TERMINAL_FONT_SIZE)
+                .size(metrics.font_size)
                 .wrapping(iced::widget::text::Wrapping::None),
         )
         .width(Length::Fill)
@@ -231,7 +249,7 @@ fn panel<'a>(
         commands = commands.push(
             button(label)
                 .width(Length::Fill)
-                .height(ROW_HEIGHT)
+                .height(row_height)
                 .padding([2.0, ROW_PADDING])
                 .style(if completion.selected == Some(index) {
                     selected
@@ -271,7 +289,11 @@ fn panel<'a>(
         .into()
 }
 
-pub(crate) fn reveal_terminal_completion(id: Id, index: usize) -> Task<Message> {
+pub(crate) fn reveal_terminal_completion(
+    id: Id,
+    index: usize,
+    metrics: TerminalMetrics,
+) -> Task<Message> {
     use widget::{
         Operation,
         operation::scrollable::{AbsoluteOffset, Scrollable},
@@ -280,6 +302,7 @@ pub(crate) fn reveal_terminal_completion(id: Id, index: usize) -> Task<Message> 
     struct RevealRow {
         id: Id,
         top: f32,
+        height: f32,
     }
 
     impl Operation<Message> for RevealRow {
@@ -298,7 +321,7 @@ pub(crate) fn reveal_terminal_completion(id: Id, index: usize) -> Task<Message> 
             if id != Some(&self.id) {
                 return;
             }
-            let bottom = self.top + ROW_HEIGHT;
+            let bottom = self.top + self.height;
             let offset = if self.top < translation.y {
                 self.top
             } else if bottom > translation.y + bounds.height {
@@ -313,9 +336,11 @@ pub(crate) fn reveal_terminal_completion(id: Id, index: usize) -> Task<Message> 
         }
     }
 
+    let height = metrics.scaled(ROW_HEIGHT);
     widget::operate(RevealRow {
         id,
-        top: index as f32 * ROW_HEIGHT,
+        top: index as f32 * height,
+        height,
     })
 }
 

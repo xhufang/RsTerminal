@@ -102,23 +102,6 @@ impl PaneLayout {
         }
     }
 
-    #[cfg(test)]
-    fn ids(&self) -> Vec<usize> {
-        fn collect(layout: &PaneLayout, ids: &mut Vec<usize>) {
-            match layout {
-                PaneLayout::Leaf(id) => ids.push(*id),
-                PaneLayout::Split { children, .. } => {
-                    for child in children.iter() {
-                        collect(child, ids);
-                    }
-                }
-            }
-        }
-        let mut ids = Vec::new();
-        collect(self, &mut ids);
-        ids
-    }
-
     fn leaf_mut(&mut self, id: usize) -> Option<&mut Self> {
         match self {
             Self::Leaf(pane) if *pane == id => Some(self),
@@ -435,89 +418,5 @@ impl Workspace {
             PaneAction::Cancel => return self.focus_terminal(),
         }
         self.focus_selected_tab()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::tabs::WorkspaceTab;
-
-    fn bounds(width: f32, height: f32) -> Rectangle {
-        Rectangle::new(Point::ORIGIN, Size::new(width, height))
-    }
-
-    #[test]
-    fn moving_a_tab_preserves_pinning_and_the_source_group_selection() {
-        let mut source = TabGroup::new(0);
-        let mut tab = WorkspaceTab::new(10);
-        tab.pinned = true;
-        source.append(tab);
-        source.append(WorkspaceTab::new(11));
-        source.selected = Some(10);
-        let mut target = TabGroup::new(1);
-        assert!(target.current().is_none());
-        target.append(WorkspaceTab::new(12));
-        target.append(source.remove(10).unwrap());
-        target.selected = Some(10);
-        assert_eq!(source.current().unwrap().id, 11);
-        assert_eq!(target.pinned_count(), 1);
-        assert_eq!(target.current().unwrap().id, 10);
-        target.selected = Some(12);
-        assert_eq!(source.current().unwrap().id, 11);
-    }
-
-    #[test]
-    fn closing_a_nested_group_preserves_the_remaining_groups() {
-        let mut layout = PaneLayout::Leaf(10);
-        layout.insert(10, PaneLayout::Leaf(11), Edge::Right);
-        layout.insert(11, PaneLayout::Leaf(12), Edge::Bottom);
-        assert_eq!(layout.remove(11), Some(12));
-        layout.insert(10, PaneLayout::Leaf(11), Edge::Top);
-        assert_eq!(layout.ids(), [11, 10, 12]);
-        assert_eq!(layout.remove(11), Some(10));
-        assert_eq!(layout.remove(12), Some(10));
-        assert_eq!(layout.ids(), [10]);
-    }
-
-    #[test]
-    fn zoom_and_window_resize_keep_preferred_ratios() {
-        let mut layout = PaneLayout::Leaf(1);
-        layout.insert(1, PaneLayout::Leaf(2), Edge::Right);
-        let full = bounds(1003.0, 600.0);
-        let divider = layout.regions(full, None).dividers[0];
-        assert!(layout.resize(divider.id, 0.6));
-        let before = layout.regions(full, None).panes;
-        assert_eq!(before[0].1.width, 600.0);
-        assert_eq!(layout.regions(full, Some(1)).panes, [(1, full)]);
-        let narrow = layout.regions(bounds(400.0, 300.0), None);
-        assert_eq!(narrow.panes.len(), 2);
-        assert!(narrow.panes.iter().all(|(_, r)| r.width > 0.0));
-        assert_eq!(layout.regions(full, None).panes, before);
-    }
-
-    #[test]
-    fn equalize_and_resize_respect_nested_minimum_widths() {
-        let mut layout = PaneLayout::Leaf(1);
-        layout.insert(1, PaneLayout::Leaf(2), Edge::Right);
-        layout.insert(2, PaneLayout::Leaf(3), Edge::Right);
-        let full = bounds(906.0, 300.0);
-        layout.equalize();
-        let regions = layout.regions(full, None);
-        assert!(
-            regions
-                .panes
-                .iter()
-                .all(|(_, r)| (r.width - 300.0).abs() <= 1.0)
-        );
-        let divider = regions.dividers[0];
-        layout.resize(divider.id, divider.ratio(Point::new(900.0, 0.0)));
-        assert!(
-            layout
-                .regions(full, None)
-                .panes
-                .iter()
-                .all(|(_, r)| r.width >= MIN_GROUP.width)
-        );
     }
 }

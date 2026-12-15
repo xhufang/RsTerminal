@@ -1,4 +1,4 @@
-use iced::widget::{button, column, container, mouse_area, row, text_input, tooltip};
+use iced::widget::{Container, button, column, container, mouse_area, row, text_input, tooltip};
 use iced::{Alignment, Element, Length, mouse};
 
 use crate::Message;
@@ -27,6 +27,8 @@ impl<'a> SearchBar<'a> {
         message: impl Fn(SearchAction) -> Message + Copy + 'a,
     ) -> Element<'a, Message> {
         self.sized_view(false, colors, message)
+            .style(move |_| surface(colors.title_bar))
+            .into()
     }
 
     pub(super) fn sized_view(
@@ -34,7 +36,7 @@ impl<'a> SearchBar<'a> {
         compact: bool,
         colors: &'static Colors,
         message: impl Fn(SearchAction) -> Message + Copy + 'a,
-    ) -> Element<'a, Message> {
+    ) -> Container<'a, Message> {
         let query = text_input(self.placeholder, &self.input.query)
             .id(self.query_id)
             .font(UI_FONT)
@@ -104,11 +106,7 @@ impl<'a> SearchBar<'a> {
                 .spacing(6)
                 .into()
         };
-        container(content)
-            .padding([5, 8])
-            .width(Length::Fill)
-            .style(move |_| surface(colors.title_bar))
-            .into()
+        container(content).padding([5, 8]).width(Length::Fill)
     }
 
     fn count(

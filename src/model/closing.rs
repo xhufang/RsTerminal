@@ -179,6 +179,9 @@ impl Workspace {
         {
             eprintln!("{error}");
         }
+        if let Err(error) = storage::save_terminal_font_size(self.terminal_metrics.font_size) {
+            eprintln!("{error}");
+        }
         window::oldest().and_then(|id| WindowAction::Close.perform(id))
     }
 }

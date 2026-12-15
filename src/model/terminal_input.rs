@@ -1,6 +1,8 @@
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use iced::keyboard::{Modifiers, key::Physical};
+use iced::mouse::ScrollDelta;
+use iced::time::{Duration, Instant};
 use iced::widget::{Id, operation, text_editor};
 use iced::{Point, Task, clipboard};
 use uuid::Uuid;
@@ -8,21 +10,38 @@ use uuid::Uuid;
 use super::{Session, Workspace};
 use crate::editor_caret::{EditorContent, perform_editor_action};
 use crate::ssh::MAX_INPUT_BYTES;
+use crate::style::TERMINAL_FONT_SIZE;
 use crate::terminal::keyboard::KeyInput;
 use crate::terminal::paste_setup::{self, Reply};
 use crate::terminal::{
     CommandSelection, CommandSelectionTarget, ContinuationOrigin, HistorySource, Input,
-    MouseSelection, SelectionPoint, Suggestion, Terminal,
+    MouseSelection, SelectionPoint, Suggestion, Terminal, TerminalMetrics,
 };
 use crate::{Message, TERMINAL_FOCUS, TERMINAL_SEND_TEXT};
 #[cfg(windows)]
 use crate::{storage, terminal::WindowsShell};
 
+const ZOOM_HIDE_DELAY: Duration = Duration::from_millis(1500);
 const LOCAL_MULTILINE_REQUIRED: &str = "Enable multiline input for this local shell.";
 const PASTE_SETUP_WAITING_PROMPT: &str =
     "Bracketed paste setup timed out. Waiting for the shell prompt.";
 const CONTINUATION_RESTORE_FAILED: &str =
     "The original command could not be restored. Press Esc again to discard the draft.";
+
+#[derive(Clone, Copy)]
+pub(crate) struct TerminalZoomPanel {
+    pub session: usize,
+    pub deadline: Instant,
+    hovered: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TerminalZoomAction {
+    Adjust(i8),
+    Reset,
+    Hover(bool),
+    Hide(Instant),
+}
 
 #[derive(Clone, Debug)]
 pub(crate) enum TerminalSendAction {
@@ -136,6 +155,81 @@ impl TerminalCompletion {
 }
 
 impl Workspace {
+    pub fn set_keyboard_modifiers(&mut self, modifiers: Modifiers) {
+        self.keyboard_modifiers = modifiers;
+        if !modifiers.control() {
+            self.terminal_zoom_remainder = 0.0;
+        }
+    }
+
+    pub fn terminal_wheel(&mut self, id: usize, delta: ScrollDelta) {
+        if !self.pane_visible(id) {
+            return;
+        }
+        if self.keyboard_modifiers.control() {
+            // Accumulate precision wheel events without resizing the PTY for each fraction.
+            let steps = match delta {
+                ScrollDelta::Lines { y, .. } => y,
+                ScrollDelta::Pixels { y, .. } => y / 40.0,
+            };
+            if steps * self.terminal_zoom_remainder < 0.0 {
+                self.terminal_zoom_remainder = 0.0;
+            }
+            self.terminal_zoom_remainder += steps;
+            let whole = self.terminal_zoom_remainder.trunc();
+            if whole != 0.0 {
+                self.terminal_zoom_remainder -= whole;
+                self.set_terminal_zoom(id, self.terminal_metrics.font_size + whole);
+            }
+        } else if let Some(screen) = self.sessions.get(&id).and_then(|s| s.screen.as_ref()) {
+            let lines = match delta {
+                ScrollDelta::Lines { y, .. } => y * 3.0,
+                ScrollDelta::Pixels { y, .. } => y / self.terminal_metrics.cell_height,
+            };
+            screen.scroll(Scroll::Delta(lines.round() as i32));
+        }
+    }
+
+    fn set_terminal_zoom(&mut self, id: usize, font_size: f32) {
+        self.terminal_metrics = TerminalMetrics::new(font_size);
+        self.terminal_zoom_panel = Some(TerminalZoomPanel {
+            session: id,
+            deadline: Instant::now() + ZOOM_HIDE_DELAY,
+            hovered: self
+                .terminal_zoom_panel
+                .is_some_and(|panel| panel.session == id && panel.hovered),
+        });
+    }
+
+    pub fn terminal_zoom_action(&mut self, id: usize, action: TerminalZoomAction) {
+        let Some(panel) = self
+            .terminal_zoom_panel
+            .as_mut()
+            .filter(|p| p.session == id)
+        else {
+            return;
+        };
+        let font_size = match action {
+            TerminalZoomAction::Adjust(step) => self.terminal_metrics.font_size + f32::from(step),
+            TerminalZoomAction::Reset => TERMINAL_FONT_SIZE,
+            TerminalZoomAction::Hover(hovered) => {
+                panel.hovered = hovered;
+                if !hovered {
+                    panel.deadline = Instant::now() + ZOOM_HIDE_DELAY;
+                }
+                return;
+            }
+            TerminalZoomAction::Hide(deadline) => {
+                if !panel.hovered && panel.deadline == deadline {
+                    self.terminal_zoom_panel = None;
+                }
+                return;
+            }
+        };
+        self.terminal_zoom_remainder = 0.0;
+        self.set_terminal_zoom(id, font_size);
+    }
+
     fn terminal_recommendations(&self, id: usize) -> Option<(Uuid, &Terminal)> {
         if !self.terminal_focused || !self.terminal_available(id) {
             return None;
