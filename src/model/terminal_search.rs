@@ -111,10 +111,9 @@ impl Session {
             canceled: token.clone(),
             task: worker.abort_handle(),
         });
-        Task::perform(
-            async move { worker.await.ok().flatten() },
-            move |update| Message::TerminalSearchFinished { id, token, update },
-        )
+        Task::perform(async move { worker.await.ok().flatten() }, move |update| {
+            Message::TerminalSearchFinished { id, token, update }
+        })
     }
 }
 
