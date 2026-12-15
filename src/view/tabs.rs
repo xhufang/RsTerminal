@@ -73,7 +73,12 @@ pub(super) fn tab_bar<'a>(
             border: border::rounded(4),
             ..surface(color)
         });
-        let mut title = row![dot, clipped_text(interface_text(name).color(colors.ink))]
+        let name_color = if !focused && session.screen.as_ref().is_some_and(|s| s.has_activity()) {
+            colors.tab_activity
+        } else {
+            colors.ink
+        };
+        let mut title = row![dot, clipped_text(interface_text(name).color(name_color))]
             .spacing(7)
             .align_y(Alignment::Center);
         if tab.pinned {

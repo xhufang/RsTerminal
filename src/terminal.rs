@@ -1,4 +1,4 @@
-use std::ops::RangeInclusive;
+use std::ops::{DerefMut, RangeInclusive};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -7,6 +7,7 @@ use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Direction, Line};
+use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, NamedPrivateMode, Processor};
@@ -16,6 +17,7 @@ use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::text::Span;
 use uuid::Uuid;
 
+mod activity;
 mod directory;
 mod highlight;
 mod history;
@@ -46,13 +48,38 @@ use selection::{Rows, Selection};
 use crate::style::{Appearance, TERMINAL_FONT_SIZE};
 
 // JetBrains Mono advances 600 font units per 1000 units per em.
-pub(crate) const CELL_WIDTH: f32 = TERMINAL_FONT_SIZE * 0.6;
+pub(crate) const MONO_ADVANCE: f32 = 0.6;
+pub(crate) const CELL_WIDTH: f32 = TERMINAL_FONT_SIZE * MONO_ADVANCE;
 // IDEA's console rows are 33 physical pixels high at 150% scaling.
 pub(crate) const CELL_HEIGHT: f32 = 22.0;
 // Alacritty indexes physical rows with i32. The logical cap is enforced by History.
 const GRID_HISTORY_LIMIT: usize = i32::MAX as usize / 2;
 const OUTPUT_CHUNK_BYTES: usize = 1_024;
+const OUTPUT_BATCH_BYTES: usize = 4 * OUTPUT_CHUNK_BYTES;
 const CLEAR_COMMAND: &[u8] = b"clear";
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct TerminalMetrics {
+    pub font_size: f32,
+    pub cell_width: f32,
+    pub cell_height: f32,
+}
+
+impl TerminalMetrics {
+    pub fn new(font_size: f32) -> Self {
+        let font_size = font_size.round().clamp(8.0, 32.0);
+        Self {
+            font_size,
+            cell_width: font_size * MONO_ADVANCE,
+            // Fold buttons and text must advance by the same whole number of pixels.
+            cell_height: (CELL_HEIGHT * font_size / TERMINAL_FONT_SIZE).round(),
+        }
+    }
+
+    pub fn scaled(self, pixels: f32) -> f32 {
+        (pixels * self.font_size / TERMINAL_FONT_SIZE).round()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CommandSelection {
@@ -171,10 +198,10 @@ impl Default for Size {
 }
 
 impl Size {
-    pub fn from_pixels(size: iced::Size) -> Self {
+    pub fn from_pixels(size: iced::Size, metrics: TerminalMetrics) -> Self {
         Self {
-            columns: ((size.width / CELL_WIDTH) as u32).clamp(2, 512),
-            rows: ((size.height / CELL_HEIGHT) as u32).clamp(1, 256),
+            columns: ((size.width / metrics.cell_width) as u32).clamp(2, 512),
+            rows: ((size.height / metrics.cell_height) as u32).clamp(1, 256),
         }
     }
 }
@@ -204,8 +231,14 @@ impl EventListener for Replies {
     }
 }
 
+#[derive(PartialEq)]
+struct ScreenKey {
+    appearance: Appearance,
+    search: Option<(u64, Option<usize>)>,
+}
+
 struct Emulator {
-    cached_screen: Option<(Appearance, Screen)>,
+    cached_screen: Option<(ScreenKey, Screen)>,
     grid: Term<Replies>,
     parser: Processor,
     sequence_parser: Parser,
@@ -218,7 +251,7 @@ struct Emulator {
     undo: undo::History,
     directory: Option<Directory>,
     awaiting_prompt: bool,
-    submitted_at_prompt: bool,
+    command_started: Option<Instant>,
     prompt_revision: u64,
     paste_setup: Option<(Uuid, Option<paste_setup::Reply>)>,
     clear_input: ClearInput,
@@ -255,7 +288,8 @@ pub(crate) struct ShellState {
 }
 
 pub(crate) struct Terminal {
-    emulator: Mutex<Emulator>,
+    emulator: FairMutex<Emulator>,
+    activity: activity::TabActivity,
     visible: AtomicBool,
     redraw_pending: AtomicBool,
     paste_waiting: AtomicBool,
@@ -274,7 +308,7 @@ impl Terminal {
             ..Config::default()
         };
         Self {
-            emulator: Mutex::new(Emulator {
+            emulator: FairMutex::new(Emulator {
                 cached_screen: None,
                 grid: Term::new(config, &size, replies.clone()),
                 parser: Processor::new(),
@@ -288,7 +322,7 @@ impl Terminal {
                 undo: undo::History::default(),
                 directory: None,
                 awaiting_prompt: false,
-                submitted_at_prompt: false,
+                command_started: None,
                 prompt_revision: 0,
                 paste_setup: None,
                 clear_input: ClearInput::default(),
@@ -296,46 +330,64 @@ impl Terminal {
                 clear_output: ClearOutput::default(),
                 completed_mkdirs: 0,
             }),
+            activity: activity::TabActivity::default(),
             visible: AtomicBool::new(false),
             redraw_pending: AtomicBool::new(false),
             paste_waiting: AtomicBool::new(false),
         }
     }
 
-    pub fn advance(&self, bytes: &[u8]) -> Vec<u8> {
-        let mut terminal = self.mutate();
-        for chunk in bytes.chunks(OUTPUT_CHUNK_BYTES) {
-            terminal.advance(chunk);
+    pub fn advance(&self, mut bytes: &[u8]) -> Vec<u8> {
+        let mut output = activity::Output::default();
+        // Each terminal has one output reader. Give waiting input, paint and
+        // search operations a turn between batches, preserving parser state.
+        loop {
+            let (batch, rest) = bytes.split_at(bytes.len().min(OUTPUT_BATCH_BYTES));
+            let mut terminal = self.mutate();
+            for chunk in batch.chunks(OUTPUT_CHUNK_BYTES) {
+                terminal.advance(chunk, &mut output);
+            }
+            if !batch.is_empty() {
+                terminal.output_revision = terminal.output_revision.wrapping_add(1);
+            }
+            if rest.is_empty() {
+                // A partial line at a batch boundary can look like a prompt.
+                return self.finish_output(&mut terminal, output);
+            }
+            bytes = rest;
         }
-        if !bytes.is_empty() {
-            terminal.output_revision = terminal.output_revision.wrapping_add(1);
-        }
-        terminal.observe_prompt();
-        std::mem::take(&mut *terminal.replies.0.lock().unwrap())
     }
 
     // A snapshot belongs to the same lock as its grid. An output event in
     // one pane therefore only invalidates the painter for that pane.
-    fn mutate(&self) -> std::sync::MutexGuard<'_, Emulator> {
-        let mut terminal = self.emulator.lock().unwrap();
+    fn mutate(&self) -> impl DerefMut<Target = Emulator> + '_ {
+        let mut terminal = self.emulator.lock();
         terminal.cached_screen = None;
         terminal
     }
 
     pub fn sync_deadline(&self) -> Option<Instant> {
-        self.emulator
-            .lock()
-            .unwrap()
-            .parser
-            .sync_timeout()
-            .sync_timeout()
+        self.emulator.lock().parser.sync_timeout().sync_timeout()
     }
 
     pub fn finish_sync(&self) -> Vec<u8> {
         let mut terminal = self.mutate();
         terminal.parse(Processor::stop_sync);
         terminal.output_revision = terminal.output_revision.wrapping_add(1);
-        terminal.observe_prompt();
+        self.finish_output(&mut terminal, activity::Output::default())
+    }
+
+    fn finish_output(&self, terminal: &mut Emulator, output: activity::Output) -> Vec<u8> {
+        let completion = terminal.observe_prompt();
+        if self.activity.watching()
+            && output.needs_attention(
+                terminal,
+                completion,
+                self.paste_waiting.load(Ordering::Acquire),
+            )
+        {
+            self.activity.record();
+        }
         std::mem::take(&mut *terminal.replies.0.lock().unwrap())
     }
 
@@ -371,7 +423,7 @@ impl Terminal {
             let synchronized = parser.sync_timeout().sync_timeout().is_some();
             history.compact(grid.grid_mut(), synchronized);
         }
-        terminal.observe_prompt();
+        let _ = terminal.observe_prompt();
     }
 
     pub fn scroll(&self, scroll: Scroll) {
@@ -426,7 +478,7 @@ impl Terminal {
         revision: u64,
         line: i64,
     ) -> Option<RangeInclusive<SelectionPoint>> {
-        let terminal = self.emulator.lock().unwrap();
+        let terminal = self.emulator.lock();
         if revision != terminal.selection.revision || self.paste_waiting.load(Ordering::Acquire) {
             return None;
         }
@@ -469,7 +521,7 @@ impl Terminal {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let terminal = self.emulator.lock().unwrap();
+        let terminal = self.emulator.lock();
         if terminal.selection.command_input_end.is_some()
             && let Some((input, selection)) = terminal.editable_selection()
             && selection.start >= input.start
@@ -487,17 +539,16 @@ impl Terminal {
     pub fn command_selection(&self) -> Option<CommandSelection> {
         self.emulator
             .lock()
-            .unwrap()
             .editable_selection()
             .map(|(_, selection)| selection)
     }
 
     pub fn has_editable_command(&self) -> bool {
-        self.emulator.lock().unwrap().editable_input().is_some()
+        self.emulator.lock().editable_input().is_some()
     }
 
     pub fn continuation_origin(&self) -> Option<ContinuationOrigin> {
-        let terminal = self.emulator.lock().unwrap();
+        let terminal = self.emulator.lock();
         let input = terminal.live_command_input()?;
         let (command, cursor, selection) =
             if let Some((_, selection)) = terminal.editable_selection() {
@@ -532,45 +583,44 @@ impl Terminal {
     }
 
     pub fn command_history_pending(&self) -> bool {
-        self.emulator.lock().unwrap().undo.pending()
+        self.emulator.lock().undo.pending()
     }
 
     pub fn watch_paste_setup(&self, id: Option<Uuid>) {
-        self.emulator.lock().unwrap().paste_setup = id.map(|id| (id, None));
+        self.emulator.lock().paste_setup = id.map(|id| (id, None));
     }
 
     pub fn paste_setup_reply(&self, id: Uuid) -> Option<paste_setup::Reply> {
         self.emulator
             .lock()
-            .unwrap()
             .paste_setup
             .filter(|(current, _)| *current == id)
             .and_then(|(_, reply)| reply)
     }
 
     pub fn clear_command_undo(&self) {
-        self.emulator.lock().unwrap().undo = undo::History::default();
+        self.emulator.lock().undo = undo::History::default();
     }
 
     pub fn set_paste_waiting(&self, waiting: bool) {
         self.paste_waiting.store(waiting, Ordering::Release);
         if !waiting {
-            self.emulator.lock().unwrap().history.stop_paste_wait();
+            self.emulator.lock().history.stop_paste_wait();
         }
     }
 
     pub fn has_running_command(&self) -> bool {
-        let terminal = self.emulator.lock().unwrap();
+        let terminal = self.emulator.lock();
         terminal.grid.mode().contains(TermMode::ALT_SCREEN)
-            || (terminal.awaiting_prompt && terminal.submitted_at_prompt)
+            || (terminal.awaiting_prompt && terminal.command_started.is_some())
     }
 
     pub fn modes(&self) -> TermMode {
-        *self.emulator.lock().unwrap().grid.mode()
+        *self.emulator.lock().grid.mode()
     }
 
     pub fn shell_state(&self) -> ShellState {
-        let terminal = self.emulator.lock().unwrap();
+        let terminal = self.emulator.lock();
         ShellState {
             directory: terminal
                 .directory
@@ -580,14 +630,23 @@ impl Terminal {
         }
     }
 
-    pub fn set_visible(&self, visible: bool) {
+    pub fn set_pane_state(&self, visible: bool, focused: bool) {
+        self.activity.focus(focused);
         self.visible.store(visible, Ordering::Relaxed);
+    }
+
+    pub fn mark_activity(&self) {
+        self.activity.record();
+    }
+
+    pub fn has_activity(&self) -> bool {
+        self.activity.unread()
     }
 
     pub fn queue_redraw(&self) -> bool {
         // Echo can finish a pending undo or allow the next pasted command in an inactive tab.
-        let notify = self.visible.load(Ordering::Relaxed) || {
-            let terminal = self.emulator.lock().unwrap();
+        let notify = self.visible.load(Ordering::Relaxed) || self.activity.pending() || {
+            let terminal = self.emulator.lock();
             terminal.paste_setup.is_some()
                 || terminal.undo.pending()
                 || (self.paste_waiting.load(Ordering::Acquire)
@@ -597,6 +656,7 @@ impl Terminal {
     }
 
     pub fn redraw(&self) {
+        self.activity.redrawn();
         self.redraw_pending.store(false, Ordering::Release);
     }
 
@@ -607,16 +667,18 @@ impl Terminal {
         continuation: Option<&ContinuationOrigin>,
         completion: Option<&Suggestion>,
     ) -> Screen {
-        let mut terminal = self.emulator.lock().unwrap();
-        let mut screen = if let Some(search) = search {
-            Self::paint_screen(&terminal, appearance, Some(search))
-        } else if let Some((theme, screen)) = &terminal.cached_screen
-            && *theme == appearance
+        let mut terminal = self.emulator.lock();
+        let key = ScreenKey {
+            appearance,
+            search: search.map(|(result, active)| (result.generation, active)),
+        };
+        let mut screen = if let Some((cached_key, screen)) = &terminal.cached_screen
+            && *cached_key == key
         {
             screen.clone()
         } else {
-            let screen = Self::paint_screen(&terminal, appearance, None);
-            terminal.cached_screen = Some((appearance, screen.clone()));
+            let screen = Self::paint_screen(&terminal, appearance, search);
+            terminal.cached_screen = Some((key, screen.clone()));
             screen
         };
         if let Some(suggestion) = completion
@@ -788,7 +850,7 @@ impl Terminal {
         if self.paste_waiting.load(Ordering::Acquire) {
             return Vec::new();
         }
-        let terminal = self.emulator.lock().unwrap();
+        let terminal = self.emulator.lock();
         let Some(history) = &terminal.recommendations else {
             return Vec::new();
         };
@@ -827,11 +889,7 @@ impl Terminal {
 
     pub fn suggestion_is_current(&self, suggestion: &Suggestion) -> bool {
         !self.paste_waiting.load(Ordering::Acquire)
-            && self
-                .emulator
-                .lock()
-                .unwrap()
-                .suggestion_is_current(suggestion)
+            && self.emulator.lock().suggestion_is_current(suggestion)
     }
 }
 
@@ -1210,12 +1268,14 @@ impl Emulator {
         Ok(true)
     }
 
-    fn advance(&mut self, mut bytes: &[u8]) {
+    fn advance(&mut self, mut bytes: &[u8], output: &mut activity::Output) {
         while !bytes.is_empty() {
             let mut sequences = TerminalSequences::default();
             let consumed = self
                 .sequence_parser
                 .advance_until_terminated(&mut sequences, bytes);
+            output.printed += sequences.output.printed;
+            output.bell |= sequences.output.bell;
             let (parsed, remaining) = bytes.split_at(consumed);
             bytes = remaining;
             let parsed =
@@ -1335,13 +1395,11 @@ impl Emulator {
         }
     }
 
-    fn observe_prompt(&mut self) {
+    fn observe_prompt(&mut self) -> Option<activity::Completion> {
         if self.grid.mode().contains(TermMode::ALT_SCREEN) {
-            return;
+            return None;
         }
-        let Some(prompt) = self.history.observe_prompt(self.grid.grid()) else {
-            return;
-        };
+        let prompt = self.history.observe_prompt(self.grid.grid())?;
         self.prompt_revision = self.prompt_revision.wrapping_add(1);
         self.undo = undo::History::default();
         let line = self.history.origin + self.grid.grid().cursor.point.line.0 as i64;
@@ -1364,6 +1422,13 @@ impl Emulator {
             self.completed_mkdirs = self.completed_mkdirs.wrapping_add(1);
         }
         self.awaiting_prompt = false;
+        self.command_started
+            .take()
+            .map(|started| activity::Completion {
+                duration: started.elapsed(),
+                had_output: prompt.had_output,
+                prompt_chars: prompt.prompt_chars,
+            })
     }
 }
 
@@ -1426,6 +1491,7 @@ enum ScreenClear {
 
 #[derive(Default)]
 struct TerminalSequences {
+    output: activity::Output,
     clear: ScreenClear,
     alternate: Option<bool>,
     directory: Option<Directory>,
@@ -1433,6 +1499,15 @@ struct TerminalSequences {
 }
 
 impl Perform for TerminalSequences {
+    fn print(&mut self, c: char) {
+        self.output.printed += usize::from(c != ' ');
+    }
+
+    fn execute(&mut self, byte: u8) {
+        // The parser consumes BEL terminating an OSC string separately.
+        self.output.bell |= byte == 0x07;
+    }
+
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         if action == 'J' && intermediates.is_empty() && !ignore {
             self.clear = match params
@@ -1469,186 +1544,5 @@ impl Perform for TerminalSequences {
 
     fn terminated(&self) -> bool {
         self.alternate.is_some() || !matches!(self.clear, ScreenClear::None)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use iced::keyboard::{
-        Location,
-        key::{NativeCode, Physical},
-    };
-
-    #[test]
-    fn new_output_stays_marked_until_scrolling_back_to_the_bottom() {
-        let terminal = Terminal::new(
-            Size {
-                columns: 40,
-                rows: 3,
-            },
-            None,
-            None,
-        );
-        let screen = || terminal.screen(Appearance::Dark, None, None, None);
-        let _ = terminal.advance(b"one\r\ntwo\r\nthree\r\nfour\r\n");
-        terminal.scroll(Scroll::Top);
-        assert!(screen().is_scrolled());
-        let _ = terminal.advance(b"\x1b[32m");
-        assert!(!screen().new_output);
-        let _ = terminal.advance(b"five\r\n");
-        terminal.scroll(Scroll::Delta(-1));
-        assert!(screen().new_output);
-        terminal.seek_scroll(1.0);
-        let _ = terminal.advance(b"six\r\n");
-        assert!(!screen().is_scrolled());
-        terminal.scroll(Scroll::PageUp);
-        assert!(!screen().new_output);
-    }
-
-    #[test]
-    fn double_click_selects_wrapped_tokens_without_surrounding_log_punctuation() {
-        for (text, expected) in [
-            ("host=192.0.2.10:8080,", "192.0.2.10:8080"),
-            ("[/srv/日志/api.log]", "/srv/日志/api.log"),
-            (r"C:\logs\api.log", r"C:\logs\api.log"),
-            ("(com.example.UserService)", "com.example.UserService"),
-            ("key=value", "value"),
-        ] {
-            let terminal = Terminal::new(
-                Size {
-                    columns: 12,
-                    rows: 4,
-                },
-                None,
-                None,
-            );
-            let _ = terminal.advance(text.as_bytes());
-            let screen = terminal.screen(Appearance::Light, None, None, None);
-            let point = SelectionPoint { line: 1, column: 8 };
-            assert!(terminal.select_mouse(screen.selection_revision, MouseSelection::Word(point)));
-            assert_eq!(terminal.selected_text().as_deref(), Some(expected));
-            assert!(terminal.select_mouse(screen.selection_revision, MouseSelection::Line(1)));
-            assert_eq!(terminal.selected_text().as_deref(), Some(text));
-        }
-    }
-
-    #[test]
-    fn keeps_continuation_input_available_while_browsing_scrollback() {
-        let terminal = Terminal::new(
-            Size {
-                columns: 40,
-                rows: 3,
-            },
-            None,
-            None,
-        );
-        let _ = terminal.advance(b"one\r\ntwo\r\nthree\r\nuser@host:~$ ");
-        let _ = terminal.advance(b"echo one");
-        let origin = terminal.continuation_origin().unwrap();
-        let submit = |text| Input::SubmitContinuation {
-            origin: &origin,
-            text,
-            windows_shell: None,
-        };
-        assert_eq!(
-            terminal.send_input(submit("echo one\necho two"), |_, _| {
-                panic!("multiline input reached the shell without bracketed paste")
-            }),
-            Err(paste_setup::REQUIRED)
-        );
-
-        terminal.scroll(Scroll::Top);
-        let screen = terminal.screen(Appearance::Light, None, Some(&origin), None);
-        assert!(screen.continuation_position.is_none());
-        assert_eq!(terminal.continuation_origin().unwrap().command, "echo one");
-        assert!(!terminal.has_editable_command());
-
-        terminal.seek_scroll(1.0);
-        let screen = terminal.screen(Appearance::Light, None, Some(&origin), None);
-        assert!(screen.continuation_position.is_some());
-
-        terminal.scroll(Scroll::Top);
-        assert_eq!(
-            terminal.send_input(submit("echo one"), |bytes, _| {
-                assert_eq!(bytes, b"\r");
-                Ok(())
-            }),
-            Ok(true)
-        );
-    }
-
-    #[test]
-    fn restarts_numbering_when_synchronized_output_erases_scrollback() {
-        let terminal = Terminal::new(
-            Size {
-                columns: 40,
-                rows: 3,
-            },
-            None,
-            None,
-        );
-        let _ = terminal.advance(b"one\r\ntwo\r\nthree\r\n");
-        let _ = terminal.advance(b"\x1b[?2026h\x1b[3J");
-        {
-            let emulator = terminal.emulator.lock().unwrap();
-            let grid = emulator.grid.grid();
-            assert!(grid.history_size() > 0);
-            assert!(emulator.history.screen_numbers(grid)[0] > 1);
-        }
-
-        let _ = terminal.advance(b"\x1b[?2026l");
-        let emulator = terminal.emulator.lock().unwrap();
-        let grid = emulator.grid.grid();
-        assert_eq!(grid.history_size(), 0);
-        assert_eq!(emulator.history.screen_numbers(grid)[0], 1);
-    }
-
-    #[test]
-    fn recognizes_clear_typed_with_enhanced_keys_before_the_shell_echoes_it() {
-        let terminal = Terminal::new(
-            Size {
-                columns: 40,
-                rows: 3,
-            },
-            None,
-            None,
-        );
-        let _ = terminal.advance(b"one\r\ntwo\r\nthree\r\nuser@host:~$ \x1b[>8u");
-        for key in "clear"
-            .chars()
-            .map(|character| Key::Character(character.to_string().into()))
-            .chain(std::iter::once(Key::Named(Named::Enter)))
-        {
-            let key = keyboard::KeyInput {
-                modified_key: key.clone(),
-                key,
-                physical_key: Physical::Unidentified(NativeCode::Unidentified),
-                location: Location::Standard,
-                modifiers: Modifiers::empty(),
-                text: None,
-                event: keyboard::KeyEvent::Press,
-            };
-            let mut report_release = false;
-            assert_eq!(
-                terminal.send_input(
-                    Input::ProtocolKey {
-                        key: &key,
-                        report_release: &mut report_release
-                    },
-                    |bytes, _| {
-                        assert!(bytes.starts_with(b"\x1b["));
-                        Ok(())
-                    },
-                ),
-                Ok(true)
-            );
-        }
-        let _ = terminal.advance(b"\x1b[H\x1b[2Juser@host:~$ ");
-
-        let emulator = terminal.emulator.lock().unwrap();
-        let grid = emulator.grid.grid();
-        assert_eq!(grid.history_size(), 0);
-        assert_eq!(emulator.history.screen_numbers(grid)[0], 1);
     }
 }

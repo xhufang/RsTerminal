@@ -10,15 +10,15 @@ use iced::{
 
 use crate::editor_caret::{EditorContent, with_continuation_prompt};
 use crate::model::TerminalContinuationAction;
-use crate::style::{TERMINAL_FONT, TERMINAL_FONT_SIZE};
-use crate::terminal::{CELL_HEIGHT, CELL_WIDTH};
+use crate::style::TERMINAL_FONT;
+use crate::terminal::TerminalMetrics;
 use crate::{Message, TERMINAL_FOCUS};
 
 pub(super) fn editor(
-    session: usize,
-    tab: uuid::Uuid,
+    (session, tab): (usize, uuid::Uuid),
     content: &EditorContent,
     active: bool,
+    metrics: TerminalMetrics,
     foreground: Color,
     background: Color,
     selection: Color,
@@ -36,11 +36,11 @@ pub(super) fn editor(
         } else {
             format!("draft-{session}")
         })
-        .min_height(CELL_HEIGHT * content.line_count().clamp(1, 2) as f32)
+        .min_height(metrics.cell_height * content.line_count().clamp(1, 2) as f32)
         .font(TERMINAL_FONT)
-        .size(TERMINAL_FONT_SIZE)
+        .size(metrics.font_size)
         .line_height(iced::advanced::text::LineHeight::Absolute(Pixels(
-            CELL_HEIGHT,
+            metrics.cell_height,
         )))
         .padding(0)
         .style(move |_, _| text_editor::Style {
@@ -60,11 +60,13 @@ pub(super) fn editor(
             }
             Binding::from_key_press(key)
         });
-    with_continuation_prompt(editor, foreground)
+    with_continuation_prompt(editor, foreground, metrics)
 }
 
 pub(super) struct TerminalContinuation<'a> {
     pub grid: Element<'a, Message>,
+    pub metrics: TerminalMetrics,
+    pub ctrl_held: bool,
     pub editor: Element<'a, Message>,
     pub position: Option<(usize, usize)>,
     pub prompt_column: usize,
@@ -73,19 +75,23 @@ pub(super) struct TerminalContinuation<'a> {
     pub background: Color,
 }
 
-fn editor_offset(layout: Layout<'_>, y: f32) -> Vector {
+fn editor_offset(layout: Layout<'_>, y: f32, metrics: TerminalMetrics) -> Vector {
     let input = layout.child(1).bounds();
-    if y < input.y + CELL_HEIGHT {
+    if y < input.y + metrics.cell_height {
         return Vector::ZERO;
     }
-    let left = layout.bounds().x + 2.0 * CELL_WIDTH;
+    let left = layout.bounds().x + 2.0 * metrics.cell_width;
     Vector::new((left - input.x).min(0.0), 0.0)
 }
 
-fn editor_cursor(layout: Layout<'_>, cursor: mouse::Cursor) -> mouse::Cursor {
-    let offset = cursor
-        .position()
-        .map_or(Vector::ZERO, |position| editor_offset(layout, position.y));
+fn editor_cursor(
+    layout: Layout<'_>,
+    cursor: mouse::Cursor,
+    metrics: TerminalMetrics,
+) -> mouse::Cursor {
+    let offset = cursor.position().map_or(Vector::ZERO, |position| {
+        editor_offset(layout, position.y, metrics)
+    });
     cursor - offset
 }
 
@@ -113,8 +119,10 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
     ) -> layout::Node {
         let size = limits.resolve(Length::Fill, Length::Fill, Size::ZERO);
         let (row, column) = self.position.unwrap_or((0, self.prompt_column));
-        let x = (column.max(2) as f32 * CELL_WIDTH).min((size.width - CELL_WIDTH).max(0.0));
-        let y = row as f32 * CELL_HEIGHT;
+        let width = self.metrics.cell_width;
+        let height = self.metrics.cell_height;
+        let x = (column.max(2) as f32 * width).min((size.width - width).max(0.0));
+        let y = row as f32 * height;
         let editor = self.editor.as_widget_mut().layout(
             &mut tree.children[1],
             renderer,
@@ -122,7 +130,7 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
         );
         // Scroll the painted grid with the editor to keep the prompt anchored near the bottom.
         let overflow = (y + editor.size().height - size.height).max(0.0);
-        let shift = ((overflow / CELL_HEIGHT).ceil() * CELL_HEIGHT).min(y);
+        let shift = ((overflow / height).ceil() * height).min(y);
         let grid = self
             .grid
             .as_widget_mut()
@@ -164,7 +172,9 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
     ) {
         let visible = self.position.is_some();
         if matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
-            && (!visible || layout.child(1).bounds().height < layout.bounds().height)
+            && (self.ctrl_held
+                || !visible
+                || layout.child(1).bounds().height < layout.bounds().height)
         {
             return;
         }
@@ -180,7 +190,7 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
             event,
             layout.child(1),
             if visible {
-                editor_cursor(layout, cursor)
+                editor_cursor(layout, cursor, self.metrics)
             } else {
                 mouse::Cursor::Unavailable
             },
@@ -192,7 +202,7 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
         if !input_method_already_enabled
             && let InputMethod::Enabled { cursor, .. } = shell.input_method_mut()
         {
-            *cursor = *cursor + editor_offset(layout, cursor.y);
+            *cursor = *cursor + editor_offset(layout, cursor.y, self.metrics);
         }
     }
 
@@ -210,7 +220,7 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
         self.editor.as_widget().mouse_interaction(
             &tree.children[1],
             layout.child(1),
-            editor_cursor(layout, cursor),
+            editor_cursor(layout, cursor, self.metrics),
             viewport,
             renderer,
         )
@@ -246,14 +256,15 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
         }
         let editor = layout.child(1);
         let input = editor.bounds();
-        let height = input.height.max(self.command_rows as f32 * CELL_HEIGHT);
+        let cell_height = self.metrics.cell_height;
+        let height = input.height.max(self.command_rows as f32 * cell_height);
         let first_row = Rectangle::new(
             Point::new(input.x, input.y),
-            Size::new(bounds.x + bounds.width - input.x, CELL_HEIGHT),
+            Size::new(bounds.x + bounds.width - input.x, cell_height),
         );
         let rest = Rectangle::new(
-            Point::new(bounds.x, input.y + CELL_HEIGHT),
-            Size::new(bounds.width, (height - CELL_HEIGHT).max(0.0)),
+            Point::new(bounds.x, input.y + cell_height),
+            Size::new(bounds.width, (height - cell_height).max(0.0)),
         );
         renderer.with_layer(clip, |renderer| {
             for bounds in [first_row, rest] {
@@ -269,7 +280,7 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
             // rows to the left, while sharing one editor and selection.
             for band in [first_row, rest] {
                 if let Some(visible) = band.intersection(&clip) {
-                    let offset = editor_offset(layout, band.y);
+                    let offset = editor_offset(layout, band.y, self.metrics);
                     renderer.with_layer(visible, |renderer| {
                         renderer.with_translation(offset, |renderer| {
                             self.editor.as_widget().draw(

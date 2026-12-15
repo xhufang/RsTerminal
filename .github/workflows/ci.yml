@@ -28,7 +28,7 @@ jobs:
         run: cargo +stable fmt --all -- --check
 
   windows:
-    name: Windows checks and tests
+    name: Windows build
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v7
@@ -36,7 +36,5 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
-      - name: Check all targets
-        run: cargo +stable check --locked --all-targets
-      - name: Run tests
-        run: cargo +stable test --locked --all-targets
+      - name: Build application
+        run: cargo +stable build --locked

@@ -16,6 +16,8 @@ pub(super) struct ObservedPrompt {
     pub directory: Option<super::Directory>,
     pub ran_mkdir: bool,
     pub submitted_command: Option<String>,
+    pub had_output: bool,
+    pub prompt_chars: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -581,6 +583,7 @@ impl History {
         self.paste_prompt = None;
         let mut ran_mkdir = false;
         let mut submitted_command = None;
+        let mut had_output = false;
         if let Some(command) = self.pending.take() {
             if let Some(start) = self.prompt_end(command.prompt.line) {
                 let text = command.input(grid, self, start, line);
@@ -594,6 +597,7 @@ impl History {
                 output += 1;
             }
             if output < line {
+                had_output = true;
                 self.blocks.push_back(Output {
                     heading: command.prompt.line,
                     output,
@@ -612,6 +616,8 @@ impl History {
             directory,
             ran_mkdir,
             submitted_command,
+            had_output,
+            prompt_chars: text.chars().filter(|&c| c != ' ').count(),
         })
     }
 

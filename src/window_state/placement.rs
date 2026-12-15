@@ -1,4 +1,4 @@
-use iced::window::{Window, raw_window_handle::RawWindowHandle};
+use iced::window::Window;
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -23,10 +23,7 @@ pub(super) struct Placement {
 }
 
 fn current(window: &dyn Window) -> Option<(HWND, WINDOWPLACEMENT)> {
-    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
-        return None;
-    };
-    let hwnd = HWND(handle.hwnd.get() as _);
+    let hwnd = super::hwnd(window)?;
     let mut placement = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
@@ -36,27 +33,28 @@ fn current(window: &dyn Window) -> Option<(HWND, WINDOWPLACEMENT)> {
     Some((hwnd, placement))
 }
 
-pub(super) fn save(window: &dyn Window) {
-    let Some((_, placement)) = current(window) else {
-        return;
-    };
+pub(super) fn capture(window: &dyn Window) -> Option<Placement> {
+    let (_, placement) = current(window)?;
     let rect = placement.rcNormalPosition;
     let maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
         || (placement.showCmd == SW_SHOWMINIMIZED.0 as u32
             && placement.flags.contains(WPF_RESTORETOMAXIMIZED));
-    let saved = Placement {
+    Some(Placement {
         left: rect.left,
         top: rect.top,
         right: rect.right,
         bottom: rect.bottom,
         maximized,
-    };
-    if let Err(error) = storage::save_preference(FILE, &saved) {
-        eprintln!("{error}");
-    }
+    })
 }
 
 impl Placement {
+    pub(super) fn save(&self) {
+        if let Err(error) = storage::save_preference(FILE, self) {
+            eprintln!("{error}");
+        }
+    }
+
     pub(super) fn load() -> Option<Self> {
         storage::load_preference(FILE)
     }

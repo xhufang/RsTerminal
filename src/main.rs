@@ -22,7 +22,6 @@ mod window_state;
 
 use std::sync::{Arc, atomic::AtomicBool};
 
-use alacritty_terminal::grid::Scroll;
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::operation;
 #[cfg(target_os = "windows")]
@@ -32,7 +31,8 @@ use model::{
     AuthChoice, CloseTarget, CommandHistoryAction, ConnectionFilter, Field, FileAction,
     FileMenuAction, GroupChoice, PaneAction, Password, RemoteEditorAction, SearchAction,
     SidebarGroup, SidebarGroupHover, TabAction, TerminalContinuationAction, TerminalMenuAction,
-    TerminalSendAction, TreeAction, TreeIndex, TreeMenu, TreeTarget, WindowState, Workspace,
+    TerminalSendAction, TerminalZoomAction, TreeAction, TreeIndex, TreeMenu, TreeTarget,
+    WindowState, Workspace,
 };
 use terminal::keyboard::{KeyEvent, KeyInput};
 use uuid::Uuid;
@@ -147,6 +147,18 @@ pub(crate) enum Message {
     ScrollTabs(usize, f32),
     ConfirmClose(bool),
     Window(WindowAction),
+    #[cfg(windows)]
+    ChangeWindowState {
+        id: window::Id,
+        current: WindowState,
+        action: WindowAction,
+    },
+    #[cfg(windows)]
+    AwaitWindowFrame(window_state::PendingFrame),
+    #[cfg(windows)]
+    WindowFrameLayout(Size),
+    #[cfg(windows)]
+    WindowTransitionFinished(window::Id, Option<window_state::FullscreenOrigin>),
     ToggleAppearance,
     CommandHistory(CommandHistoryAction),
     #[cfg(windows)]
@@ -291,7 +303,8 @@ pub(crate) enum Message {
         point: terminal::SelectionPoint,
     },
     ResizeTerminal(usize, terminal::Size),
-    ScrollTerminal(usize, i32),
+    TerminalWheel(usize, iced::mouse::ScrollDelta),
+    TerminalZoom(usize, TerminalZoomAction),
     SeekTerminalScroll {
         session: usize,
         tab: Option<Uuid>,
@@ -393,7 +406,17 @@ impl Workspace {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        #[cfg(windows)]
+        if self.window_transition.is_some() && matches!(message, Message::RefreshWindowState(_)) {
+            // WindowTransitionFinished reads the final native state once.
+            return Task::none();
+        }
         let refresh_completion = match &message {
+            #[cfg(windows)]
+            Message::ChangeWindowState { .. }
+            | Message::AwaitWindowFrame(_)
+            | Message::WindowFrameLayout(_)
+            | Message::WindowTransitionFinished(..) => false,
             Message::Ssh(ssh::Event::Redraw(id)) => {
                 self.active
                     .and_then(|pane| self.sessions[&pane].terminal_id())
@@ -403,6 +426,12 @@ impl Workspace {
         };
         let previous = self.active;
         let mut task = self.handle_message(message);
+        if self
+            .terminal_zoom_panel
+            .is_some_and(|panel| !self.pane_visible(panel.session))
+        {
+            self.terminal_zoom_panel = None;
+        }
         if let Some(id) = self.active.filter(|id| Some(*id) != previous) {
             task = Task::batch([task, self.refresh_pane_search(id)]);
         }
@@ -487,9 +516,47 @@ impl Workspace {
                 );
             }
             Message::ConfirmClose(accept) => return self.confirm_close(accept),
-            Message::Window(WindowAction::Close) => return self.request_close(CloseTarget::Window),
             Message::Window(action) => {
+                #[cfg(windows)]
+                if let Some(transition) = &mut self.window_transition {
+                    // Complete the handoff and release the popup before closing its source.
+                    transition.close_requested |= matches!(action, WindowAction::Close);
+                    return Task::none();
+                }
+                if matches!(action, WindowAction::Close) {
+                    return self.request_close(CloseTarget::Window);
+                }
                 return window::oldest().and_then(move |id| action.perform(id));
+            }
+            #[cfg(windows)]
+            Message::ChangeWindowState {
+                id,
+                current,
+                action,
+            } => {
+                return self.change_window_state(id, current, action);
+            }
+            #[cfg(windows)]
+            Message::AwaitWindowFrame(frame) => {
+                if let Some(transition) = &mut self.window_transition {
+                    transition.frame = Some(frame);
+                }
+            }
+            #[cfg(windows)]
+            Message::WindowFrameLayout(size) => {
+                if let Some(frame) = self.pending_window_frame() {
+                    return frame.after_present(size);
+                }
+            }
+            #[cfg(windows)]
+            Message::WindowTransitionFinished(id, origin) => {
+                self.fullscreen_origin = origin;
+                let refresh = Task::done(Message::RefreshWindowState(id));
+                let transition = self.window_transition.take();
+                if transition.is_some_and(|t| t.close_requested) {
+                    return Task::batch([refresh, self.request_close(CloseTarget::Window)]);
+                }
+                return refresh;
             }
             Message::ToggleAppearance => self.toggle_appearance(),
             Message::CommandHistory(action) => return self.manage_command_history(action),
@@ -995,13 +1062,8 @@ impl Workspace {
                 self.finish_terminal_selection(session, tab, revision, selection);
             }
             Message::ResizeTerminal(id, size) => self.resize_terminal(id, size),
-            Message::ScrollTerminal(id, lines) => {
-                if self.pane_visible(id)
-                    && let Some(screen) = self.sessions.get(&id).and_then(|s| s.screen.as_ref())
-                {
-                    screen.scroll(Scroll::Delta(lines));
-                }
-            }
+            Message::TerminalWheel(id, delta) => self.terminal_wheel(id, delta),
+            Message::TerminalZoom(id, action) => self.terminal_zoom_action(id, action),
             Message::SeekTerminalScroll {
                 session,
                 tab,
@@ -1039,11 +1101,12 @@ impl Workspace {
                 self.release_terminal_key(physical_key, modifiers);
             }
             Message::ReleaseTerminalKeys => {
+                self.terminal_zoom_panel = None;
                 self.dismiss_terminal_completion();
                 self.completion_enter = None;
                 self.release_all_terminal_keys();
             }
-            Message::ModifiersChanged(modifiers) => self.keyboard_modifiers = modifiers,
+            Message::ModifiersChanged(modifiers) => self.set_keyboard_modifiers(modifiers),
             Message::PasteTerminal {
                 session,
                 tab,

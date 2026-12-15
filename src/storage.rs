@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::style::Appearance;
+use crate::style::{Appearance, TERMINAL_FONT_SIZE};
 
 const VERSION: u32 = 1;
 const CONNECTIONS: &str = "connections.json";
 const COLLAPSED_GROUPS: &str = "collapsed-groups.json";
 const CONNECTION_SIDEBAR: &str = "connection-sidebar";
 const FILE_PANEL: &str = "file-panel.json";
+const TERMINAL_FONT_SIZE_FILE: &str = "terminal-font-size.json";
 const THEME: &str = "theme";
 const HISTORY_ORDER: &str = "command-history-order.json";
 
@@ -226,6 +227,14 @@ pub(crate) fn save_preference(name: &str, value: &impl Serialize) -> Result<(), 
         replace(&dir.join(name), &serde_json::to_vec(value)?)
     };
     save().map_err(|error| format!("Could not save {name}: {error}"))
+}
+
+pub(crate) fn load_terminal_font_size() -> f32 {
+    load_preference::<u8>(TERMINAL_FONT_SIZE_FILE).map_or(TERMINAL_FONT_SIZE, f32::from)
+}
+
+pub(crate) fn save_terminal_font_size(size: f32) -> Result<(), String> {
+    save_preference(TERMINAL_FONT_SIZE_FILE, &(size as u8))
 }
 
 pub(crate) fn load_appearance() -> Appearance {

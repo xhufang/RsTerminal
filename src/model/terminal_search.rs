@@ -1,13 +1,25 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use iced::futures::channel::oneshot;
 use iced::{Task, widget::operation};
+use tokio::runtime::{Builder, Runtime};
+use tokio::task::AbortHandle;
 
 use super::{SearchAction, SearchChange, SearchInput, SearchNavigation, Session, Workspace};
 use crate::terminal::{SearchResult, SearchUpdate};
 use crate::{Message, TERMINAL_FOCUS, TERMINAL_SEARCH, TERMINAL_SEARCH_POSITION};
+
+// Share the timer and scan workers across local and SSH panes. Waiting for
+// input to settle must not occupy a scan worker or delay SSH transport tasks.
+static SEARCH_RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
+    Builder::new_multi_thread()
+        .thread_name("rs-terminal-search")
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_time()
+        .build()
+});
 
 #[derive(Default)]
 pub(crate) struct TerminalSearch {
@@ -18,11 +30,16 @@ pub(crate) struct TerminalSearch {
     pending: Option<SearchJob>,
 }
 
-struct SearchJob(Arc<AtomicBool>);
+struct SearchJob {
+    canceled: Arc<AtomicBool>,
+    task: AbortHandle,
+}
 
 impl Drop for SearchJob {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        // Aborting the timer cannot stop a scan that has already started.
+        self.canceled.store(true, Ordering::Relaxed);
+        self.task.abort();
     }
 }
 
@@ -67,38 +84,35 @@ impl Session {
         if search.input.query.is_empty() || search.pending.is_some() {
             return Task::none();
         }
-        let canceled = Arc::new(AtomicBool::new(false));
-        search.pending = Some(SearchJob(canceled.clone()));
-
+        let Ok(runtime) = SEARCH_RUNTIME.as_ref() else {
+            search.failed = true;
+            return Task::none();
+        };
         let screen = screen.clone();
         let query = search.input.query.clone();
         let case_sensitive = self.search_case_sensitive;
         let revision = search.revision;
         let refresh_from = search.result.as_ref().map(|result| result.refresh_from);
-        let token = canceled.clone();
-        let (sender, receiver) = oneshot::channel();
-        let worker = std::thread::Builder::new()
-            .name("rs-terminal-search".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(120));
-                if !canceled.load(Ordering::Relaxed) {
-                    let update = screen.search_output(
-                        &query,
-                        case_sensitive,
-                        revision,
-                        refresh_from,
-                        &canceled,
-                    );
-                    let _ = sender.send(update);
+        let token = Arc::new(AtomicBool::new(false));
+        let canceled = token.clone();
+        let worker = runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::task::spawn_blocking(move || {
+                if canceled.load(Ordering::Relaxed) {
+                    return None;
                 }
-            });
-        if worker.is_err() {
-            search.pending = None;
-            search.failed = true;
-            return Task::none();
-        }
+                screen.search_output(&query, case_sensitive, revision, refresh_from, &canceled)
+            })
+            .await
+            .ok()
+            .flatten()
+        });
+        search.pending = Some(SearchJob {
+            canceled: token.clone(),
+            task: worker.abort_handle(),
+        });
         Task::perform(
-            async move { receiver.await.ok().flatten() },
+            async move { worker.await.ok().flatten() },
             move |update| Message::TerminalSearchFinished { id, token, update },
         )
     }
@@ -201,7 +215,7 @@ impl Workspace {
         if !search
             .pending
             .as_ref()
-            .is_some_and(|job| Arc::ptr_eq(&job.0, token))
+            .is_some_and(|job| Arc::ptr_eq(&job.canceled, token))
         {
             return Task::none();
         }
