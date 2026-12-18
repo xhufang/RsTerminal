@@ -52,7 +52,7 @@ const GROUP_NAME: &str = "group-name";
 const DIRECTORY_NAME: &str = "directory-name";
 const DIRECTORY_PERMISSIONS: &str = "directory-permissions";
 const FILE_PATH_INPUT: &str = "file-path-input";
-const FILE_TASK_VALUE: &str = "file-task-value";
+const FILE_FORM_VALUE: &str = "file-form-value";
 const REMOTE_EDITOR_TEXT: &str = "remote-editor-text";
 const REMOTE_EDITOR_SEARCH: &str = "remote-editor-search";
 const REMOTE_EDITOR_SEARCH_POSITION: &str = "remote-editor-search-position";
@@ -142,7 +142,7 @@ pub(crate) enum Message {
     FinishTabRename(bool),
     ReorderTab {
         id: usize,
-        slot: usize,
+        target: usize,
     },
     ScrollTabs(usize, f32),
     ConfirmClose(bool),
@@ -190,9 +190,9 @@ pub(crate) enum Message {
     },
     CloseFileMenu,
     RunFileMenuAction(FileMenuAction),
-    ChangeFileTaskValue(String),
-    RunFileTask,
-    CloseFileTask,
+    ChangeFileFormValue(String),
+    SubmitFileForm,
+    CloseFileForm,
     #[cfg(windows)]
     ChooseDownloadDestination,
     #[cfg(windows)]
@@ -261,7 +261,7 @@ pub(crate) enum Message {
     PaneBounds(iced::Rectangle),
     ResizePanes(Uuid, f32),
     DragTab(Option<usize>),
-    MinimizeTransfer(bool),
+    Transfer(model::transfers::TransferAction),
     RestoreFileScroll(Uuid),
     OpenTerminalLink {
         session: usize,
@@ -398,26 +398,12 @@ fn event_message(event: Event, status: event::Status, id: window::Id) -> Option<
 
 impl Workspace {
     fn focus_selected_tab(&mut self) -> Task<Message> {
-        let Some(index) = self
-            .current_group()
-            .tabs
-            .iter()
-            .position(|tab| self.active == Some(tab.id))
-        else {
-            return Task::batch([self.focus_terminal(), self.refresh_visible_searches()]);
+        let focus = if self.active.is_some() {
+            operation::focus(TERMINAL_FOCUS)
+        } else {
+            self.focus_terminal()
         };
-        let width = self
-            .group_bounds(self.active_group)
-            .map_or(180.0, |r| view::tab_width(self, r.width));
-        let offset = operation::AbsoluteOffset {
-            x: Some(index as f32 * width),
-            y: None,
-        };
-        Task::batch([
-            operation::focus(TERMINAL_FOCUS),
-            operation::scroll_to(tab_strip(self.active_group), offset),
-            self.refresh_visible_searches(),
-        ])
+        Task::batch([focus, self.refresh_visible_searches()])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -427,6 +413,9 @@ impl Workspace {
             return Task::none();
         }
         let refresh_completion = match &message {
+            Message::Ssh(ssh::Event::TransferProgress(..) | ssh::Event::TransferRequest(..)) => {
+                false
+            }
             #[cfg(windows)]
             Message::ChangeWindowState { .. }
             | Message::AwaitWindowFrame(_)
@@ -520,13 +509,13 @@ impl Workspace {
                 }
             }
             Message::FinishTabRename(save) => return self.finish_tab_rename(save),
-            Message::ReorderTab { id, slot } => self.reorder_tab(id, slot),
-            Message::ScrollTabs(group, x) => {
+            Message::ReorderTab { id, target } => self.reorder_tab(id, target),
+            Message::ScrollTabs(group, y) => {
                 return operation::scroll_to(
                     tab_strip(group),
                     operation::AbsoluteOffset {
-                        x: Some(x),
-                        y: None,
+                        x: None,
+                        y: Some(y),
                     },
                 );
             }
@@ -693,13 +682,20 @@ impl Workspace {
             }
             Message::CloseFileMenu => self.close_file_menu(),
             Message::RunFileMenuAction(action) => return self.run_file_menu_action(action),
-            Message::ChangeFileTaskValue(value) => {
-                if let Some(task) = self.file_task.as_mut().filter(|task| !task.running()) {
+            Message::ChangeFileFormValue(value) => {
+                if let Some(task) = self.file_form.as_mut() {
                     task.value = value;
                     task.error = None;
                 }
             }
-            Message::RunFileTask => self.run_file_task(),
+            Message::SubmitFileForm => {
+                if self.file_form.is_some() {
+                    self.submit_file_form();
+                    if self.file_form.is_none() {
+                        return self.focus_after_file_dialog();
+                    }
+                }
+            }
             #[cfg(windows)]
             Message::ChooseDownloadDestination => return self.choose_download_destination(),
             #[cfg(windows)]
@@ -724,8 +720,8 @@ impl Workspace {
             } => {
                 self.start_dropped_upload(tab, directory, sources);
             }
-            Message::CloseFileTask => {
-                if self.close_file_task() {
+            Message::CloseFileForm => {
+                if self.close_file_form() {
                     return self.focus_after_file_dialog();
                 }
             }
@@ -735,26 +731,25 @@ impl Workspace {
                 }
             }
             Message::ChangeDirectoryName(name) => {
-                if let Some(draft) = self
-                    .directory_draft
-                    .as_mut()
-                    .filter(|draft| !draft.saving())
-                {
+                if let Some(draft) = &mut self.directory_draft {
                     draft.name = name;
                     draft.error = None;
                 }
             }
             Message::ChangeDirectoryPermissions(permissions) => {
-                if let Some(draft) = self
-                    .directory_draft
-                    .as_mut()
-                    .filter(|draft| !draft.saving())
-                {
+                if let Some(draft) = &mut self.directory_draft {
                     draft.permissions = permissions;
                     draft.error = None;
                 }
             }
-            Message::CreateDirectory => self.create_directory(),
+            Message::CreateDirectory => {
+                if self.directory_draft.is_some() {
+                    self.create_directory();
+                    if self.directory_draft.is_none() {
+                        return self.focus_after_file_dialog();
+                    }
+                }
+            }
             Message::CloseDirectoryEditor => {
                 if self.close_directory_editor() {
                     return operation::focus(TERMINAL_FOCUS);
@@ -937,7 +932,6 @@ impl Workspace {
                 return operation::focus(TERMINAL_FOCUS);
             }
             Message::Ssh(event) => {
-                let file_dialog_open = self.directory_draft.is_some() || self.file_task.is_some();
                 let remote_editor_open = self.remote_editor.is_some();
                 let loading_document = self
                     .remote_editor
@@ -946,6 +940,7 @@ impl Workspace {
                 let refresh_close = matches!(
                     &event,
                     ssh::Event::RemoteFileEdited(..)
+                        | ssh::Event::TransferCanceled(..)
                         | ssh::Event::FileOperationFinished(..)
                         | ssh::Event::DirectoryCreated(..)
                         | ssh::Event::Closed(..)
@@ -957,16 +952,15 @@ impl Workspace {
                 }
                 self.check_terminal_send_dialog();
                 self.check_terminal_menu();
-                let file_dialog_closed =
-                    file_dialog_open && self.directory_draft.is_none() && self.file_task.is_none();
                 let remote_editor_closed = remote_editor_open && self.remote_editor.is_none();
                 let document_ready = (loading_document || !remote_editor_open)
                     && self
                         .remote_editor
                         .as_ref()
                         .is_some_and(|editor| editor.document.is_some());
-                if (file_dialog_closed || remote_editor_closed || document_ready)
+                if (remote_editor_closed || document_ready)
                     && self.trust.is_empty()
+                    && !self.file_modal()
                 {
                     return Task::batch([self.focus_after_file_dialog(), task]);
                 }
@@ -989,18 +983,7 @@ impl Workspace {
             Message::ResizePanes(divider, ratio) => {
                 self.group_layout.resize(divider, ratio);
             }
-            Message::MinimizeTransfer(minimized) => {
-                if let Some(task) = &mut self.file_task {
-                    task.minimized = minimized;
-                    if minimized {
-                        self.terminal_focused =
-                            self.active.is_some() && self.remote_editor.is_none();
-                        return self.focus_after_file_dialog();
-                    }
-                    self.terminal_focused = false;
-                    return operation::focus(TERMINAL_FOCUS);
-                }
-            }
+            Message::Transfer(action) => return self.transfer_action(action),
             Message::RestoreFileScroll(listing) => {
                 if let Some(session) = self.active.and_then(|id| self.sessions.get(&id))
                     && session

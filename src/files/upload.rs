@@ -10,12 +10,16 @@ use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
+use super::conflict::{
+    ConflictChoice, Conflicts, DestinationChange, FileInfo, TransferPath, numbered_name,
+};
+use super::editor::POSIX_RENAME;
 use super::operations::{
     ATTRS, EXTENDED, EXTENDED_REPLY, LSTAT, REMOVE, REMOVE_DIR, RENAME, STAT, rename_target,
 };
 use super::{
-    ATTR_PERMISSIONS, Kind, LIMITS_EXTENSION, MAKE_DIR, MAX_LISTING_READS, MAX_PACKET,
-    NO_SUCH_FILE, Response, STATUS, Sftp, TransferProgress, invalid, join, path_label,
+    ATTR_PERMISSIONS, FileNotice, Kind, LIMITS_EXTENSION, MAKE_DIR, MAX_LISTING_READS, MAX_PACKET,
+    Metadata, NO_SUCH_FILE, Response, STATUS, Sftp, TransferProgress, invalid, join, path_label,
     valid_entry_name,
 };
 
@@ -39,8 +43,16 @@ struct UploadFile {
     size: u64,
 }
 
+struct UploadRoot {
+    name: Vec<u8>,
+    destination: Vec<u8>,
+    directory: bool,
+    info: FileInfo,
+    replace: Option<Metadata>,
+}
+
 struct UploadPlan {
-    roots: Vec<Vec<u8>>,
+    roots: Vec<UploadRoot>,
     directories: Vec<Vec<Vec<u8>>>,
     files: Vec<UploadFile>,
     total: Option<u64>,
@@ -69,7 +81,13 @@ impl UploadPlan {
             }
             let metadata =
                 fs::symlink_metadata(&path).map_err(|error| local_error(&path, error))?;
-            plan.roots.push(name.clone());
+            plan.roots.push(UploadRoot {
+                name: name.clone(),
+                destination: name.clone(),
+                directory: metadata.is_dir(),
+                info: FileInfo::local(&metadata),
+                replace: None,
+            });
             pending.push((path, name, 0usize, metadata));
         }
         pending.reverse();
@@ -162,7 +180,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         sources: &[PathBuf],
         mut cancelled: oneshot::Receiver<()>,
         progress: &Mutex<TransferProgress>,
-    ) -> io::Result<String> {
+        conflicts: &mut Conflicts<'_>,
+    ) -> io::Result<FileNotice> {
         // Check the destination and negotiate limits in one round trip during the local scan.
         let stop = Arc::new(AtomicBool::new(false));
         let scan_stop = stop.clone();
@@ -179,25 +198,19 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             } => result,
         };
         stop.store(true, Ordering::Relaxed);
-        let (plan, limits) = prepared?;
+        let (mut plan, limits) = prepared?;
+        let skipped = tokio::select! {
+            _ = &mut cancelled => return Err(upload_cancelled()),
+            result = self.resolve_upload(target, &mut plan, conflicts) => result?,
+        };
         progress.lock().unwrap().set_total(plan.total);
-        for roots in plan.roots.chunks(MAX_BATCH_ITEMS) {
-            check_cancelled(&mut cancelled)?;
-            let paths: Vec<_> = roots.iter().map(|name| join(target, name)).collect();
-            let responses = self.upload_requests(LSTAT, &paths, &[]).await?;
-            for (path, response) in paths.iter().zip(responses) {
-                if response.kind != STATUS {
-                    response.expect(ATTRS)?;
-                    return Err(io::Error::new(
-                        ErrorKind::AlreadyExists,
-                        format!("{} already exists", path_label(path)),
-                    ));
-                }
-                if response.status()?.0 != NO_SUCH_FILE {
-                    response.check_status()?;
-                    return Err(invalid("Unexpected SFTP status for destination lookup"));
-                }
-            }
+        if plan.roots.is_empty() {
+            return Ok(FileNotice::Uploaded {
+                count: 0,
+                destination: path_label(target),
+                renamed: String::new(),
+                skipped,
+            });
         }
         check_cancelled(&mut cancelled)?;
         let staging = join(
@@ -215,7 +228,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             .run(self, &staging, &plan.directories, &mut cancelled)
             .await;
         let result = match result.and_then(|()| check_cancelled(&mut cancelled)) {
-            Ok(()) => self.publish_upload(&staging, target, &plan.roots).await,
+            Ok(()) => {
+                self.publish_upload(&staging, target, &plan.roots, &mut cancelled)
+                    .await
+            }
             Err(error) => Err(error),
         };
         if let Err(error) = result {
@@ -234,9 +250,134 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             };
         }
         self.request(REMOVE_DIR, &staging).await?.check_status()?;
-        let count = plan.roots.len();
-        let unit = if count == 1 { "item" } else { "items" };
-        Ok(format!("Uploaded {count} {unit} to {}", path_label(target)))
+        let mut renamed = String::new();
+        for root in &plan.roots {
+            if root.name != root.destination {
+                renamed.push_str(&format!(
+                    "\n{} → {}",
+                    path_label(&root.name),
+                    path_label(&root.destination)
+                ));
+            }
+        }
+        Ok(FileNotice::Uploaded {
+            count: plan.roots.len(),
+            destination: path_label(target),
+            renamed,
+            skipped,
+        })
+    }
+
+    async fn resolve_upload(
+        &mut self,
+        target: &[u8],
+        plan: &mut UploadPlan,
+        conflicts: &mut Conflicts<'_>,
+    ) -> io::Result<usize> {
+        let mut reserved: HashSet<_> = plan.roots.iter().map(|root| root.name.clone()).collect();
+        let mut skipped = HashSet::new();
+        for (batch, roots) in plan.roots.chunks_mut(MAX_BATCH_ITEMS).enumerate() {
+            let paths: Vec<_> = roots.iter().map(|root| join(target, &root.name)).collect();
+            let replies = self.upload_requests(LSTAT, &paths, &[]).await?;
+            for (offset, ((root, path), reply)) in
+                roots.iter_mut().zip(paths).zip(replies).enumerate()
+            {
+                let index = batch * MAX_BATCH_ITEMS + offset;
+                if reply.kind == STATUS {
+                    if reply.status()?.0 == NO_SUCH_FILE {
+                        continue;
+                    }
+                    reply.check_status()?;
+                    return Err(invalid("Unexpected SFTP status for destination lookup"));
+                }
+                let existing = reply.expect(ATTRS)?.attributes(b"")?;
+                let blocked = if root.directory || Kind::from_mode(existing.mode) != Kind::File {
+                    Some("Only regular files can be replaced. Folders are never merged.")
+                } else if !self.posix_rename {
+                    Some("This server does not support atomic replacement.")
+                } else if existing.has_extended_attributes
+                    || existing.mode.is_some_and(|mode| mode & 0o7000 != 0)
+                    || existing.modified.is_none()
+                    || existing.size.is_none()
+                {
+                    Some("The original file cannot be checked or preserved safely.")
+                } else {
+                    None
+                };
+                let choice = conflicts
+                    .choose(
+                        path_label(&path),
+                        root.info,
+                        FileInfo::remote(&existing),
+                        blocked,
+                    )
+                    .await?;
+                match choice {
+                    ConflictChoice::Replace => root.replace = Some(existing),
+                    ConflictChoice::Skip => {
+                        conflicts.record(index, DestinationChange::Skipped);
+                        skipped.insert(root.name.clone());
+                    }
+                    ConflictChoice::KeepBoth => {
+                        root.destination = self
+                            .unused_upload_name(target, root, &mut reserved, conflicts)
+                            .await?;
+                        let output = path_label(&join(target, &root.destination));
+                        conflicts.record(index, DestinationChange::Renamed(output));
+                    }
+                }
+            }
+        }
+        conflicts.report_destinations();
+        if !skipped.is_empty() {
+            let keep = |path: &[u8]| !skipped.contains(path.split(|&b| b == b'/').next().unwrap());
+            plan.roots.retain(|root| keep(&root.name));
+            for level in &mut plan.directories {
+                level.retain(|path| keep(path));
+            }
+            plan.files.retain(|file| keep(&file.relative));
+            plan.total = plan
+                .files
+                .iter()
+                .try_fold(0u64, |sum, file| sum.checked_add(file.size));
+        }
+        Ok(skipped.len())
+    }
+
+    async fn unused_upload_name(
+        &mut self,
+        target: &[u8],
+        root: &UploadRoot,
+        reserved: &mut HashSet<Vec<u8>>,
+        conflicts: &Conflicts<'_>,
+    ) -> io::Result<Vec<u8>> {
+        for number in 1..=10_000 {
+            let name = numbered_name(&root.name, root.directory, number);
+            if reserved.contains(&name) {
+                continue;
+            }
+            let path = join(target, &name);
+            let available = async {
+                let reply = self.request(LSTAT, &path).await?;
+                if reply.kind == STATUS {
+                    if reply.status()?.0 == NO_SUCH_FILE {
+                        return Ok(true);
+                    }
+                    reply.check_status()?;
+                    return Err(invalid("Unexpected SFTP status for destination lookup"));
+                }
+                reply.expect(ATTRS)?;
+                Ok(false)
+            };
+            if conflicts
+                .reserve(TransferPath::Remote(path.clone()), available)
+                .await?
+            {
+                reserved.insert(name.clone());
+                return Ok(name);
+            }
+        }
+        Err(invalid("Could not find an available remote file name"))
     }
 
     async fn cleanup_upload(&mut self, staging: &[u8]) -> io::Result<()> {
@@ -302,26 +443,64 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         &mut self,
         staging: &[u8],
         target: &[u8],
-        roots: &[Vec<u8>],
+        roots: &[UploadRoot],
+        cancelled: &mut oneshot::Receiver<()>,
     ) -> io::Result<()> {
         let mut completed = 0;
         for batch in roots.chunks(MAX_BATCH_ITEMS) {
-            let from: Vec<_> = batch.iter().map(|name| join(staging, name)).collect();
-            let to: Vec<_> = batch
+            let mut requests = Vec::with_capacity(batch.len());
+            for root in batch {
+                check_cancelled(cancelled)?;
+                let from = join(staging, &root.name);
+                let to = join(target, &root.destination);
+                if let Some(original) = &root.replace {
+                    let mode = original
+                        .mode
+                        .ok_or_else(|| invalid("Missing original file mode"))?;
+                    self.check_write_access(&to).await?;
+                    self.preserve_file_attributes(&from, mode, original.ownership)
+                        .await?;
+                    let mut arguments = rename_target(&from);
+                    arguments.extend_from_slice(&rename_target(&to));
+                    requests.push((EXTENDED, POSIX_RENAME.to_vec(), arguments));
+                } else {
+                    requests.push((RENAME, from, rename_target(&to)));
+                }
+            }
+            // Check every approved replacement again immediately before publishing.
+            let replacements: Vec<_> = batch
                 .iter()
-                .map(|name| rename_target(&join(target, name)))
+                .filter_map(|root| root.replace.as_ref().map(|original| (&root.name, original)))
                 .collect();
-            let requests = from
-                .iter()
-                .zip(&to)
-                .map(|(from, to)| (from.as_slice(), to.as_slice()));
-            let responses = self.request_batch(RENAME, requests).await?;
+            if !replacements.is_empty() {
+                let paths: Vec<_> = replacements
+                    .iter()
+                    .map(|(name, _)| join(target, name))
+                    .collect();
+                let replies = self.upload_requests(LSTAT, &paths, &[]).await?;
+                for ((name, original), reply) in replacements.into_iter().zip(replies) {
+                    if reply.expect(ATTRS)?.attributes(b"")? != *original {
+                        return Err(io::Error::other(format!(
+                            "Remote file changed before replacement: {}",
+                            path_label(name)
+                        )));
+                    }
+                }
+            }
+            check_cancelled(cancelled)?;
+            let responses = self
+                .request_group(
+                    requests
+                        .iter()
+                        .map(|(kind, value, args)| (*kind, value.as_slice(), args.as_slice())),
+                )
+                .await?;
             let mut failure = None;
-            for (name, response) in batch.iter().zip(responses) {
+            for (root, response) in batch.iter().zip(responses) {
                 match response.check_status() {
                     Ok(()) => completed += 1,
                     Err(error) => {
-                        failure.get_or_insert((name, error));
+                        failure.get_or_insert((&root.destination, error));
                     }
                 }
             }

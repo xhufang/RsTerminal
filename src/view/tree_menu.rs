@@ -174,7 +174,7 @@ pub(super) fn terminal_menu(
                 Icon::Download,
                 "Download File…",
                 Action::DownloadLink,
-                menu.can_download && !*directory_hint,
+                !*directory_hint,
             ),
         ]),
         #[cfg(windows)]

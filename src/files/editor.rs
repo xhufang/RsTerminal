@@ -267,11 +267,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             return Err(conflict());
         }
         // Replacement should respect the original file's write permission as well.
-        let mut access = [0; 8];
-        access[..4].copy_from_slice(&OPEN_WRITE.to_be_bytes());
-        let response = self.request_with_attributes(OPEN, path, &access).await?;
-        self.close_editor_handle(response.expect(HANDLE)?.string()?)
-            .await?;
+        self.check_write_access(path).await?;
         check_save_cancelled(&mut cancelled)?;
 
         let temporary = self
@@ -291,6 +287,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             self.remove_editor_temporary(&temporary).await;
         }
         result
+    }
+
+    pub(super) async fn check_write_access(&mut self, path: &[u8]) -> io::Result<()> {
+        let mut access = [0; 8];
+        access[..4].copy_from_slice(&OPEN_WRITE.to_be_bytes());
+        let response = self.request_with_attributes(OPEN, path, &access).await?;
+        self.close_editor_handle(response.expect(HANDLE)?.string()?)
+            .await
     }
 
     async fn stage_editor_file(
@@ -343,8 +347,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         closed?;
         check_save_cancelled(cancelled)?;
 
+        self.preserve_file_attributes(temporary, original.mode, original.ownership)
+            .await
+    }
+
+    pub(super) async fn preserve_file_attributes(
+        &mut self,
+        temporary: &[u8],
+        mode: u32,
+        ownership: Option<(u32, u32)>,
+    ) -> io::Result<()> {
         let temporary_metadata = self.metadata(temporary, false).await?;
-        if let Some((uid, gid)) = original.ownership
+        if let Some((uid, gid)) = ownership
             && temporary_metadata.ownership != Some((uid, gid))
         {
             let mut attributes = [0; 12];
@@ -357,16 +371,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         }
         let mut attributes = [0; 8];
         attributes[..4].copy_from_slice(&ATTR_PERMISSIONS.to_be_bytes());
-        attributes[4..].copy_from_slice(&(original.mode & 0o7777).to_be_bytes());
+        attributes[4..].copy_from_slice(&(mode & 0o7777).to_be_bytes());
         self.request_with_attributes(SETSTAT, temporary, &attributes)
             .await?
             .check_status()?;
         let version = FileVersion::from_metadata(&self.metadata(temporary, false).await?)?;
-        if version.mode != original.mode
-            || original
-                .ownership
-                .is_some_and(|owner| version.ownership != Some(owner))
-        {
+        if version.mode != mode || ownership.is_some_and(|owner| version.ownership != Some(owner)) {
             return Err(invalid(
                 "Could not preserve the remote file permissions and ownership",
             ));

@@ -43,22 +43,11 @@ impl Workspace {
                 reasons.push("unsent multiline input");
             }
             if let Some(tab) = session.terminal_id() {
-                if let Some(task) = &self.file_task
-                    && task.target.tab == tab
-                    && task.running()
-                {
-                    reasons.push(if task.command.is_transfer() {
-                        "file transfer in progress"
-                    } else {
-                        "remote file operation in progress"
-                    });
+                if self.transfers.has_tasks(tab) {
+                    reasons.push("pending or running file transfers");
                 }
-                if self
-                    .directory_draft
-                    .as_ref()
-                    .is_some_and(|draft| draft.tab == tab && draft.saving())
-                {
-                    reasons.push("creating a remote folder");
+                if session.files.changing() {
+                    reasons.push("remote file operation in progress");
                 }
             }
             if let Some(editor) = &self.remote_editor

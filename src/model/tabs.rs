@@ -71,13 +71,18 @@ impl TabGroup {
         self.tabs.partition_point(|tab| tab.pinned)
     }
 
-    pub fn tab_slot(&self, id: usize, slot: usize) -> usize {
+    pub fn reorder_range(&self, source: usize) -> std::ops::Range<usize> {
         let boundary = self.pinned_count();
-        if self.tabs[..boundary].iter().any(|tab| tab.id == id) {
-            slot.min(boundary)
+        if source < boundary {
+            0..boundary
         } else {
-            slot.clamp(boundary, self.tabs.len())
+            boundary..self.tabs.len()
         }
+    }
+
+    pub fn tab_destination(&self, source: usize, target: usize) -> usize {
+        let range = self.reorder_range(source);
+        target.clamp(range.start, range.end - 1)
     }
 
     pub(super) fn append(&mut self, tab: WorkspaceTab) {
@@ -153,13 +158,12 @@ impl Workspace {
             .unwrap_or_else(|| self.session_name(tab.id))
     }
 
-    pub fn reorder_tab(&mut self, id: usize, slot: usize) {
+    pub fn reorder_tab(&mut self, id: usize, target: usize) {
         let Some(group) = self.tab_groups.iter_mut().find(|g| g.contains(id)) else {
             return;
         };
         let index = group.tabs.iter().position(|tab| tab.id == id).unwrap();
-        let slot = group.tab_slot(id, slot);
-        let destination = if slot > index { slot - 1 } else { slot };
+        let destination = group.tab_destination(index, target);
         if index != destination {
             let tab = group.tabs.remove(index);
             group.tabs.insert(destination, tab);

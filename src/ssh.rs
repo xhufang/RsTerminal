@@ -47,7 +47,9 @@ pub(crate) enum Event {
     Directory(Uuid, Uuid, Result<BrowseResult, String>),
     DirectoryCreated(Uuid, Uuid, Result<(), String>),
     TransferProgress(Uuid, Uuid, TransferProgress),
-    FileOperationFinished(Uuid, Uuid, Result<String, String>),
+    TransferRequest(Uuid, Uuid, files::TransferRequest),
+    TransferCanceled(Uuid, Uuid),
+    FileOperationFinished(Uuid, Uuid, Result<files::FileNotice, String>),
     RemoteFileEdited(Uuid, Uuid, Result<RemoteFileResult, String>),
     Closed(Uuid, Result<(), String>),
 }
@@ -186,6 +188,15 @@ struct Transport {
     _shutdown: oneshot::Sender<()>,
 }
 
+// Keep the connection available for SFTP cleanup even after its last shell closes.
+pub(crate) struct TransferLease(Arc<Transport>);
+
+impl TransferLease {
+    pub fn closed(&self) -> bool {
+        self.0.open.is_closed()
+    }
+}
+
 pub(crate) struct Tab {
     pub id: Uuid,
     pub screen: Arc<Terminal>,
@@ -196,6 +207,19 @@ pub(crate) struct Tab {
 }
 
 impl Tab {
+    pub fn transfer_lease(&self) -> TransferLease {
+        TransferLease(Arc::clone(&self.transport))
+    }
+
+    pub fn server(&self) -> (&str, u16) {
+        let endpoint = &self.transport.endpoint;
+        (&endpoint.host, endpoint.port)
+    }
+
+    pub fn user(&self) -> &str {
+        &self.transport.endpoint.user
+    }
+
     pub fn transport_id(&self) -> Uuid {
         self.transport.id
     }
@@ -355,11 +379,11 @@ enum DirectoryOperation {
 }
 
 impl DirectoryOperation {
-    fn is_upload(&self) -> bool {
+    fn is_transfer(&self) -> bool {
         matches!(
             self,
             Self::Items {
-                operation: FileOperation::Upload(_),
+                operation: FileOperation::Upload(_) | FileOperation::Download(_),
                 ..
             }
         )
@@ -445,14 +469,19 @@ async fn transport_loop(
                         }
                         Request::Directory(mut request) => {
                             if is_cancelled(&mut request.cancelled) {
-                                if request.operation.is_upload() {
-                                    let _ = events.unbounded_send(Event::FileOperationFinished(
-                                        request.tab, request.id, Err("Upload canceled".into()),
-                                    ));
+                                if request.operation.is_transfer() {
+                                    let _ = events.unbounded_send(Event::TransferCanceled(request.tab, request.id));
                                 }
                                 continue;
                             }
                             let channel = channel_for_request(&session, &browser_channel).await;
+                            // Dispatch and TransportClosed are ordered on this loop. Once
+                            // dispatched, the worker will acknowledge even a lost transport.
+                            if request.operation.is_transfer() {
+                                let _ = events.unbounded_send(Event::TransferRequest(
+                                    request.tab, request.id, files::TransferRequest::Started,
+                                ));
+                            }
                             tokio::spawn(receive_directory(request, channel, events));
                         }
                     }
@@ -606,7 +635,7 @@ async fn receive_directory(
     let id = request.id;
     let (result, channel) = match channel {
         Ok(mut channel) => {
-            let (cancelled, transfer_cancelled) = if request.operation.is_upload()
+            let (cancelled, mut transfer_cancelled) = if request.operation.is_transfer()
                 || matches!(
                     &request.operation,
                     DirectoryOperation::Edit(RemoteFileOperation::Save { .. })
@@ -617,7 +646,17 @@ async fn receive_directory(
                 (Some(request.cancelled), None)
             };
             let operation = async {
-                start_sftp(&mut channel).await?;
+                if let Some(signal) = &mut transfer_cancelled
+                    && request.operation.is_transfer()
+                {
+                    tokio::select! {
+                        biased;
+                        _ = signal => return Ok(Event::TransferCanceled(tab, id)),
+                        result = start_sftp(&mut channel) => result?,
+                    }
+                } else {
+                    start_sftp(&mut channel).await?;
+                }
                 let writer = channel.make_writer();
                 let reader = channel.make_reader();
                 let event = match &request.operation {
@@ -641,9 +680,28 @@ async fn receive_directory(
                                 let _ = events
                                     .unbounded_send(Event::TransferProgress(tab, id, progress));
                             },
+                            |request| {
+                                let _ =
+                                    events.unbounded_send(Event::TransferRequest(tab, id, request));
+                            },
                         )
-                        .await?;
-                        Event::FileOperationFinished(tab, id, Ok(result))
+                        .await;
+                        match result {
+                            Err(error)
+                                if error.kind() == io::ErrorKind::Interrupted
+                                    && matches!(
+                                        operation,
+                                        FileOperation::Upload(_) | FileOperation::Download(_)
+                                    ) =>
+                            {
+                                Event::TransferCanceled(tab, id)
+                            }
+                            result => Event::FileOperationFinished(
+                                tab,
+                                id,
+                                result.map_err(|error| error.to_string()),
+                            ),
+                        }
                     }
                     DirectoryOperation::Edit(operation) => {
                         let result = files::edit_remote_file(

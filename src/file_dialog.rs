@@ -122,6 +122,29 @@ pub(crate) async fn open_url(url: String) -> bool {
     on_shell_thread(move || browser::open(&url)).await.is_ok()
 }
 
+// Only the download picker can supply a network location. Paths printed by a
+// terminal still go through the drive-only checks in reveal_path.
+pub(crate) async fn open_download_folder(folder: PathBuf) -> bool {
+    on_shell_thread(move || {
+        use std::path::{Component, Prefix};
+        let Some(Component::Prefix(prefix)) = folder.components().next() else {
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        };
+        let allowed = match prefix.kind() {
+            Prefix::Disk(_) => true,
+            Prefix::UNC(server, share) => !server.is_empty() && !share.is_empty(),
+            _ => false,
+        };
+        if !allowed || !folder.is_absolute() || !folder.metadata()?.is_dir() {
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        }
+        let name = HSTRING::from(folder.as_os_str());
+        shell_open(HWND::default(), w!("explore"), &name).map(drop)
+    })
+    .await
+    .is_ok()
+}
+
 pub(crate) async fn reveal_path(path: PathBuf) -> bool {
     on_shell_thread(move || {
         use std::path::{Component, Prefix};
@@ -198,7 +221,8 @@ fn show_path(
         let dialog: IFileDialog = CoCreateInstance(class, None, CLSCTX_INPROC_SERVER)?;
         let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
         if let Some(name) = file_name {
-            // Downloads reject existing files, so the picker must not offer to overwrite them.
+            // The transfer center handles conflicts, including Skip and Keep both.
+            options |= FOS_NODEREFERENCELINKS;
             options &= !FOS_OVERWRITEPROMPT;
             dialog.SetFileName(&HSTRING::from(suggested_name(name)))?;
         } else {

@@ -1,19 +1,16 @@
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::{
-    Column, Container, Row, button, checkbox, column, container, opaque, pick_list, progress_bar,
-    row, scrollable, space, text, text_editor, text_input,
+    Column, Container, Row, button, checkbox, column, container, opaque, pick_list, row,
+    scrollable, space, text, text_editor, text_input,
 };
-use iced::{Alignment, Color, Element, Length, Theme, alignment, border};
+use iced::{Alignment, Color, Element, Length, Theme, border};
 
-use super::{
-    clipped_text,
-    files::{permissions_label, size_label},
-};
+use super::{clipped_text, files::permissions_label};
 use crate::editor_caret::with_selection_caret;
-use crate::files::{TransferTotal, path_label};
+use crate::files::path_label;
 use crate::icons::Icon;
 use crate::model::{
-    AuthChoice, ConnectionDraft, DeleteDraft, DirectoryDraft, Field, FileCommand, FileTask,
+    AuthChoice, ConnectionDraft, DeleteDraft, DirectoryDraft, Field, FileCommand, FileForm,
     GroupChoice, GroupDraft, GroupPicker, MoveDraft, Password, TerminalSendAction,
     TerminalSendDialog, TreeTarget, Workspace,
 };
@@ -21,7 +18,7 @@ use crate::ssh::TrustPrompt;
 use crate::style::*;
 use crate::{
     CONNECTION_HOST, CONNECTION_KEY_PATH, CONNECTION_NAME, CONNECTION_PASSWORD, CONNECTION_PORT,
-    CONNECTION_USER, DIRECTORY_NAME, DIRECTORY_PERMISSIONS, FILE_TASK_VALUE, GROUP_NAME, Message,
+    CONNECTION_USER, DIRECTORY_NAME, DIRECTORY_PERMISSIONS, FILE_FORM_VALUE, GROUP_NAME, Message,
     TERMINAL_SEND_TEXT,
 };
 
@@ -84,7 +81,6 @@ pub(super) fn directory_dialog<'a>(
     can_create: bool,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
-    let saving = draft.saving();
     let create = can_create.then_some(Message::CreateDirectory);
     let name = text_input("Folder name", &draft.name)
         .font(UI_FONT)
@@ -92,7 +88,7 @@ pub(super) fn directory_dialog<'a>(
         .size(TERMINAL_FONT_SIZE)
         .padding([7, 8])
         .style(connection_input)
-        .on_input_maybe((!saving).then_some(Message::ChangeDirectoryName))
+        .on_input(Message::ChangeDirectoryName)
         .on_submit_maybe(create.clone());
     let permissions = text_input("0755", &draft.permissions)
         .font(UI_FONT)
@@ -100,7 +96,7 @@ pub(super) fn directory_dialog<'a>(
         .size(TERMINAL_FONT_SIZE)
         .padding([7, 8])
         .style(connection_input)
-        .on_input_maybe((!saving).then_some(Message::ChangeDirectoryPermissions))
+        .on_input(Message::ChangeDirectoryPermissions)
         .on_submit_maybe(create.clone());
     let mode = draft.mode();
     let preview = mode.map_or_else(|| "—".into(), permissions_label);
@@ -130,15 +126,11 @@ pub(super) fn directory_dialog<'a>(
     if let Some(error) = error {
         content = content.push(interface_text(error).color(colors.validation));
     }
-    let cancel = (!saving).then_some(Message::CloseDirectoryEditor);
+    let cancel = Message::CloseDirectoryEditor;
     dialog(
         "New folder",
         content.push(dialog_actions(
-            if saving {
-                "Creating…"
-            } else {
-                "Create folder"
-            },
+            "Create folder",
             create,
             cancel.clone(),
             accent,
@@ -149,14 +141,11 @@ pub(super) fn directory_dialog<'a>(
     )
 }
 
-pub(super) fn file_task_dialog<'a>(
-    task: &'a FileTask,
+pub(super) fn file_form_dialog<'a>(
+    task: &'a FileForm,
     can_run: bool,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
-    if task.show_transfer_progress() {
-        return transfer_dialog(task, can_run, colors);
-    }
     let multiple = task.target.items.len() > 1;
     let (title, confirm, field) = match task.command {
         FileCommand::Delete if multiple => ("Delete items", "Delete", None),
@@ -180,7 +169,7 @@ pub(super) fn file_task_dialog<'a>(
             }
         }
     };
-    let run = can_run.then_some(Message::RunFileTask);
+    let run = can_run.then_some(Message::SubmitFileForm);
     #[cfg(windows)]
     let run = if task.uses_native_picker() {
         can_run.then_some(if task.command == FileCommand::Upload {
@@ -191,18 +180,17 @@ pub(super) fn file_task_dialog<'a>(
     } else {
         run
     };
-    let running = task.running();
     let mut form = column![interface_text(task.target.label()).color(colors.secondary)].spacing(12);
     if let Some(field) = field {
         form = form.push(labeled(
             field,
             text_input(field, &task.value)
                 .font(UI_FONT)
-                .id(FILE_TASK_VALUE)
+                .id(FILE_FORM_VALUE)
                 .size(TERMINAL_FONT_SIZE)
                 .padding([7, 8])
                 .style(connection_input)
-                .on_input_maybe((!running).then_some(Message::ChangeFileTaskValue))
+                .on_input(Message::ChangeFileFormValue)
                 .on_submit_maybe(run.clone()),
         ));
     } else if task.command == FileCommand::Delete {
@@ -223,187 +211,14 @@ pub(super) fn file_task_dialog<'a>(
     } else {
         accent
     };
-    let cancel = task.can_close().then_some(Message::CloseFileTask);
+    let cancel = task.can_close().then_some(Message::CloseFileForm);
     dialog(
         title,
-        form.push(dialog_actions(
-            if running { "Working…" } else { confirm },
-            run,
-            cancel.clone(),
-            style,
-        )),
+        form.push(dialog_actions(confirm, run, cancel.clone(), style)),
         460,
         cancel,
         colors,
     )
-}
-
-fn transfer_dialog<'a>(
-    task: &'a FileTask,
-    can_run: bool,
-    colors: &'static Colors,
-) -> Element<'a, Message> {
-    let completed = task.transfer_complete.as_deref();
-    let (title, transferred) = match (task.command, completed.is_some()) {
-        (FileCommand::Upload, _) => ("Upload items", "Uploaded"),
-        (_, true) => ("Download complete", "Downloaded"),
-        (_, false) => ("Download item", "Downloaded"),
-    };
-    let progress = task.transfer_progress;
-    let (total_label, percent) = match progress.total {
-        TransferTotal::Known(total) if progress.bytes <= total => {
-            let percent = if completed.is_some() {
-                100.0
-            } else if total == 0 {
-                0.0
-            } else {
-                (100.0 * progress.bytes as f64 / total as f64) as f32
-            };
-            (transfer_size_label(total), Some(percent))
-        }
-        TransferTotal::Known(_) => ("Recalculating…".into(), None),
-        TransferTotal::Calculating => ("Calculating…".into(), None),
-        TransferTotal::Scanning(files) => {
-            let unit = if files == 1 { "file" } else { "files" };
-            (format!("Scanning… · {files} {unit}"), None)
-        }
-        TransferTotal::Unavailable => ("Unavailable".into(), None),
-    };
-    let percentage_label = percent.map_or_else(|| "—".into(), |value| format!("{}%", value as u32));
-    let mut form = column![
-        interface_text(format!("{} · {}", task.host, task.target.label())).color(colors.secondary),
-        column![
-            transfer_progress_row("Total size", total_label, colors),
-            transfer_progress_row(transferred, transfer_size_label(progress.bytes), colors),
-            row![
-                progress_bar(0.0..=100.0, percent.unwrap_or(0.0))
-                    .length(Length::Fill)
-                    .girth(7)
-                    .style(move |_| progress_bar::Style {
-                        background: colors.rule.into(),
-                        bar: colors.accent.into(),
-                        border: border::rounded(3),
-                    }),
-                interface_text(percentage_label)
-                    .width(36)
-                    .align_x(alignment::Horizontal::Right)
-                    .color(colors.secondary),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-        ]
-        .spacing(6),
-    ]
-    .spacing(12);
-    if let Some(error) = task.error.as_deref() {
-        form = form.push(interface_text(error).color(colors.validation));
-    }
-    let cancelling = task.cancelling();
-    let cancel = (!cancelling).then_some(Message::CloseFileTask);
-    let actions = if let Some(notice) = completed {
-        form = form.push(interface_text(notice).color(colors.secondary));
-        row![
-            space().width(Length::Fill),
-            button(interface_text("OK"))
-                .padding([7, 10])
-                .style(accent)
-                .on_press(Message::CloseFileTask),
-        ]
-    } else if task.running() {
-        row![
-            space().width(Length::Fill),
-            button(interface_text(if cancelling {
-                "Canceling…"
-            } else {
-                "Cancel"
-            }))
-            .padding([7, 10])
-            .style(quiet)
-            .on_press_maybe(cancel.clone()),
-            button(interface_text("Run in background"))
-                .padding([7, 10])
-                .style(accent)
-                .on_press(Message::MinimizeTransfer(true)),
-        ]
-        .spacing(8)
-    } else {
-        #[cfg(windows)]
-        let retry = can_run.then_some(Message::ChooseUploadSources);
-        #[cfg(not(windows))]
-        let retry = can_run.then_some(Message::RunFileTask);
-        dialog_actions("Choose files again…", retry, cancel.clone(), accent)
-    };
-    dialog(title, form.push(actions), 460, cancel, colors)
-}
-
-pub(super) fn transfer_status(
-    task: &FileTask,
-    colors: &'static Colors,
-) -> Element<'static, Message> {
-    let status = if let Some(error) = &task.error {
-        error.to_owned()
-    } else if task.transfer_complete.is_some() {
-        "Complete".to_owned()
-    } else if task.cancelling() {
-        "Canceling…".to_owned()
-    } else {
-        let progress = task.transfer_progress;
-        match progress.total {
-            TransferTotal::Known(n) if n > 0 => {
-                format!("{:.0}%", 100.0 * progress.bytes as f64 / n as f64)
-            }
-            _ => transfer_size_label(progress.bytes),
-        }
-    };
-    let title = format!("{} · {} · {}", task.host, task.target.label(), status);
-    let color = if task.error.is_some() {
-        colors.error
-    } else {
-        colors.ink
-    };
-    let icon = if task.command == FileCommand::Upload {
-        Icon::Upload
-    } else {
-        Icon::Download
-    };
-    button(
-        row![
-            icon.draw(color),
-            super::clipped_text(interface_text(title).color(color)),
-            interface_text("Details").color(colors.accent),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .height(28)
-    .padding([4, 12])
-    .style(quiet)
-    .on_press(Message::MinimizeTransfer(false))
-    .into()
-}
-
-fn transfer_progress_row(
-    label: &'static str,
-    value: String,
-    colors: &'static Colors,
-) -> Row<'static, Message> {
-    row![
-        interface_text(label)
-            .color(colors.secondary)
-            .width(Length::Fill),
-        interface_text(value).color(colors.ink),
-    ]
-    .spacing(8)
-}
-
-fn transfer_size_label(bytes: u64) -> String {
-    let size = size_label(bytes);
-    if bytes < 1024 {
-        size
-    } else {
-        format!("{size} ({bytes} B)")
-    }
 }
 
 pub(super) fn move_dialog<'a>(

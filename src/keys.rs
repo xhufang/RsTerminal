@@ -116,14 +116,12 @@ impl Workspace {
                 Task::none()
             };
         }
-        if let Some(draft) = &self.directory_draft {
+        if self.directory_draft.is_some() {
             return match key {
-                Key::Named(Named::Escape) if modifiers.is_empty() && !draft.saving() => {
+                Key::Named(Named::Escape) if modifiers.is_empty() => {
                     Task::done(Message::CloseDirectoryEditor)
                 }
-                Key::Named(Named::Tab)
-                    if (modifiers - keyboard::Modifiers::SHIFT).is_empty() && !draft.saving() =>
-                {
+                Key::Named(Named::Tab) if (modifiers - keyboard::Modifiers::SHIFT).is_empty() => {
                     operation::is_focused(DIRECTORY_NAME).then(|focused| {
                         operation::focus(if focused {
                             DIRECTORY_PERMISSIONS
@@ -144,10 +142,14 @@ impl Workspace {
         }
         if self.file_menu.is_some() || self.file_modal() {
             return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
-                if self.file_menu.is_some() {
+                if self.transfers.open {
+                    Task::done(Message::Transfer(
+                        crate::model::transfers::TransferAction::Close,
+                    ))
+                } else if self.file_menu.is_some() {
                     Task::done(Message::CloseFileMenu)
                 } else {
-                    Task::done(Message::CloseFileTask)
+                    Task::done(Message::CloseFileForm)
                 }
             } else {
                 Task::none()
@@ -215,11 +217,13 @@ impl Workspace {
                 _ => Task::none(),
             };
         }
-        if key == Key::Named(Named::Escape)
-            && modifiers.is_empty()
-            && self.file_path_input.is_some()
-        {
-            return self.focus_terminal();
+        if key == Key::Named(Named::Escape) && modifiers.is_empty() {
+            if self.drag_tab.take().is_some() {
+                return Task::none();
+            }
+            if self.file_path_input.is_some() {
+                return self.focus_terminal();
+            }
         }
         if let Some(id) = self.active {
             let session = self.sessions.get(&id);

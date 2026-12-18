@@ -1,0 +1,174 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConflictChoice {
+    Replace,
+    Skip,
+    KeepBoth,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileInfo {
+    pub size: Option<u64>,
+    pub modified: Option<u64>,
+}
+
+impl FileInfo {
+    pub fn local(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            size: metadata.is_file().then(|| metadata.len()),
+            modified: metadata.modified().ok().and_then(seconds),
+        }
+    }
+
+    pub fn remote(metadata: &super::Metadata) -> Self {
+        Self {
+            size: metadata.size,
+            modified: metadata.modified.map(u64::from),
+        }
+    }
+}
+
+fn seconds(time: SystemTime) -> Option<u64> {
+    Some(time.duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Conflict {
+    pub id: Uuid,
+    pub path: String,
+    pub source: FileInfo,
+    pub existing: FileInfo,
+    pub replace_blocked: Option<&'static str>,
+    pub reply: mpsc::UnboundedSender<(ConflictChoice, bool)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum TransferPath {
+    Local(PathBuf),
+    Remote(Vec<u8>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum DestinationChange {
+    Renamed(String),
+    Skipped,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum TransferRequest {
+    Started,
+    Destinations(HashMap<usize, DestinationChange>),
+    Prompt(Conflict),
+    Reserve(TransferPath, mpsc::UnboundedSender<bool>),
+    Release(TransferPath),
+}
+
+// A policy lives for exactly one attempt. A retry must get fresh consent.
+pub(super) struct Conflicts<'a> {
+    notify: &'a (dyn Fn(TransferRequest) + Sync),
+    policy: Option<ConflictChoice>,
+    changes: HashMap<usize, DestinationChange>,
+}
+
+impl<'a> Conflicts<'a> {
+    pub fn new(notify: &'a (dyn Fn(TransferRequest) + Sync)) -> Self {
+        Self {
+            notify,
+            policy: None,
+            changes: HashMap::new(),
+        }
+    }
+
+    // Index by original selection, before removing skipped roots or reordering
+    // directory traversal. The original operation stays intact for Retry.
+    pub fn record(&mut self, index: usize, change: DestinationChange) {
+        self.changes.insert(index, change);
+    }
+
+    pub fn report_destinations(&mut self) {
+        if !self.changes.is_empty() {
+            (self.notify)(TransferRequest::Destinations(std::mem::take(
+                &mut self.changes,
+            )));
+        }
+    }
+
+    pub async fn choose(
+        &mut self,
+        path: String,
+        source: FileInfo,
+        existing: FileInfo,
+        replace_blocked: Option<&'static str>,
+    ) -> io::Result<ConflictChoice> {
+        let allowed = |choice| choice != ConflictChoice::Replace || replace_blocked.is_none();
+        if let Some(choice) = self.policy.filter(|choice| allowed(*choice)) {
+            return Ok(choice);
+        }
+        self.report_destinations();
+        let (reply, mut answer) = mpsc::unbounded_channel();
+        (self.notify)(TransferRequest::Prompt(Conflict {
+            id: Uuid::new_v4(),
+            path,
+            source,
+            existing,
+            replace_blocked,
+            reply,
+        }));
+        let (choice, apply) = answer
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "Transfer canceled"))?;
+        if !allowed(choice) {
+            return Err(super::invalid("This item cannot be replaced safely"));
+        }
+        if apply {
+            self.policy = Some(choice);
+        }
+        Ok(choice)
+    }
+
+    // Hold the candidate across the filesystem lookup. Accepted names stay
+    // reserved until the attempt ends, even while files are still being staged.
+    pub async fn reserve(
+        &self,
+        path: TransferPath,
+        available: impl Future<Output = io::Result<bool>>,
+    ) -> io::Result<bool> {
+        let (reply, mut answer) = mpsc::unbounded_channel();
+        (self.notify)(TransferRequest::Reserve(path.clone(), reply));
+        let granted = answer
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "Transfer canceled"))?;
+        if !granted {
+            return Ok(false);
+        }
+        let result = available.await;
+        if !matches!(result, Ok(true)) {
+            (self.notify)(TransferRequest::Release(path));
+        }
+        result
+    }
+}
+
+pub(super) fn numbered_name(name: &[u8], directory: bool, number: usize) -> Vec<u8> {
+    let split = name
+        .iter()
+        .rposition(|&byte| byte == b'.')
+        .filter(|&pos| !directory && pos > 0 && pos + 1 < name.len())
+        .unwrap_or(name.len());
+    [
+        &name[..split],
+        format!(" ({number})").as_bytes(),
+        &name[split..],
+    ]
+    .concat()
+}

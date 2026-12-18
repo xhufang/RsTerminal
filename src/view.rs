@@ -12,6 +12,7 @@ mod terminal_completion;
 mod terminal_continuation;
 mod terminal_scrollbar;
 mod terminal_selection;
+mod transfers;
 mod tree_menu;
 
 use std::{fmt::Write, time::Duration};
@@ -47,14 +48,6 @@ use terminal_selection::TerminalSurface;
 
 const TREE_ICON_SIZE: u32 = 16;
 const SIDEBAR_RAIL_WIDTH: f32 = 40.0;
-pub(crate) fn tab_width(state: &Workspace, width: f32) -> f32 {
-    let badge = if state.tab_groups.len() > 1 {
-        24.0
-    } else {
-        0.0
-    };
-    (width - badge - panes::GROUP_BUTTON_WIDTH).clamp(96.0, 180.0)
-}
 
 pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     let colors = state.appearance.colors();
@@ -86,16 +79,15 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             .clip(true)
     ]
     .height(Length::Fill);
-    if state.visible_sessions().next().is_none()
+    let show_files = state.visible_sessions().next().is_none()
         || state
             .visible_sessions()
-            .any(|id| state.sessions[&id].ssh_profile().is_some())
-    {
+            .any(|id| state.sessions[&id].ssh_profile().is_some());
+    if show_files {
         body = body.push(files::panel(state));
     }
-    if let Some(task) = state.file_task.as_ref().filter(|task| task.minimized) {
-        body = body.push(editor::transfer_status(task, colors));
-    }
+    let window_transfers = (state.transfers.visible() && !(show_files && state.files_expanded))
+        .then(|| transfers::compact_status(&state.transfers, colors));
     let body = sensor(body).on_resize(|size| Message::WorkspaceResized {
         width: size.width,
         file_panel_height_limit: files::height_limit(size.height),
@@ -112,6 +104,7 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             };
             (protocol, address, session.is_connected())
         }),
+        window_transfers,
         state.window_state,
         state.appearance,
         state.can_manage_tree() && state.tree_menu.is_none(),
@@ -163,7 +156,6 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
         layers = layers.push(files::context_menu(
             menu,
             session.map(|(_, session)| session),
-            state.file_task.is_some(),
             colors,
         ));
     }
@@ -182,20 +174,27 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     }
     if let Some(file) = &state.remote_editor {
         let connected = state.remote_editor_connected();
-        layers = layers.push(remote_editor::dialog(file, connected, colors));
+        layers = layers.push(remote_editor::dialog(
+            file,
+            connected,
+            &state.transfers,
+            colors,
+        ));
         if let Some(confirmation) = file.confirmation
             && state.close_prompt.is_none()
         {
             layers = layers.push(remote_editor::confirmation(confirmation, connected, colors));
         }
     }
-    if let Some(task) = &state.file_task
-        && !task.minimized
+    if state.transfers.open {
+        layers = layers.push(transfers::center(&state.transfers, colors));
+    }
+    if let Some(task) = &state.file_form
         && !task.choosing_destination()
     {
-        layers = layers.push(editor::file_task_dialog(
+        layers = layers.push(editor::file_form_dialog(
             task,
-            state.can_run_file_task(task),
+            state.can_submit_file_form(task),
             colors,
         ));
     }

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fmt;
 
 use chrono::{DateTime, Local};
 use iced::widget::{
@@ -9,9 +10,10 @@ use iced::{Alignment, Element, Length, Size};
 use uuid::Uuid;
 
 use super::resize::{COLUMN_GAP, ResizeEdge, ResizeTarget};
-use super::{control, horizontal_rule, pane_scroll, tree_menu};
-use crate::files::{self, Entry, EntryLabels, Kind, Listing, ROOT};
+use super::{control, horizontal_rule, pane_scroll, transfers, tree_menu};
+use crate::files::{self, Entry, EntryLabels, FileNotice, Kind, Listing, ROOT};
 use crate::icons::Icon;
+use crate::model::transfers::TransferManager;
 use crate::model::{
     FileAction, FileColumns, FileCommand, FileMenu, FileMenuAction, FileSelection, Session,
     SessionStatus, Workspace,
@@ -50,7 +52,6 @@ const MIN_WORKSPACE_HEIGHT: f32 = 112.0;
 pub(super) fn context_menu(
     menu: &FileMenu,
     session: Option<&Session>,
-    busy: bool,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
     use FileMenuAction::{Copy, Run};
@@ -132,9 +133,6 @@ pub(super) fn context_menu(
                 let enabled = current
                     && match action {
                         FileMenuAction::Refresh => menu.can_refresh(session),
-                        Run(_) | FileMenuAction::Open | FileMenuAction::NewDirectory if busy => {
-                            false
-                        }
                         Run(FileCommand::Upload) => menu.can_upload(),
                         _ => true,
                     };
@@ -162,12 +160,7 @@ pub(super) fn panel(state: &Workspace) -> Element<'_, Message> {
     let colors = state.appearance.colors();
     let session = state.active.and_then(|id| state.sessions.get(&id));
     let reserved = (state.terminal_minimum().height - MIN_WORKSPACE_HEIGHT).max(0.0);
-    let transfer = if state.file_task.as_ref().is_some_and(|task| task.minimized) {
-        28.0
-    } else {
-        0.0
-    };
-    let height = state.files_height.current(reserved + transfer);
+    let height = state.files_height.current(reserved);
     let bar = column![horizontal_rule(colors.rule), header(session, state, colors)];
     let bar: Element<'static, Message> = if state.files_expanded {
         stack![
@@ -196,6 +189,7 @@ pub(super) fn panel(state: &Workspace) -> Element<'_, Message> {
             .push(horizontal_rule(colors.rule))
             .push(footer(
                 session,
+                &state.transfers,
                 session
                     .and_then(Session::ssh_profile)
                     .is_some_and(|profile| {
@@ -344,6 +338,7 @@ fn header(
 
 fn footer(
     session: Option<&Session>,
+    transfers: &TransferManager,
     follow: bool,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
@@ -352,6 +347,7 @@ fn footer(
         .filter(|session| session.is_connected())
         .and_then(|session| session.tab.as_ref())
         .is_some_and(|tab| tab.screen.shell_state().directory.is_some());
+    let mut has_file_status = false;
     if let Some(session) = session {
         let browser = &session.files;
         let failure = browser.visible_failure();
@@ -360,6 +356,10 @@ fn footer(
                 format!("{} · {}", failure.message, files::path_label(&failure.path)),
                 colors.error,
             )
+        } else if let Some((label, error)) = browser.change_errors.front() {
+            (format!("{label} · {error}"), colors.error)
+        } else if browser.changing() {
+            ("Updating remote files…".into(), colors.secondary)
         } else if let Some(error) = &browser.follow_error {
             (error.clone(), colors.error)
         } else if let Some(path) = browser.loading_path() {
@@ -373,11 +373,14 @@ fn footer(
                 colors.secondary,
             )
         } else if let Some(notice) = &browser.notice {
-            (notice.clone(), colors.secondary)
+            (notice.to_string(), colors.secondary)
         } else {
             (String::new(), colors.secondary)
         };
-        bar = bar.push(label(status, color));
+        has_file_status = !status.is_empty();
+        if has_file_status {
+            bar = bar.push(label(status, color));
+        }
         if failure.is_some() {
             bar = bar
                 .push(
@@ -395,7 +398,28 @@ fn footer(
                     "Dismiss error",
                     quiet,
                 ));
+        } else if !browser.change_errors.is_empty() {
+            bar = bar.push(control(
+                Icon::Close,
+                colors.tool,
+                24,
+                24,
+                Message::Files(FileAction::DismissChangeError),
+                "Dismiss file operation error",
+                quiet,
+            ));
         }
+    }
+    if transfers.visible() {
+        bar = bar.push(if has_file_status {
+            transfers::compact_status(transfers, colors)
+        } else {
+            transfers::status(transfers, colors)
+        });
+    } else if !has_file_status {
+        bar = bar.push(space().width(Length::Fill));
+    }
+    if session.is_some() {
         bar = bar.push(control(
             Icon::Locate,
             if follow { colors.accent } else { colors.tool },
@@ -410,7 +434,7 @@ fn footer(
             if follow { selected } else { quiet },
         ));
     } else {
-        bar = bar.push(space().width(Length::Fill)).push(
+        bar = bar.push(
             button(
                 container(Icon::Locate.draw(colors.offline))
                     .center_x(32)
@@ -737,6 +761,66 @@ fn table_cell(
     .width(width)
     .clip(true)
     .into()
+}
+
+impl fmt::Display for FileNotice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (skipped, special) = match self {
+            Self::Created => return f.write_str("Folder created"),
+            Self::Deleted(1) => return f.write_str("Deleted"),
+            Self::Deleted(n) => return write!(f, "Deleted {n} items"),
+            Self::Moved(n) => return write!(f, "Moved {n} items"),
+            Self::Changed => return f.write_str("Changes saved"),
+            Self::Saved(backup) => {
+                f.write_str("Saved to remote")?;
+                if let Some(path) = backup {
+                    write!(f, " · Backup saved as {path}")?;
+                }
+                return Ok(());
+            }
+            Self::TooLarge => {
+                return f.write_str("File exceeds 2 MiB. Use Download to save a copy.");
+            }
+            Self::NonText => {
+                return f
+                    .write_str("Not a supported UTF-8 text file. Use Download to save a copy.");
+            }
+            Self::Uploaded {
+                count,
+                destination,
+                renamed,
+                skipped,
+            } => {
+                if *count == 0 {
+                    f.write_str("No items uploaded")?;
+                } else {
+                    let unit = if *count == 1 { "item" } else { "items" };
+                    write!(f, "Uploaded {count} {unit} to {destination}")?;
+                }
+                f.write_str(renamed)?;
+                (*skipped, 0)
+            }
+            Self::Downloaded {
+                count,
+                destination,
+                skipped,
+                special,
+            } => {
+                match count {
+                    Some(n) => write!(f, "Downloaded {n} items to {destination}")?,
+                    None => write!(f, "Downloaded to {destination}")?,
+                }
+                (*skipped, *special)
+            }
+        };
+        if skipped > 0 {
+            write!(f, " · {skipped} conflicts skipped")?;
+        }
+        if special > 0 {
+            write!(f, " · {special} links or special files skipped")?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn size_label(bytes: u64) -> String {
