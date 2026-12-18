@@ -124,7 +124,6 @@ pub(crate) struct TerminalMenu {
     tab: Option<Uuid>,
     pub position: Point,
     pub link: Option<LinkTarget>,
-    pub can_download: bool,
     pub can_copy: bool,
     pub can_cut: bool,
     pub can_paste: bool,
@@ -469,7 +468,6 @@ impl Workspace {
             tab,
             position,
             link: link.filter(|_| can_paste),
-            can_download: self.file_task.is_none(),
             can_copy,
             can_cut: can_paste && screen.command_selection().is_some(),
             can_paste,
@@ -554,7 +552,7 @@ impl Workspace {
                             }
                             CopyLink => LinkOperation::CopyPath,
                             RevealLink => LinkOperation::Reveal,
-                            DownloadLink if self.file_task.is_none() => LinkOperation::Download,
+                            DownloadLink => LinkOperation::Download,
                             _ => return Task::none(),
                         };
                         self.open_terminal_path(menu.session, path, resolution, operation, None);

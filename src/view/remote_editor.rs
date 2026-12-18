@@ -11,6 +11,7 @@ use iced::{Alignment, Color, Element, Length, Size, border};
 use super::{SearchBar, VerticalScrollbar, control, editor, resize};
 use crate::editor_caret::{EditorDecorations, with_editor_scroll};
 use crate::icons::Icon;
+use crate::model::transfers::{TransferAction, TransferManager};
 use crate::model::{EditorConfirmation, RemoteEditor, RemoteEditorAction};
 use crate::style::{
     Colors, TERMINAL_FONT, TERMINAL_FONT_SIZE, UI_FONT, accent, interface_text, quiet, surface,
@@ -23,6 +24,7 @@ const AFTER_DRAW: Duration = Duration::from_millis(1);
 pub(super) fn dialog<'a>(
     file: &'a RemoteEditor,
     connected: bool,
+    transfers: &'a TransferManager,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
     resize::dialog(
@@ -32,13 +34,14 @@ pub(super) fn dialog<'a>(
         file.fullscreen,
         colors,
         |bounds| Message::RemoteEditor(RemoteEditorAction::Resize(bounds)),
-        move |size| panel(file, connected, size, colors),
+        move |size| panel(file, connected, transfers, size, colors),
     )
 }
 
 fn panel<'a>(
     file: &'a RemoteEditor,
     connected: bool,
+    transfers: &'a TransferManager,
     size: Size,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
@@ -65,6 +68,29 @@ fn panel<'a>(
             (available && connected).then_some(Message::RemoteEditor(RemoteEditorAction::Download))
         ),
     ];
+    if transfers.visible() {
+        let waiting = transfers
+            .active
+            .iter()
+            .any(|task| task.conflict().is_some());
+        toolbar = toolbar.push(control(
+            Icon::Download,
+            if waiting {
+                colors.validation
+            } else {
+                colors.tool
+            },
+            26,
+            26,
+            available.then_some(Message::Transfer(TransferAction::Open)),
+            if waiting {
+                "Resolve transfer conflicts"
+            } else {
+                "Transfers"
+            },
+            quiet,
+        ));
+    }
     if !connected && !file.reconnecting {
         toolbar = toolbar.push(action(
             "Reconnect",

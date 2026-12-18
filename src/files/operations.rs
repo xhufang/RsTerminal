@@ -8,7 +8,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::oneshot;
 use tokio::time::{MissedTickBehavior, interval};
 
-use super::{Kind, Metadata, Sftp, invalid, join, valid_entry_name};
+use super::conflict::Conflicts;
+use super::{Kind, Metadata, Sftp, TransferRequest, invalid, join, valid_entry_name};
 
 pub(super) const OPEN: u8 = 3;
 pub(super) const LSTAT: u8 = 7;
@@ -19,8 +20,7 @@ pub(super) const RENAME: u8 = 18;
 pub(super) const ATTRS: u8 = 105;
 pub(super) const EXTENDED: u8 = 200;
 pub(super) const EXTENDED_REPLY: u8 = 201;
-const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
-const UPLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(33);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone)]
 pub(crate) struct FileItem {
@@ -40,6 +40,29 @@ pub(crate) enum FileOperation {
 pub(crate) enum DownloadDestination {
     SaveAs(PathBuf),
     IntoDirectory(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum FileNotice {
+    Created,
+    Deleted(usize),
+    Moved(usize),
+    Changed,
+    Saved(Option<String>),
+    TooLarge,
+    NonText,
+    Uploaded {
+        count: usize,
+        destination: String,
+        renamed: String,
+        skipped: usize,
+    },
+    Downloaded {
+        count: Option<usize>,
+        destination: String,
+        skipped: usize,
+        special: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -79,9 +102,10 @@ pub(crate) async fn perform(
     parent: &[u8],
     items: &[FileItem],
     operation: &FileOperation,
-    cancelled: Option<oneshot::Receiver<()>>,
+    mut cancelled: Option<oneshot::Receiver<()>>,
     report: impl FnMut(TransferProgress),
-) -> io::Result<String> {
+    notify: impl Fn(TransferRequest) + Sync,
+) -> io::Result<FileNotice> {
     if !parent.starts_with(b"/")
         || parent.contains(&0)
         || (items.is_empty() && !matches!(operation, FileOperation::Upload(_)))
@@ -106,14 +130,32 @@ pub(crate) async fn perform(
         _ => {}
     }
 
-    let mut sftp = Sftp::connect(reader, writer).await?;
+    let connect = Sftp::connect(reader, writer);
+    let mut sftp = if let Some(signal) = &mut cancelled {
+        tokio::select! {
+            biased;
+            _ = signal => return Err(io::Error::new(io::ErrorKind::Interrupted, "Transfer canceled")),
+            result = connect => result?,
+        }
+    } else {
+        connect.await?
+    };
     let progress = Mutex::new(TransferProgress::default());
+    let mut conflicts = Conflicts::new(&notify);
     match operation {
         FileOperation::Download(destination) => {
+            let cancelled =
+                cancelled.ok_or_else(|| invalid("Missing download cancellation receiver"))?;
             return report_transfer(
-                sftp.download_items(parent, items, destination, &progress),
+                sftp.download_items(
+                    parent,
+                    items,
+                    destination,
+                    cancelled,
+                    &progress,
+                    &mut conflicts,
+                ),
                 &progress,
-                DOWNLOAD_PROGRESS_INTERVAL,
                 report,
             )
             .await;
@@ -124,9 +166,15 @@ pub(crate) async fn perform(
             let cancelled =
                 cancelled.ok_or_else(|| invalid("Missing upload cancellation receiver"))?;
             return report_transfer(
-                sftp.upload(target, items.is_empty(), sources, cancelled, &progress),
+                sftp.upload(
+                    target,
+                    items.is_empty(),
+                    sources,
+                    cancelled,
+                    &progress,
+                    &mut conflicts,
+                ),
                 &progress,
-                UPLOAD_PROGRESS_INTERVAL,
                 report,
             )
             .await;
@@ -156,21 +204,19 @@ pub(crate) async fn perform(
         }
     }
     Ok(match (operation, items.len()) {
-        (FileOperation::Delete, 1) => "Deleted".into(),
-        (FileOperation::Delete, count) => format!("Deleted {count} items"),
-        (FileOperation::Move(_), count) if count > 1 => format!("Moved {count} items"),
-        _ => "Changes saved".into(),
+        (FileOperation::Delete, count) => FileNotice::Deleted(count),
+        (FileOperation::Move(_), count) if count > 1 => FileNotice::Moved(count),
+        _ => FileNotice::Changed,
     })
 }
 
 async fn report_transfer(
-    transfer: impl Future<Output = io::Result<String>>,
+    transfer: impl Future<Output = io::Result<FileNotice>>,
     progress: &Mutex<TransferProgress>,
-    period: Duration,
     mut report: impl FnMut(TransferProgress),
-) -> io::Result<String> {
+) -> io::Result<FileNotice> {
     tokio::pin!(transfer);
-    let mut ticks = interval(period);
+    let mut ticks = interval(PROGRESS_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_report = TransferProgress::default();
     loop {

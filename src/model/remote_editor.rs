@@ -557,11 +557,7 @@ impl Workspace {
         target: FileTarget,
         loaded: Option<(RemoteFile, Option<SourceLocation>)>,
     ) {
-        if self.file_task.is_some()
-            || self.remote_editor.is_some()
-            || !self.can_manage_tree()
-            || !target.can_open()
-        {
+        if !self.can_manage_tree() || !target.can_open() {
             return;
         }
         let Some(session) = self.active else {
@@ -737,7 +733,7 @@ impl Workspace {
             RemoteEditorAction::Download if !editor.saving() => {
                 if Self::directory_tab(&self.sessions, editor.target.tab).is_some() {
                     let target = editor.target.clone();
-                    return self.start_file_task(target, FileCommand::Download);
+                    return self.start_file_form(target, FileCommand::Download);
                 }
             }
             RemoteEditorAction::Reconnect if !editor.reconnecting => {
@@ -793,6 +789,14 @@ impl Workspace {
         };
         if editor.has_unconfirmed_save() {
             editor.read(tab);
+            return operation::focus(REMOTE_EDITOR_TEXT);
+        }
+        if self
+            .transfers
+            .busy(&self.sessions, tab, std::slice::from_ref(&editor.path))
+        {
+            editor.error =
+                Some("Another operation is using this file. Your edits were kept.".into());
             return operation::focus(REMOTE_EDITOR_TEXT);
         }
         let bytes = document.bytes_to_save();
@@ -908,13 +912,9 @@ impl Workspace {
         if let Some(session) = self.live_session(tab)
             && let Some(tab) = &session.tab
         {
-            session.files.notice = Some(match backup {
-                Some(path) => format!(
-                    "Saved to remote · Backup saved as {}",
-                    files::path_label(&path)
-                ),
-                None => "Saved to remote".into(),
-            });
+            session.files.notice = Some(files::FileNotice::Saved(
+                backup.map(|path| files::path_label(&path)),
+            ));
             session.files.refresh_directory(tab, &editor.target.parent);
         }
     }

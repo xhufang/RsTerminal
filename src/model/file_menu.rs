@@ -11,10 +11,11 @@ use iced::{
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use super::transfers::TransferKind;
 use super::{FileAction, Session, Workspace};
-use crate::files::{self, DownloadDestination, FileItem, FileOperation, TransferProgress};
+use crate::files::{self, DownloadDestination, FileItem, FileOperation};
 use crate::terminal::Input;
-use crate::{DIRECTORY_NAME, FILE_TASK_VALUE, Message, TERMINAL_FOCUS};
+use crate::{DIRECTORY_NAME, FILE_FORM_VALUE, Message, TERMINAL_FOCUS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileCommand {
@@ -109,64 +110,41 @@ impl FileTarget {
     }
 }
 
-pub(crate) struct FileTask {
-    pub minimized: bool,
-    pub host: String,
+pub(super) struct PendingChange {
+    pub paths: Vec<Vec<u8>>,
+    refresh: Vec<Vec<u8>>,
+    label: String,
+    _cancel: oneshot::Sender<()>,
+}
+
+// A form only owns user input. The session owns the request after confirmation.
+pub(crate) struct FileForm {
     pub target: FileTarget,
     pub command: FileCommand,
     pub value: String,
     pub error: Option<String>,
-    pub transfer_progress: TransferProgress,
-    pub transfer_complete: Option<String>,
-    pending: Option<(Uuid, Option<oneshot::Sender<()>>)>,
-    upload_sources: Vec<PathBuf>,
     #[cfg(windows)]
     picker: Option<Uuid>,
-    #[cfg(windows)]
-    destination: Option<DownloadDestination>,
 }
 
-impl FileTask {
-    fn new(target: FileTarget, command: FileCommand, value: String, host: String) -> Self {
+impl FileForm {
+    fn new(target: FileTarget, command: FileCommand, value: String) -> Self {
         Self {
-            minimized: false,
-            host,
             target,
             command,
             value,
             error: None,
-            transfer_progress: TransferProgress::default(),
-            transfer_complete: None,
-            pending: None,
-            upload_sources: Vec::new(),
             #[cfg(windows)]
             picker: None,
-            #[cfg(windows)]
-            destination: None,
         }
     }
 
-    pub fn running(&self) -> bool {
-        self.pending.is_some()
-    }
-
     pub fn can_close(&self) -> bool {
-        !self.choosing_destination() && (!self.running() || self.command.is_transfer())
+        !self.choosing_destination()
     }
 
     pub fn uses_native_picker(&self) -> bool {
         cfg!(windows) && self.command.is_transfer()
-    }
-
-    pub fn cancelling(&self) -> bool {
-        matches!(self.pending, Some((_, None)))
-    }
-
-    pub fn show_transfer_progress(&self) -> bool {
-        self.command.is_transfer()
-            && (self.running()
-                || self.transfer_complete.is_some()
-                || !self.upload_sources.is_empty())
     }
 
     pub fn choosing_destination(&self) -> bool {
@@ -224,40 +202,11 @@ impl FileTask {
             }
         }
     }
-
-    fn operation(&self) -> Option<FileOperation> {
-        Some(match self.command {
-            FileCommand::Delete => FileOperation::Delete,
-            FileCommand::Rename => FileOperation::Rename(self.value.as_bytes().to_vec()),
-            FileCommand::Move => FileOperation::Move(self.value.as_bytes().to_vec()),
-            FileCommand::Upload => {
-                if self.upload_sources.is_empty() {
-                    return None;
-                }
-                FileOperation::Upload(self.upload_sources.clone())
-            }
-            FileCommand::Download => {
-                #[cfg(windows)]
-                let destination = self.destination.clone()?;
-                #[cfg(not(windows))]
-                let destination = DownloadDestination::IntoDirectory(PathBuf::from(&self.value));
-                FileOperation::Download(destination)
-            }
-        })
-    }
 }
 
 impl Workspace {
     pub fn file_modal(&self) -> bool {
-        self.file_task.as_ref().is_some_and(|task| !task.minimized)
-    }
-
-    fn transfer_host(&self, target: &FileTarget) -> String {
-        self.sessions
-            .iter()
-            .find(|(_, session)| session.terminal_id() == Some(target.tab))
-            .map(|(&id, _)| self.pane_label(id))
-            .unwrap_or_default()
+        self.file_form.is_some() || self.transfers.open
     }
 
     pub fn open_file_menu(&mut self, listing: Uuid, entry: Option<usize>) -> bool {
@@ -357,7 +306,7 @@ impl Workspace {
                 if !valid {
                     return self.focus_terminal();
                 }
-                self.start_file_task(menu.target, command)
+                self.start_file_form(menu.target, command)
             }
             FileMenuAction::Copy { path, terminal } => {
                 let format = |value: Vec<u8>| {
@@ -420,7 +369,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn start_file_task(
+    pub(super) fn start_file_form(
         &mut self,
         target: FileTarget,
         command: FileCommand,
@@ -434,11 +383,10 @@ impl Workspace {
             #[cfg(not(windows))]
             FileCommand::Download => default_download_directory(),
         };
-        if self.file_task.is_some() {
+        if self.file_form.is_some() {
             return Task::none();
         }
-        let host = self.transfer_host(&target);
-        self.file_task = Some(FileTask::new(target, command, value, host));
+        self.file_form = Some(FileForm::new(target, command, value));
         #[cfg(windows)]
         if command == FileCommand::Download {
             return self.choose_download_destination();
@@ -450,33 +398,65 @@ impl Workspace {
         if command == FileCommand::Delete {
             Task::none()
         } else {
-            operation::focus(FILE_TASK_VALUE)
+            operation::focus(FILE_FORM_VALUE)
         }
     }
 
-    pub fn can_run_file_task(&self, task: &FileTask) -> bool {
-        !task.running()
-            && !task.choosing_destination()
-            && task.transfer_complete.is_none()
+    pub fn can_submit_file_form(&self, task: &FileForm) -> bool {
+        !task.choosing_destination()
             && task.validation().is_none()
             && self.trust.is_empty()
             && Self::directory_tab(&self.sessions, task.target.tab).is_some()
     }
 
-    pub fn run_file_task(&mut self) {
+    pub fn submit_file_form(&mut self) {
         let Some(task) = self
-            .file_task
+            .file_form
             .as_ref()
-            .filter(|task| self.can_run_file_task(task))
+            .filter(|task| self.can_submit_file_form(task))
         else {
             return;
         };
         let Some(tab) = Self::directory_tab(&self.sessions, task.target.tab) else {
             return;
         };
-        let Some(operation) = task.operation() else {
-            return;
+        let operation = match task.command {
+            FileCommand::Delete => FileOperation::Delete,
+            FileCommand::Rename => FileOperation::Rename(task.value.as_bytes().to_vec()),
+            FileCommand::Move => FileOperation::Move(task.value.as_bytes().to_vec()),
+            #[cfg(not(windows))]
+            FileCommand::Download => {
+                let destination = DownloadDestination::IntoDirectory(PathBuf::from(&task.value));
+                self.accept_transfer(TransferKind::Download(destination));
+                return;
+            }
+            _ => return,
         };
+        let parent = &task.target.parent;
+        let mut paths = Vec::new();
+        let mut refresh = vec![parent.clone()];
+        for item in &task.target.items {
+            paths.push(files::join(parent, &item.name));
+            match &operation {
+                FileOperation::Rename(name) => paths.push(files::join(parent, name)),
+                FileOperation::Move(directory) => paths.push(files::join(directory, &item.name)),
+                _ => {}
+            }
+        }
+        if matches!(operation, FileOperation::Move(_)) {
+            let directory = task.value.trim_end_matches('/');
+            refresh.push(if directory.is_empty() {
+                files::ROOT.to_vec()
+            } else {
+                directory.as_bytes().to_vec()
+            });
+        }
+        if self.transfers.busy(&self.sessions, tab, &paths) {
+            if let Some(task) = &mut self.file_form {
+                task.error = Some("This path is in use by another file operation.".into());
+            }
+            return;
+        }
         let id = Uuid::new_v4();
         let result = tab.operate_on_files(
             id,
@@ -484,25 +464,42 @@ impl Workspace {
             task.target.items.clone(),
             operation,
         );
-        if let Some(task) = &mut self.file_task {
-            match result {
-                Ok(cancel) => {
-                    task.pending = Some((id, Some(cancel)));
-                    task.error = None;
-                    task.transfer_progress = TransferProgress::default();
+        match result {
+            Ok(cancel) => {
+                let label = task.target.label();
+                let tab = tab.id;
+                self.track_change(tab, id, paths, refresh, label, cancel);
+                self.close_file_form();
+            }
+            Err(error) => {
+                if let Some(task) = &mut self.file_form {
+                    task.error = Some(error);
                 }
-                Err(error) => task.error = Some(error),
             }
         }
     }
 
+    fn accept_transfer(&mut self, kind: TransferKind) -> bool {
+        if !self
+            .file_form
+            .as_ref()
+            .is_some_and(|task| self.can_submit_file_form(task))
+        {
+            return false;
+        }
+        let Some(task) = self.file_form.take() else {
+            return false;
+        };
+        self.terminal_focused = self.active.is_some() && self.remote_editor.is_none();
+        self.enqueue_transfer(task.target, kind);
+        true
+    }
+
     #[cfg(windows)]
     pub fn choose_download_destination(&mut self) -> Task<Message> {
-        let Some(task) = self
-            .file_task
-            .as_ref()
-            .filter(|task| task.command == FileCommand::Download && self.can_run_file_task(task))
-        else {
+        let Some(task) = self.file_form.as_ref().filter(|task| {
+            task.command == FileCommand::Download && self.can_submit_file_form(task)
+        }) else {
             return Task::none();
         };
         let request = Uuid::new_v4();
@@ -511,9 +508,8 @@ impl Workspace {
             _ => None,
         };
         let picker = crate::file_dialog::pick_download(request, single_file);
-        if let Some(task) = &mut self.file_task {
+        if let Some(task) = &mut self.file_form {
             task.picker = Some(request);
-            task.destination = None;
             task.error = None;
         }
         picker
@@ -526,7 +522,7 @@ impl Workspace {
         result: Result<Option<DownloadDestination>, String>,
     ) -> bool {
         let Some(task) = self
-            .file_task
+            .file_form
             .as_mut()
             .filter(|task| task.picker == Some(request))
         else {
@@ -535,10 +531,9 @@ impl Workspace {
         task.picker = None;
         match result {
             Ok(Some(destination)) => {
-                task.destination = Some(destination);
-                self.run_file_task();
+                return self.accept_transfer(TransferKind::Download(destination));
             }
-            Ok(None) => return self.close_file_task(),
+            Ok(None) => return self.close_file_form(),
             Err(error) => task.error = Some(error),
         }
         false
@@ -563,29 +558,20 @@ impl Workspace {
             parent: directory,
             items: Vec::new(),
         };
-        let host = self.transfer_host(&target);
-        let mut task = FileTask::new(target, FileCommand::Upload, String::new(), host);
-        task.upload_sources = sources;
-        self.file_task = Some(task);
-        self.terminal_focused = false;
-        self.run_file_task();
+        self.enqueue_transfer(target, TransferKind::Upload(sources));
     }
 
     #[cfg(windows)]
     pub fn choose_upload_sources(&mut self) -> Task<Message> {
-        if !self
-            .file_task
-            .as_ref()
-            .is_some_and(|task| task.command == FileCommand::Upload && self.can_run_file_task(task))
-        {
+        if !self.file_form.as_ref().is_some_and(|task| {
+            task.command == FileCommand::Upload && self.can_submit_file_form(task)
+        }) {
             return Task::none();
         }
         let request = Uuid::new_v4();
         let picker = crate::file_dialog::pick_upload(request);
-        if let Some(task) = &mut self.file_task {
+        if let Some(task) = &mut self.file_form {
             task.picker = Some(request);
-            task.upload_sources.clear();
-            task.transfer_progress = TransferProgress::default();
             task.error = None;
         }
         picker
@@ -598,7 +584,7 @@ impl Workspace {
         result: Result<Option<Vec<PathBuf>>, String>,
     ) -> bool {
         let Some(task) = self
-            .file_task
+            .file_form
             .as_mut()
             .filter(|task| task.picker == Some(request))
         else {
@@ -607,52 +593,47 @@ impl Workspace {
         task.picker = None;
         match result {
             Ok(Some(sources)) if !sources.is_empty() => {
-                task.upload_sources = sources;
-                self.run_file_task();
+                return self.accept_transfer(TransferKind::Upload(sources));
             }
-            Ok(_) => return self.close_file_task(),
+            Ok(_) => return self.close_file_form(),
             Err(error) => task.error = Some(error),
         }
         false
     }
 
-    pub fn close_file_task(&mut self) -> bool {
-        if let Some(task) = &mut self.file_task
-            // Only uploads acknowledge cancellation after staged files are removed.
-            && task.command == FileCommand::Upload
-            && let Some((_, cancel)) = &mut task.pending
-        {
-            if let Some(cancel) = cancel.take() {
-                let _ = cancel.send(());
-            }
-            return false;
-        }
-        if self.file_task.as_ref().is_some_and(FileTask::can_close) {
-            self.file_task = None;
+    pub fn close_file_form(&mut self) -> bool {
+        if self.file_form.as_ref().is_some_and(FileForm::can_close) {
+            self.file_form = None;
             self.terminal_focused = self.active.is_some() && self.remote_editor.is_none();
             return true;
         }
         false
     }
 
-    fn pending_file_task(&mut self, tab_id: Uuid, id: Uuid) -> Option<&mut FileTask> {
-        self.file_task.as_mut().filter(|task| {
-            task.target.tab == tab_id
-                && task
-                    .pending
-                    .as_ref()
-                    .is_some_and(|(pending, _)| *pending == id)
-        })
-    }
-
-    pub(super) fn update_transfer_progress(
+    pub(super) fn track_change(
         &mut self,
-        tab_id: Uuid,
+        tab: Uuid,
         id: Uuid,
-        progress: TransferProgress,
+        paths: Vec<Vec<u8>>,
+        refresh: Vec<Vec<u8>>,
+        label: String,
+        cancel: oneshot::Sender<()>,
     ) {
-        if let Some(task) = self.pending_file_task(tab_id, id) {
-            task.transfer_progress = progress;
+        if let Some(session) = self.live_session(tab) {
+            let mut paths: Vec<_> = paths
+                .iter()
+                .map(|path| super::transfers::remote_key(path))
+                .collect();
+            paths.sort_unstable();
+            session.files.changes.insert(
+                id,
+                PendingChange {
+                    paths,
+                    refresh,
+                    label,
+                    _cancel: cancel,
+                },
+            );
         }
     }
 
@@ -660,68 +641,37 @@ impl Workspace {
         &mut self,
         tab_id: Uuid,
         id: Uuid,
-        result: Result<String, String>,
-    ) -> Task<Message> {
-        let Some(task) = self.pending_file_task(tab_id, id) else {
-            return Task::none();
+        result: Result<files::FileNotice, String>,
+    ) {
+        let Some(session) = self.live_session(tab_id) else {
+            return;
         };
-        task.pending = None;
-        let parent = task.target.parent.clone();
-        let destination = (task.command == FileCommand::Move)
-            .then(|| task.value.trim_end_matches('/').as_bytes().to_vec());
-        let upload_directory = if task.command == FileCommand::Upload {
-            task.target
-                .items
-                .first()
-                .map(|item| files::join(&parent, &item.name))
-        } else {
-            None
+        let Some(change) = session.files.changes.remove(&id) else {
+            return;
         };
-        let refresh = task.command != FileCommand::Download;
-        let mut focus = Task::none();
-        let notice = match result {
-            Ok(notice) => {
-                if task.command == FileCommand::Download {
-                    task.transfer_complete = Some(notice.clone());
-                } else if task.minimized {
-                    // A background upload must not take focus from the current input.
-                    self.file_task = None;
-                } else {
-                    let uploaded = task.command == FileCommand::Upload;
-                    if self.close_file_task() && uploaded {
-                        focus = self.focus_after_file_dialog();
-                    }
-                }
-                Some(notice)
-            }
-            Err(error) => {
-                task.error = Some(error);
-                None
-            }
+        match result {
+            Ok(notice) => session.files.notice = Some(notice),
+            Err(error) => session.files.change_errors.push_back((change.label, error)),
+        }
+        let Some(tab) = &session.tab else {
+            return;
         };
-        if let Some(session) = self.live_session(tab_id)
-            && let Some(tab) = &session.tab
-        {
-            session.files.notice = notice;
-            if refresh {
-                session.files.refresh_directory(tab, &parent);
-                if let Some(upload_directory) = upload_directory {
-                    session.files.refresh_directory(tab, &upload_directory);
-                }
-                if let Some(destination) = destination {
-                    let destination = if destination.is_empty() {
-                        files::ROOT
-                    } else {
-                        destination.as_slice()
-                    };
-                    session.files.refresh_directory(tab, destination);
+        let server = (tab.server().0.to_owned(), tab.server().1);
+        for session in self.sessions.values_mut() {
+            if let Some(tab) = &session.tab
+                && tab.server() == (server.0.as_str(), server.1)
+            {
+                for directory in &change.refresh {
+                    session.files.refresh_directory(tab, directory);
                 }
             }
         }
-        focus
+        self.transfers.schedule(&self.sessions);
     }
 
-    pub(super) fn check_file_connection(&mut self) {
+    pub(super) fn check_file_connection(&mut self, closed_transport: Option<Uuid>) {
+        self.transfers
+            .check_connections(&self.sessions, closed_transport);
         self.check_remote_editor_connection();
         if self
             .file_menu
@@ -730,11 +680,9 @@ impl Workspace {
         {
             self.close_file_menu();
         }
-        if let Some(task) = &mut self.file_task
-            && task.transfer_complete.is_none()
+        if let Some(task) = &mut self.file_form
             && Self::directory_tab(&self.sessions, task.target.tab).is_none()
         {
-            task.pending = None;
             task.error = Some("SSH session closed".into());
         }
     }

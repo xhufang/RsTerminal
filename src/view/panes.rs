@@ -121,12 +121,13 @@ pub(super) fn grid(state: &Workspace) -> Element<'_, Message> {
         let colors = state.appearance.colors();
         for &(group_id, rect) in &regions.panes {
             let group = state.tab_group(group_id).unwrap();
+            let layout = tabs::TabLayout::new(state, group, rect);
             let bar = container(keyed_column![(
                 group_id,
-                tabs::tab_bar(state, group, super::tab_width(state, rect.width))
+                tabs::tab_bar(state, group, layout)
             )])
             .width(rect.width)
-            .height(TAB_HEIGHT.min(rect.height))
+            .height(layout.height)
             .clip(true);
             layers = layers.push(
                 pin(bar)
@@ -135,11 +136,7 @@ pub(super) fn grid(state: &Workspace) -> Element<'_, Message> {
                     .width(Length::Fill)
                     .height(Length::Fill),
             );
-            let body = Rectangle {
-                y: rect.y + TAB_HEIGHT,
-                height: (rect.height - TAB_HEIGHT).max(0.0),
-                ..rect
-            };
+            let body = layout.body;
             if let Some(id) = group.selected {
                 let content = terminal(state, id, body.width);
                 let pane = container(keyed_column![(id, content)].height(Length::Fill))
@@ -223,9 +220,9 @@ pub(super) fn drop_target(
         .into_iter()
         .find(|(_, r)| r.contains(point))?;
     let group = state.tab_group(id)?;
-    let y = point.y - rect.y - TAB_HEIGHT;
+    let body = tabs::TabLayout::new(state, group, rect).body;
     let x = (point.x - rect.x) / rect.width;
-    let y = y / (rect.height - TAB_HEIGHT).max(1.0);
+    let y = (point.y - body.y) / body.height.max(1.0);
     if group.tabs.is_empty()
         || y < 0.0
         || ((0.25..=0.75).contains(&x) && (0.25..=0.75).contains(&y))
@@ -233,14 +230,7 @@ pub(super) fn drop_target(
         return (!group.contains(tab))
             .then_some((rect, Message::Pane(id, PaneAction::MoveTab(tab, None))));
     }
-    let edge = Edge::nearest(
-        point,
-        Rectangle {
-            y: rect.y + TAB_HEIGHT,
-            height: rect.height - TAB_HEIGHT,
-            ..rect
-        },
-    );
+    let edge = Edge::nearest(point, body);
     if !state.can_split_group(id, edge) {
         return None;
     }

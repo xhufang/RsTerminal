@@ -13,6 +13,7 @@ const EXIT_FULLSCREEN: (Icon, &str) = (Icon::ExitFullscreen, "Exit fullscreen");
 pub(super) fn frame<'a>(
     body: Element<'a, Message>,
     session: Option<(&'static str, String, bool)>,
+    transfers: Option<Element<'static, Message>>,
     window_state: WindowState,
     appearance: Appearance,
     can_create: bool,
@@ -31,7 +32,7 @@ pub(super) fn frame<'a>(
         horizontal_rule(colors.rule),
         body,
         horizontal_rule(colors.rule),
-        status_bar(session, window_state, colors),
+        status_bar(session, transfers, window_state, colors),
     ];
     let window = container(layout)
         .width(Length::Fill)
@@ -198,6 +199,7 @@ fn title_bar(
 
 fn status_bar(
     session: Option<(&'static str, String, bool)>,
+    transfers: Option<Element<'static, Message>>,
     window_state: WindowState,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
@@ -222,6 +224,9 @@ fn status_bar(
             .push(address);
     } else {
         bar = bar.push(space().width(Length::Fill));
+    }
+    if let Some(transfers) = transfers {
+        bar = bar.push(separator()).push(transfers);
     }
     let (fullscreen_icon, fullscreen_label) = match window_state {
         WindowState::Windowed | WindowState::Maximized => (Icon::Fullscreen, "Enter fullscreen"),

@@ -3,17 +3,61 @@ use std::time::Duration;
 use iced::widget::{
     button, column, container, mouse_area, row, scrollable, space, stack, text_input, tooltip,
 };
-use iced::{Alignment, Element, Length, Padding, border};
+use iced::{Alignment, Element, Length, Padding, Rectangle, border};
 
 use super::{clipped_text, control, editor, horizontal_rule, vertical_rule};
 use crate::icons::Icon;
 use crate::model::{
-    ClosePrompt, CloseTarget, PaneAction, SessionStatus, TabGroup, TabRename, Workspace,
+    ClosePrompt, CloseTarget, PaneAction, SessionStatus, TAB_HEIGHT, TabGroup, TabRename, Workspace,
 };
 use crate::style::*;
 use crate::{Message, TAB_NAME, tab_strip};
 
 mod drag;
+
+const TAB_WIDTH: f32 = 180.0;
+const BADGE_WIDTH: f32 = 24.0;
+const ADD_WIDTH: u32 = 32;
+const SCROLLBAR_WIDTH: f32 = 6.0;
+
+#[derive(Clone, Copy)]
+pub(super) struct TabLayout {
+    columns: usize,
+    width: f32,
+    pub height: f32,
+    pub body: Rectangle,
+}
+
+impl TabLayout {
+    pub fn new(state: &Workspace, group: &TabGroup, pane: Rectangle) -> Self {
+        let mut available = pane.width - super::panes::GROUP_BUTTON_WIDTH;
+        if state.tab_groups.len() > 1 {
+            available -= BADGE_WIDTH;
+        }
+        if state.storage_error.is_none() {
+            available -= ADD_WIDTH as f32;
+        }
+
+        // Fit whole rows, keeping at least two thirds of a normal pane for its terminal.
+        let columns = ((available / TAB_WIDTH).round() as usize).clamp(1, group.tabs.len().max(1));
+        let rows = group.tabs.len().div_ceil(columns).max(1);
+        let limit = ((pane.height / (3.0 * TAB_HEIGHT)) as usize).max(1);
+        if rows > limit {
+            available -= SCROLLBAR_WIDTH;
+        }
+        let height = (rows.min(limit) as f32 * TAB_HEIGHT).min(pane.height);
+        Self {
+            columns,
+            width: (available / columns as f32).floor().clamp(1.0, TAB_WIDTH),
+            height,
+            body: Rectangle {
+                y: pane.y + height,
+                height: pane.height - height,
+                ..pane
+            },
+        }
+    }
+}
 
 pub(super) fn close_dialog<'a>(
     prompt: &'a ClosePrompt,
@@ -53,13 +97,18 @@ pub(super) fn close_dialog<'a>(
 pub(super) fn tab_bar<'a>(
     state: &'a Workspace,
     group: &'a TabGroup,
-    width: f32,
+    layout: TabLayout,
 ) -> Element<'a, Message> {
     let colors = state.appearance.colors();
-    let mut tabs = row![].align_y(Alignment::Center);
-    for tab in &group.tabs {
+    let mut tabs = Vec::with_capacity(group.tabs.len() + 1);
+    let mut selected_row = None;
+    let last_row = group.tabs.len().saturating_sub(1) / layout.columns;
+    for (index, tab) in group.tabs.iter().enumerate() {
         let id = tab.id;
         let active = group.selected == Some(id);
+        if active {
+            selected_row = Some(index / layout.columns);
+        }
         let focused = active && state.active_group == group.id;
         let session = &state.sessions[&id];
         let name = state.tab_name(tab);
@@ -139,43 +188,58 @@ pub(super) fn tab_bar<'a>(
         let tab = container(column![
             stripe,
             content,
-            horizontal_rule(if active { background } else { colors.rule }),
+            horizontal_rule(if active && selected_row == Some(last_row) {
+                background
+            } else {
+                colors.rule
+            }),
         ])
-        .width(width - 1.0)
+        .width((layout.width - 1.0).max(0.0))
         .style(move |_| surface(background));
-        tabs = tabs
-            .push(mouse_area(tab).on_right_press(Message::OpenTabMenu(id)))
-            .push(vertical_rule(colors.rule, 35));
+        tabs.push(
+            row![
+                mouse_area(tab).on_right_press(Message::OpenTabMenu(id)),
+                vertical_rule(colors.rule, TAB_HEIGHT)
+            ]
+            .width(layout.width)
+            .height(TAB_HEIGHT)
+            .into(),
+        );
     }
-    let add = control(
-        Icon::Plus,
-        colors.tool,
-        32,
-        34,
-        Message::OpenEditor(None),
-        "New connection tab",
-        quiet,
-    );
-    if state.storage_error.is_none() {
-        tabs = tabs.push(add);
+    let add = || {
+        control(
+            Icon::Plus,
+            colors.tool,
+            ADD_WIDTH,
+            34,
+            Message::OpenEditor(None),
+            "New connection tab",
+            quiet,
+        )
+    };
+    let single_row = last_row == 0;
+    if single_row && state.storage_error.is_none() {
+        tabs.push(add());
     }
-    let rail = column![space().height(34), horizontal_rule(colors.rule)].width(Length::Fill);
-    let tabs = scrollable(stack![
-        tabs,
-        Element::new(drag::TabDrag {
-            state,
-            group,
-            width
-        })
-    ])
-    .direction(scrollable::Direction::Horizontal(
-        scrollable::Scrollbar::new().width(3).scroller_width(3),
+    let tabs = scrollable(Element::new(drag::TabDrag {
+        state,
+        group,
+        grid: layout,
+        selected_row,
+        children: tabs,
+    }))
+    .direction(scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(SCROLLBAR_WIDTH)
+            .scroller_width(SCROLLBAR_WIDTH)
+            .spacing(0),
     ))
     .id(tab_strip(group.id))
     .width(Length::Fill)
-    .height(35);
+    .height(layout.height)
+    .style(scroll_thumb);
     let tools = super::panes::group_button(state, group.id);
-    let mut bar = row![].align_y(Alignment::Center);
+    let mut bar = row![];
     if state.tab_groups.len() > 1 {
         let color = if state.active_group == group.id {
             colors.focus
@@ -186,14 +250,18 @@ pub(super) fn tab_bar<'a>(
             .size(12)
             .color(color);
         bar = bar.push(
-            button(container(label).center_x(24).center_y(34))
+            button(container(label).center_x(BADGE_WIDTH).center_y(34))
                 .padding(0)
                 .style(quiet)
                 .on_press(Message::Pane(group.id, PaneAction::Focus)),
         );
     }
-    container(bar.push(stack![rail, tabs].width(Length::Fill)).push(tools))
-        .height(35)
+    bar = bar.push(tabs);
+    if !single_row && state.storage_error.is_none() {
+        bar = bar.push(add());
+    }
+    let rail = column![space().height(Length::Fill), horizontal_rule(colors.rule)];
+    container(stack![rail, bar.push(tools)].height(layout.height))
         .style(move |_| surface(colors.tab_bar))
         .into()
 }

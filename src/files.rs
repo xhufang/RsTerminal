@@ -5,19 +5,24 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
+mod conflict;
 mod download;
 mod editor;
 mod operations;
 mod read;
 mod upload;
+pub(crate) use conflict::{
+    Conflict, ConflictChoice, DestinationChange, TransferPath, TransferRequest,
+};
 #[cfg(windows)]
-pub(crate) use download::valid_windows_name;
+pub(crate) use download::{local_path_label, valid_windows_name};
 pub(crate) use editor::{
     MAX_EDIT_BYTES, RemoteFile, RemoteFileOperation, RemoteFileResult, edit_remote_file,
     validate_editor_text,
 };
 pub(crate) use operations::{
-    DownloadDestination, FileItem, FileOperation, TransferProgress, TransferTotal, perform,
+    DownloadDestination, FileItem, FileNotice, FileOperation, TransferProgress, TransferTotal,
+    perform,
 };
 
 pub(crate) const ROOT: &[u8] = b"/";
@@ -91,7 +96,7 @@ pub(crate) struct EntryLabels {
     pub permissions: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Metadata {
     pub size: Option<u64>,
     pub modified: Option<u32>,

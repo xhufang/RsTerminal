@@ -1,21 +1,25 @@
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
+use std::future::Future;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Mutex;
 
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, spawn_blocking};
 
+use super::conflict::{ConflictChoice, Conflicts, DestinationChange, FileInfo, TransferPath};
 use super::operations::{ATTRS, LSTAT, OPEN, STAT};
 #[cfg(not(unix))]
 use super::path_label;
 use super::read::{OPEN_READ, ReadDestination};
 use super::{
-    CLOSE, DownloadDestination, FileItem, HANDLE, Kind, MAX_LISTING_READS, OPEN_DIR, READ_DIR,
-    Response, STATUS, Sftp, TransferProgress, TransferTotal, invalid, join, valid_entry_name,
+    CLOSE, DownloadDestination, FileItem, FileNotice, HANDLE, Kind, MAX_LISTING_READS, OPEN_DIR,
+    READ_DIR, Response, STATUS, Sftp, TransferProgress, TransferTotal, invalid, join,
+    valid_entry_name,
 };
 
 const FSTAT: u8 = 8;
@@ -24,17 +28,51 @@ const SMALL_FILE_SIZE: u64 = 128 * 1024;
 const WRITE_BUFFER_SIZE: usize = 1024 * 1024;
 const DOWNLOAD_WRITE_QUEUE: usize = 4;
 
+fn download_cancelled() -> io::Error {
+    io::Error::new(ErrorKind::Interrupted, "Download canceled")
+}
+
+struct DownloadControl(Option<oneshot::Receiver<()>>);
+
+impl DownloadControl {
+    async fn cancelled(&mut self) {
+        if let Some(signal) = &mut self.0 {
+            let _ = signal.await;
+            self.0 = None;
+        }
+    }
+
+    // Interrupt network and preparation work, never detach a blocking writer.
+    async fn run<T>(&mut self, operation: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => Err(download_cancelled()),
+            result = operation => result,
+        }
+    }
+}
+
 struct DownloadEntry {
     remote: Vec<u8>,
     local: PathBuf,
     kind: Kind,
     size: Option<u64>,
+    replace: Option<LocalVersion>,
 }
 
 struct OpenDirectory {
     entry: DownloadEntry,
     handle: Vec<u8>,
     reads: usize,
+}
+
+struct DownloadPlan {
+    queue: DownloadQueue,
+    limit: usize,
+    had_conflict: bool,
+    count: Option<usize>,
+    destination: String,
+    skipped: usize,
 }
 
 #[derive(Default)]
@@ -94,13 +132,14 @@ impl DownloadQueue {
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
-    pub(super) async fn download_items(
+    async fn plan_download(
         &mut self,
         parent: &[u8],
         items: &[FileItem],
         destination: &DownloadDestination,
         progress: &Mutex<TransferProgress>,
-    ) -> io::Result<String> {
+        conflicts: &mut Conflicts<'_>,
+    ) -> io::Result<DownloadPlan> {
         let (directory, save_as) = match destination {
             DownloadDestination::IntoDirectory(directory) => (directory.as_path(), None),
             DownloadDestination::SaveAs(file) => {
@@ -117,8 +156,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         let mut queue = DownloadQueue::default();
         let mut limit = MAX_BATCH_ITEMS;
         let mut single_path = None;
+        let mut skipped = 0;
+        let mut had_conflict = false;
+        let mut reserved = HashSet::new();
+        for item in items {
+            let name = match save_as {
+                Some(name) => name.to_owned(),
+                None => local_name(&item.name)?,
+            };
+            if !reserved.insert(name_key(&name)) {
+                return Err(invalid("Multiple remote items map to the same local name"));
+            }
+        }
         // Validate every selected destination before creating any local output.
-        for group in items.chunks(MAX_BATCH_ITEMS) {
+        for (batch, group) in items.chunks(MAX_BATCH_ITEMS).enumerate() {
             let paths: Vec<_> = group.iter().map(|item| join(parent, &item.name)).collect();
             let outputs = group
                 .iter()
@@ -132,10 +183,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 .collect::<io::Result<Vec<_>>>()?;
             let check = async move {
                 spawn_blocking(move || {
-                    for path in &outputs {
-                        check_download_destination(path)?;
-                    }
-                    Ok::<_, io::Error>(outputs)
+                    outputs
+                        .into_iter()
+                        .map(|path| Ok((existing_file(&path)?, path)))
+                        .collect::<io::Result<Vec<_>>>()
                 })
                 .await
                 .map_err(io::Error::other)?
@@ -146,7 +197,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             let (outputs, (handles, replies)) = tokio::try_join!(check, lookup)?;
             limit = limit.min(handles);
             let mut selected = Vec::with_capacity(group.len());
-            for ((remote, local), reply) in paths.into_iter().zip(outputs).zip(replies) {
+            for (offset, ((remote, (existing, mut local)), reply)) in
+                paths.into_iter().zip(outputs).zip(replies).enumerate()
+            {
+                let index = batch * MAX_BATCH_ITEMS + offset;
                 let metadata = reply.expect(ATTRS)?.attributes(b"")?;
                 let kind = Kind::from_mode(metadata.mode);
                 if !matches!(kind, Kind::Directory | Kind::File | Kind::Link) {
@@ -157,6 +211,39 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 if kind == Kind::Directory && save_as.is_some() {
                     return Err(invalid("The remote item is now a directory"));
                 }
+                let mut replace = None;
+                if let Some(existing) = existing {
+                    had_conflict = true;
+                    let version = LocalVersion::read(&existing);
+                    let blocked = if kind != Kind::File || version.is_none() {
+                        Some(
+                            "Only writable regular files with known modification times can be replaced.",
+                        )
+                    } else {
+                        None
+                    };
+                    let choice = conflicts
+                        .choose(
+                            local_path_label(&local).into_owned(),
+                            FileInfo::remote(&metadata),
+                            FileInfo::local(&existing),
+                            blocked,
+                        )
+                        .await?;
+                    match choice {
+                        ConflictChoice::Skip => {
+                            conflicts.record(index, DestinationChange::Skipped);
+                            skipped += 1;
+                            continue;
+                        }
+                        ConflictChoice::Replace => replace = version,
+                        ConflictChoice::KeepBoth => {
+                            local = unused_path(&local, kind, &mut reserved, conflicts).await?;
+                            let output = local_path_label(&local).into_owned();
+                            conflicts.record(index, DestinationChange::Renamed(output));
+                        }
+                    }
+                }
                 if items.len() == 1 {
                     single_path = Some(local.clone());
                 }
@@ -165,6 +252,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                     local,
                     kind,
                     size: metadata.size,
+                    replace,
                 });
             }
             // Reject unsupported link targets before starting other selections.
@@ -174,9 +262,42 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             }
         }
 
+        conflicts.report_destinations();
+        Ok(DownloadPlan {
+            queue,
+            limit,
+            had_conflict,
+            count: single_path.is_none().then_some(items.len() - skipped),
+            destination: local_path_label(single_path.as_deref().unwrap_or(&directory))
+                .into_owned(),
+            skipped,
+        })
+    }
+
+    pub(super) async fn download_items(
+        &mut self,
+        parent: &[u8],
+        items: &[FileItem],
+        destination: &DownloadDestination,
+        cancelled: oneshot::Receiver<()>,
+        progress: &Mutex<TransferProgress>,
+        conflicts: &mut Conflicts<'_>,
+    ) -> io::Result<FileNotice> {
+        let mut control = DownloadControl(Some(cancelled));
+        let DownloadPlan {
+            mut queue,
+            limit,
+            had_conflict,
+            count,
+            destination,
+            skipped,
+        } = control
+            .run(self.plan_download(parent, items, destination, progress, conflicts))
+            .await?;
         let mut active: Vec<OpenDirectory> = Vec::new();
         let directory_limit = limit.saturating_sub(1).clamp(1, MAX_LISTING_READS / 2);
-        let mut fresh = queue.directories.is_empty() && queue.files.len() <= limit;
+        // A conflict prompt can leave the initial remote metadata stale.
+        let mut fresh = !had_conflict && queue.directories.is_empty() && queue.files.len() <= limit;
         while !queue.directories.is_empty() || !active.is_empty() || !queue.files.is_empty() {
             // Start walking children before a wide parent listing reaches EOF.
             if active.len() < directory_limit
@@ -186,7 +307,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 let count = (directory_limit - active.len()).min(queue.directories.len());
                 let start = queue.directories.len() - count;
                 active.extend(
-                    self.open_directories(queue.directories.split_off(start))
+                    self.open_directories(queue.directories.split_off(start), &mut control)
                         .await?,
                 );
                 let max_reads = MAX_LISTING_READS / active.len();
@@ -198,45 +319,46 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             // handle. In that case finish the directory before opening its files.
             let mut batch = queue.take_files(limit - active.len());
             let read_pages = queue.files.is_empty() || active.len() == limit;
-            self.prepare_download_batch(
-                &mut batch,
-                fresh,
-                &mut queue,
-                &mut active,
-                read_pages,
-                progress,
-            )
-            .await?;
+            control
+                .run(self.prepare_download_batch(
+                    &mut batch,
+                    fresh,
+                    &mut queue,
+                    &mut active,
+                    read_pages,
+                    progress,
+                ))
+                .await?;
             fresh = false;
             queue.report(progress, &active, &batch);
             if !batch.is_empty() {
-                self.download_batch(&batch, queue.files.is_empty(), progress)
+                self.download_batch(&batch, queue.files.is_empty(), progress, &mut control)
                     .await?;
             }
         }
-        let notice = match single_path {
-            Some(output) => format!("Downloaded to {}", download_path_label(&output)),
-            None => format!(
-                "Downloaded {} items to {}",
-                items.len(),
-                download_path_label(&directory)
-            ),
-        };
-        Ok(download_notice(notice, queue.skipped))
+        Ok(FileNotice::Downloaded {
+            count,
+            destination,
+            skipped,
+            special: queue.skipped,
+        })
     }
 
     async fn open_directories(
         &mut self,
         directories: Vec<DownloadEntry>,
+        control: &mut DownloadControl,
     ) -> io::Result<Vec<OpenDirectory>> {
         let requests = directories
             .iter()
             .map(|dir| (dir.remote.as_slice(), &[][..]));
-        let replies = self.request_batch(LSTAT, requests).await?;
+        let replies = control.run(self.request_batch(LSTAT, requests)).await?;
         for reply in replies {
             check_kind(&reply, Kind::Directory)?;
         }
-        let handles = self.open_download_handles(OPEN_DIR, &directories).await?;
+        let handles = control
+            .run(self.open_download_handles(OPEN_DIR, &directories))
+            .await?;
         let result = spawn_blocking(move || {
             for dir in &directories {
                 std::fs::create_dir(&dir.local)?;
@@ -379,6 +501,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 local: directory.local.join(local_name(&entry.name)?),
                 kind: entry.kind,
                 size: entry.metadata.size,
+                replace: None,
             });
         }
         Ok(())
@@ -436,10 +559,49 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         files: &[DownloadEntry],
         last_files: bool,
         progress: &Mutex<TransferProgress>,
+        control: &mut DownloadControl,
     ) -> io::Result<()> {
-        let handles = self.open_download_handles(OPEN, files).await?;
+        let handles = control.run(self.open_download_handles(OPEN, files)).await?;
         let mut sizes: Vec<_> = files.iter().map(|file| file.size).collect();
-        let (mut sink, disk) = DownloadWriter::start(files);
+        let (mut sink, mut disk) = DownloadWriter::start(files);
+        let staged = control
+            .run(self.stage_download_batch(&handles, &mut sizes, last_files, progress, &mut sink))
+            .await;
+        let written = match staged {
+            Ok(written) => written,
+            Err(error) => {
+                drop(sink);
+                disk.await.map_err(io::Error::other)??;
+                return Err(error);
+            }
+        };
+        // Closing the queue stops the next publication. If the last rename
+        // already finished, its successful result wins over late cancellation.
+        let result = tokio::select! {
+            result = &mut disk => result,
+            _ = control.cancelled() => {
+                drop(sink);
+                disk.await
+            }
+        };
+        if !result.map_err(io::Error::other)?? {
+            return Err(download_cancelled());
+        }
+        let mut progress = progress.lock().unwrap();
+        for (size, actual) in sizes.into_iter().zip(written) {
+            progress.replace_file_size(size, Some(actual));
+        }
+        Ok(())
+    }
+
+    async fn stage_download_batch(
+        &mut self,
+        handles: &[Vec<u8>],
+        sizes: &mut [Option<u64>],
+        last_files: bool,
+        progress: &Mutex<TransferProgress>,
+        sink: &mut DownloadWriter,
+    ) -> io::Result<Vec<u64>> {
         let received = async {
             // Reuse the open file handles for any sizes missing from LSTAT.
             let missing: Vec<_> = sizes
@@ -466,22 +628,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 }
             }
             self.read_files(
-                &handles,
-                &sizes,
-                ReadDestination::Download(&mut sink, progress),
+                handles,
+                sizes,
+                ReadDestination::Download(&mut *sink, progress),
             )
             .await
         }
         .await;
         let close = async {
             if self.is_synchronized() {
-                self.close_download_handles(&handles).await?;
+                self.close_download_handles(handles).await?;
             }
             Ok::<_, io::Error>(())
         };
         let flush = async {
             if received.is_ok() {
-                for index in 0..files.len() {
+                for index in 0..handles.len() {
                     sink.flush(index).await?;
                 }
             }
@@ -489,20 +651,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         };
         // Overlap the final disk writes with the remote CLOSE round trip.
         let (closed, flushed) = tokio::join!(close, flush);
-        if received.is_ok() && closed.is_ok() && flushed.is_ok() {
-            let _ = sink.blocks.send(DownloadBlock::Commit).await;
-        } else {
-            drop(sink);
-        }
-        disk.await.map_err(io::Error::other)??;
         let written = received?;
         closed?;
         flushed?;
-        let mut progress = progress.lock().unwrap();
-        for (size, actual) in sizes.into_iter().zip(written) {
-            progress.replace_file_size(size, Some(actual));
-        }
-        Ok(())
+        sink.blocks
+            .send(DownloadBlock::Commit)
+            .await
+            .map_err(|_| io::Error::other("The local download writer stopped"))?;
+        Ok(written)
     }
 }
 
@@ -529,17 +685,20 @@ pub(super) struct DownloadWriter {
 }
 
 impl DownloadWriter {
-    fn start(files: &[DownloadEntry]) -> (Self, JoinHandle<io::Result<()>>) {
-        let outputs: Vec<_> = files.iter().map(|file| file.local.clone()).collect();
+    fn start(files: &[DownloadEntry]) -> (Self, JoinHandle<io::Result<bool>>) {
+        let outputs: Vec<_> = files
+            .iter()
+            .map(|file| (file.local.clone(), file.replace))
+            .collect();
         let (blocks, mut queued) = mpsc::channel(DOWNLOAD_WRITE_QUEUE);
         let (recycle, recycled) = mpsc::channel(DOWNLOAD_WRITE_QUEUE);
         // A single worker owns all temporary files in a batch. Dropping the
         // transfer without a successful CLOSE never publishes an incomplete file.
         let disk = spawn_blocking(move || {
             let mut temporary = Vec::with_capacity(outputs.len());
-            for output in &outputs {
+            for (output, _) in &outputs {
                 if queued.is_closed() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let parent = output
                     .parent()
@@ -549,25 +708,40 @@ impl DownloadWriter {
             loop {
                 match queued.blocking_recv() {
                     Some(DownloadBlock::Data(index, mut block)) => {
+                        if queued.is_closed() {
+                            return Ok(false);
+                        }
                         temporary[index].write_all(&block)?;
                         block.clear();
                         let _ = recycle.try_send(block);
                     }
                     Some(DownloadBlock::Commit) => break,
-                    None => return Ok(()),
+                    None => return Ok(false),
                 }
             }
-            for (file, output) in temporary.into_iter().zip(outputs) {
-                // The sender stays alive until this worker finishes, unless the
-                // user cancels the download while the batch is being published.
+            for (file, (output, replace)) in temporary.into_iter().zip(outputs) {
+                let temporary = file.into_temp_path();
+                if let Some(version) = replace {
+                    let current = std::fs::symlink_metadata(&output)?;
+                    if LocalVersion::read(&current) != Some(version) {
+                        return Err(io::Error::other(format!(
+                            "Local file changed before replacement: {}",
+                            local_path_label(&output)
+                        )));
+                    }
+                }
                 if queued.is_closed() {
-                    break;
+                    return Ok(false);
                 }
-                file.into_temp_path()
-                    .persist_noclobber(output)
-                    .map_err(|error| error.error)?;
+                if replace.is_some() {
+                    temporary.persist(output).map_err(|error| error.error)?;
+                } else {
+                    temporary
+                        .persist_noclobber(output)
+                        .map_err(|error| error.error)?;
+                }
             }
-            Ok(())
+            Ok(true)
         });
         let capacity = WRITE_BUFFER_SIZE / files.len();
         let block_size = files
@@ -632,36 +806,103 @@ async fn download_location(path: &Path) -> io::Result<PathBuf> {
     Ok(directory)
 }
 
-fn download_path_label(path: &Path) -> String {
-    // Keep the canonical path for I/O. Only drive and UNC paths have a familiar short form.
-    let mut label = path.to_string_lossy().into_owned();
+pub(crate) fn local_path_label(path: &Path) -> Cow<'_, str> {
+    // Match canonical drive and UNC paths to their picker forms without changing I/O paths.
+    let mut label = path.to_string_lossy();
     if let Some(Component::Prefix(prefix)) = path.components().next() {
         match prefix.kind() {
-            Prefix::VerbatimDisk(_) => label.replace_range(..r"\\?\".len(), ""),
-            Prefix::VerbatimUNC(..) => label.replace_range(..r"\\?\UNC\".len(), r"\\"),
+            Prefix::VerbatimDisk(_) => label.to_mut().replace_range(..r"\\?\".len(), ""),
+            Prefix::VerbatimUNC(..) => label.to_mut().replace_range(..r"\\?\UNC\".len(), r"\\"),
             _ => {}
         }
     }
     label
 }
 
-fn download_notice(notice: String, skipped: usize) -> String {
-    if skipped == 0 {
-        notice
-    } else {
-        format!("{notice} · {skipped} links or special files skipped")
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LocalVersion {
+    size: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+}
+
+impl LocalVersion {
+    fn read(metadata: &std::fs::Metadata) -> Option<Self> {
+        if !metadata.is_file() || metadata.permissions().readonly() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return None; // FILE_ATTRIBUTE_REPARSE_POINT
+            }
+        }
+        Some(Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok()?,
+            created: metadata.created().ok(),
+        })
     }
 }
 
-fn check_download_destination(path: &Path) -> io::Result<()> {
+fn existing_file(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
     match std::fs::symlink_metadata(path) {
-        Ok(_) => Err(io::Error::new(
-            ErrorKind::AlreadyExists,
-            format!("Local item already exists: {}", download_path_label(path)),
-        )),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn name_key(name: &std::ffi::OsStr) -> OsString {
+    if cfg!(windows) {
+        name.to_string_lossy().to_lowercase().into()
+    } else {
+        name.to_owned()
+    }
+}
+
+async fn unused_path(
+    path: &Path,
+    kind: Kind,
+    reserved: &mut HashSet<OsString>,
+    conflicts: &Conflicts<'_>,
+) -> io::Result<PathBuf> {
+    let directory = kind == Kind::Directory;
+    let stem = if directory {
+        path.file_name()
+    } else {
+        path.file_stem()
+    }
+    .ok_or_else(|| invalid("Invalid local file name"))?;
+    for number in 1..=10_000 {
+        let mut name = stem.to_owned();
+        name.push(format!(" ({number})"));
+        if !directory && let Some(extension) = path.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+        let key = name_key(&name);
+        if reserved.contains(&key) {
+            continue;
+        }
+        let candidate = path.with_file_name(name);
+        let available = async {
+            match fs::symlink_metadata(&candidate).await {
+                Ok(_) => Ok(false),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+                Err(error) => Err(error),
+            }
+        };
+        if conflicts
+            .reserve(TransferPath::Local(candidate.clone()), available)
+            .await?
+        {
+            reserved.insert(key);
+            return Ok(candidate);
+        }
+    }
+    Err(invalid("Could not find an available local file name"))
 }
 
 fn local_name(name: &[u8]) -> io::Result<OsString> {

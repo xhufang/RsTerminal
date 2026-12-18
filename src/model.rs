@@ -8,6 +8,7 @@ mod search;
 mod tabs;
 mod terminal_input;
 mod terminal_search;
+pub(crate) mod transfers;
 mod tree;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -31,7 +32,7 @@ pub(crate) use closing::{ClosePrompt, CloseTarget};
 #[cfg(windows)]
 pub(crate) use command_history::CommandHistoryLocation;
 pub(crate) use command_history::{CommandHistoryAction, CommandHistoryDialog};
-pub(crate) use file_menu::{FileCommand, FileMenu, FileMenuAction, FileTask};
+pub(crate) use file_menu::{FileCommand, FileForm, FileMenu, FileMenuAction};
 use files::{Browser, FilePanelHeight};
 pub(crate) use files::{DirectoryDraft, FileAction, FileColumns, FileSelection};
 pub(crate) use panes::{Divider, Edge, PaneAction, PaneLayout, PaneMenu, Regions, TAB_HEIGHT};
@@ -487,7 +488,8 @@ pub(crate) struct Workspace {
     pub keyboard_modifiers: iced::keyboard::Modifiers,
     pub directory_draft: Option<DirectoryDraft>,
     pub file_menu: Option<FileMenu>,
-    pub file_task: Option<FileTask>,
+    pub file_form: Option<FileForm>,
+    pub transfers: transfers::TransferManager,
     pub remote_editor: Option<RemoteEditor>,
     #[cfg(windows)]
     pub file_drop: crate::file_drop::DropArea,
@@ -582,7 +584,8 @@ impl Workspace {
             keyboard_modifiers: iced::keyboard::Modifiers::empty(),
             directory_draft: None,
             file_menu: None,
-            file_task: None,
+            file_form: None,
+            transfers: transfers::TransferManager::default(),
             remote_editor: None,
             #[cfg(windows)]
             file_drop: crate::file_drop::DropArea::default(),
@@ -851,7 +854,7 @@ impl Workspace {
             self.close_tab_menu();
         }
         self.check_directory_connection();
-        self.check_file_connection();
+        self.check_file_connection(None);
     }
 
     pub fn sidebar_width(&self) -> f32 {
@@ -944,7 +947,7 @@ impl Workspace {
                     }
                 }
                 self.check_directory_connection();
-                self.check_file_connection();
+                self.check_file_connection(Some(id));
             }
             ssh::Event::Ready(id) => {
                 if let Some(session) = self.live_session(id) {
@@ -983,13 +986,28 @@ impl Workspace {
                 return self.finish_browse(tab, id, result);
             }
             ssh::Event::DirectoryCreated(tab, id, result) => {
-                self.finish_directory_creation(tab, id, result);
+                self.finish_file_operation(
+                    tab,
+                    id,
+                    result.map(|()| crate::files::FileNotice::Created),
+                );
             }
             ssh::Event::TransferProgress(tab, id, progress) => {
-                self.update_transfer_progress(tab, id, progress);
+                self.transfers.progress(tab, id, progress);
+            }
+            ssh::Event::TransferRequest(tab, id, request) => {
+                self.transfers.request(tab, id, request, &self.sessions);
+            }
+            ssh::Event::TransferCanceled(tab, id) => {
+                self.transfers.finish(tab, id, None, &mut self.sessions);
             }
             ssh::Event::FileOperationFinished(tab, id, result) => {
-                return self.finish_file_operation(tab, id, result);
+                if !self
+                    .transfers
+                    .finish(tab, id, Some(&result), &mut self.sessions)
+                {
+                    self.finish_file_operation(tab, id, result);
+                }
             }
             ssh::Event::RemoteFileEdited(tab, id, result) => {
                 self.finish_remote_edit(tab, id, result);
@@ -1019,7 +1037,7 @@ impl Workspace {
                     });
                 }
                 self.check_directory_connection();
-                self.check_file_connection();
+                self.check_file_connection(None);
             }
         }
         Task::none()

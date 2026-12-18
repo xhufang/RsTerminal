@@ -10,7 +10,8 @@ use uuid::Uuid;
 use super::{FileCommand, Session, Workspace, file_menu::FileTarget};
 use crate::Message;
 use crate::files::{
-    self, BrowseResult, LinkOperation, LinkRequest, LinkResolution, Listing, ROOT, RevealReason,
+    self, BrowseResult, FileNotice, LinkOperation, LinkRequest, LinkResolution, Listing, ROOT,
+    RevealReason,
 };
 use crate::ssh::Tab;
 use crate::terminal::SourceLocation;
@@ -18,8 +19,6 @@ use crate::terminal::SourceLocation;
 const MIN_LIST_HEIGHT: f32 = 48.0;
 const MIN_COLUMN_WIDTHS: [f32; 6] = [88.0, 148.0, 74.0, 64.0, 92.0, 72.0];
 const DEFAULT_DIRECTORY_PERMISSIONS: &str = "0755";
-const LARGE_FILE_NOTICE: &str = "File exceeds 2 MiB. Use Download to save a copy.";
-const NON_TEXT_NOTICE: &str = "Not a supported UTF-8 text file. Use Download to save a copy.";
 
 #[derive(Clone, Debug)]
 pub(crate) enum FileAction {
@@ -57,6 +56,7 @@ pub(crate) enum FileAction {
     },
     Retry,
     DismissListingError,
+    DismissChangeError,
 }
 
 pub(crate) struct FilePanelHeight {
@@ -129,14 +129,9 @@ pub(crate) struct DirectoryDraft {
     pub permissions: String,
     pub error: Option<String>,
     pub(super) tab: Uuid,
-    pending: Option<(Uuid, oneshot::Sender<()>)>,
 }
 
 impl DirectoryDraft {
-    pub fn saving(&self) -> bool {
-        self.pending.is_some()
-    }
-
     pub fn valid_name(&self) -> bool {
         !self.name.trim().is_empty()
             && !matches!(self.name.as_str(), "." | "..")
@@ -159,12 +154,14 @@ impl DirectoryDraft {
 
 #[derive(Default)]
 pub(crate) struct Browser {
+    pub(super) changes: HashMap<Uuid, super::file_menu::PendingChange>,
+    pub change_errors: std::collections::VecDeque<(String, String)>,
     pub listing: Option<(Uuid, Arc<Listing>)>,
     directory: BrowseState,
     link: BrowseState,
     pub first_row: usize,
     pub selection: Option<FileSelection>,
-    pub notice: Option<String>,
+    pub notice: Option<FileNotice>,
     pub follow_error: Option<String>,
     last_shell_directory: Option<Arc<[u8]>>,
     last_completed_mkdirs: u64,
@@ -263,6 +260,10 @@ struct Pending {
 }
 
 impl Browser {
+    pub fn changing(&self) -> bool {
+        !self.changes.is_empty()
+    }
+
     pub fn current_path(&self) -> &[u8] {
         self.listing
             .as_ref()
@@ -577,24 +578,18 @@ impl Workspace {
                 }
             }
             Ok(BrowseResult::Download(path)) => {
-                if self.file_task.is_some() {
-                    session.input_error =
-                        Some("Finish the current file operation before downloading.");
-                } else if matches!(link, Some((LinkOperation::Download, _)))
+                if matches!(link, Some((LinkOperation::Download, _)))
                     && self.terminal_available(session_id)
                     && let Some(target) = file_target(&path)
                 {
-                    return self.start_file_task(target, FileCommand::Download);
+                    return self.start_file_form(target, FileCommand::Download);
                 }
             }
             Ok(BrowseResult::File { path, file }) => {
                 let Some((LinkOperation::Open, location)) = link else {
                     return Task::none();
                 };
-                if self.file_task.is_some() {
-                    session.input_error =
-                        Some("Finish the current file operation before opening a remote file.");
-                } else if self.terminal_available(session_id)
+                if self.terminal_available(session_id)
                     && let Some(target) = file_target(&path)
                 {
                     self.open_remote_editor(target, Some((file, location)));
@@ -619,12 +614,12 @@ impl Workspace {
                     files.select(index, listing.entries.len(), false, Modifiers::empty());
                     files.notice = match reason {
                         RevealReason::Requested => None,
-                        RevealReason::TooLarge => Some(LARGE_FILE_NOTICE.into()),
-                        RevealReason::NonText => Some(NON_TEXT_NOTICE.into()),
+                        RevealReason::TooLarge => Some(FileNotice::TooLarge),
+                        RevealReason::NonText => Some(FileNotice::NonText),
                     };
                 } else if matches!(
-                    files.notice.as_deref(),
-                    Some(LARGE_FILE_NOTICE | NON_TEXT_NOTICE)
+                    files.notice,
+                    Some(FileNotice::TooLarge | FileNotice::NonText)
                 ) {
                     files.notice = None;
                 }
@@ -664,11 +659,7 @@ impl Workspace {
     }
 
     pub(super) fn directory_target(&self) -> Option<(&Tab, &Arc<Listing>)> {
-        if self.file_task.is_some()
-            || !self.files_expanded
-            || !self.can_manage_tree()
-            || self.tree_menu.is_some()
-        {
+        if !self.files_expanded || !self.can_manage_tree() || self.tree_menu.is_some() {
             return None;
         }
         let session = self.active.and_then(|id| self.sessions.get(&id))?;
@@ -691,19 +682,13 @@ impl Workspace {
             permissions: DEFAULT_DIRECTORY_PERMISSIONS.into(),
             error: None,
             tab: tab.id,
-            pending: None,
         });
         self.terminal_focused = false;
         true
     }
 
     pub fn close_directory_editor(&mut self) -> bool {
-        if self
-            .directory_draft
-            .as_ref()
-            .is_some_and(|draft| !draft.saving())
-        {
-            self.directory_draft = None;
+        if self.directory_draft.take().is_some() {
             self.terminal_focused = self.active.is_some();
             return true;
         }
@@ -721,8 +706,7 @@ impl Workspace {
     }
 
     pub fn can_create_directory(&self, draft: &DirectoryDraft) -> bool {
-        !draft.saving()
-            && draft.valid_name()
+        draft.valid_name()
             && draft.mode().is_some()
             && self.trust.is_empty()
             && Self::directory_tab(&self.sessions, draft.tab).is_some()
@@ -732,7 +716,7 @@ impl Workspace {
         let Some(draft) = self.directory_draft.as_mut() else {
             return;
         };
-        if draft.saving() || !draft.valid_name() || !self.trust.is_empty() {
+        if !draft.valid_name() || !self.trust.is_empty() {
             return;
         }
         let Some(mode) = draft.mode() else {
@@ -743,41 +727,22 @@ impl Workspace {
         };
         let id = Uuid::new_v4();
         let path = files::join(&draft.parent, draft.name.as_bytes());
-        match tab.create_directory(id, path, mode) {
+        if self
+            .transfers
+            .busy(&self.sessions, tab, std::slice::from_ref(&path))
+        {
+            draft.error = Some("This path is in use by another file operation.".into());
+            return;
+        }
+        match tab.create_directory(id, path.clone(), mode) {
             Ok(cancel) => {
-                draft.pending = Some((id, cancel));
-                draft.error = None;
+                let tab = draft.tab;
+                let parent = draft.parent.clone();
+                let label = files::path_label(&path);
+                self.track_change(tab, id, vec![path], vec![parent], label, cancel);
+                self.close_directory_editor();
             }
             Err(error) => draft.error = Some(error),
-        }
-    }
-
-    pub(super) fn finish_directory_creation(
-        &mut self,
-        tab: Uuid,
-        id: Uuid,
-        result: Result<(), String>,
-    ) {
-        let Some(draft) = self.directory_draft.as_mut().filter(|draft| {
-            draft.tab == tab
-                && draft
-                    .pending
-                    .as_ref()
-                    .is_some_and(|(pending, _)| *pending == id)
-        }) else {
-            return;
-        };
-        draft.pending = None;
-        if let Err(error) = result {
-            draft.error = Some(error);
-            return;
-        }
-        let parent = std::mem::take(&mut draft.parent);
-        self.close_directory_editor();
-        if let Some(session) = self.live_session(tab)
-            && let Some(tab) = &session.tab
-        {
-            session.files.refresh_directory(tab, &parent);
         }
     }
 
@@ -785,7 +750,6 @@ impl Workspace {
         if let Some(draft) = &mut self.directory_draft
             && Self::directory_tab(&self.sessions, draft.tab).is_none()
         {
-            draft.pending = None;
             draft.error = Some("SSH session closed".into());
         }
     }
@@ -991,6 +955,10 @@ impl Workspace {
                 {
                     files.start_listing(tab, failure.path, failure.mode);
                 }
+                None
+            }
+            FileAction::DismissChangeError => {
+                files.change_errors.pop_front();
                 None
             }
             FileAction::DismissListingError => {
