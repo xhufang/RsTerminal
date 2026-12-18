@@ -297,6 +297,7 @@ impl Workspace {
         } else {
             Vec::new()
         };
+        session.files.cancel_link();
         self.file_menu = Some(FileMenu {
             position: self.tree_click,
             target: FileTarget {
@@ -331,7 +332,7 @@ impl Workspace {
         }
         match action {
             FileMenuAction::Open => {
-                self.open_remote_editor(menu.target);
+                self.open_remote_editor(menu.target, None);
                 Task::none()
             }
             FileMenuAction::Refresh => {
@@ -660,9 +661,9 @@ impl Workspace {
         tab_id: Uuid,
         id: Uuid,
         result: Result<String, String>,
-    ) {
+    ) -> Task<Message> {
         let Some(task) = self.pending_file_task(tab_id, id) else {
-            return;
+            return Task::none();
         };
         task.pending = None;
         let parent = task.target.parent.clone();
@@ -677,12 +678,19 @@ impl Workspace {
             None
         };
         let refresh = task.command != FileCommand::Download;
+        let mut focus = Task::none();
         let notice = match result {
             Ok(notice) => {
-                if task.command.is_transfer() {
+                if task.command == FileCommand::Download {
                     task.transfer_complete = Some(notice.clone());
+                } else if task.minimized {
+                    // A background upload must not take focus from the current input.
+                    self.file_task = None;
                 } else {
-                    self.close_file_task();
+                    let uploaded = task.command == FileCommand::Upload;
+                    if self.close_file_task() && uploaded {
+                        focus = self.focus_after_file_dialog();
+                    }
                 }
                 Some(notice)
             }
@@ -710,6 +718,7 @@ impl Workspace {
                 }
             }
         }
+        focus
     }
 
     pub(super) fn check_file_connection(&mut self) {

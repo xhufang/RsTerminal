@@ -23,6 +23,8 @@ mod highlight;
 mod history;
 mod input;
 pub(crate) mod keyboard;
+mod link;
+mod listing;
 mod paint;
 pub(crate) mod paste_setup;
 mod recommendation;
@@ -34,6 +36,7 @@ use directory::Directory;
 use history::{EditableInput, History, LogicalRows, is_clear_command};
 pub(crate) use input::{CommandSelectionTarget, DELETE_KEY, Input, cursor_key};
 use input::{command_position_keys, paste_bytes};
+pub(crate) use link::{LinkTarget, SourceLocation, TerminalLink};
 use paint::{Painter, Palette, content_end};
 pub(crate) use recommendation::{
     CommandHistory, CommandHistoryStore, HistorySource, SavedCommand, Suggestion,
@@ -250,6 +253,7 @@ struct Emulator {
     selection: Selection,
     undo: undo::History,
     directory: Option<Directory>,
+    directory_reported: bool,
     awaiting_prompt: bool,
     command_started: Option<Instant>,
     prompt_revision: u64,
@@ -321,6 +325,7 @@ impl Terminal {
                 selection: Selection::default(),
                 undo: undo::History::default(),
                 directory: None,
+                directory_reported: false,
                 awaiting_prompt: false,
                 command_started: None,
                 prompt_revision: 0,
@@ -1323,7 +1328,13 @@ impl Emulator {
             if let Some(directory) = sequences.directory
                 && !self.grid.mode().contains(TermMode::ALT_SCREEN)
             {
+                // Compare the priority of OSC 7 and title reports only within this prompt.
+                if !self.directory_reported {
+                    self.directory = None;
+                }
                 directory.record(&mut self.directory);
+                self.directory_reported = true;
+                self.record_link_directory();
                 self.awaiting_prompt = false;
             }
             if let Some((id, reply)) = sequences.paste_setup
@@ -1395,6 +1406,15 @@ impl Emulator {
         }
     }
 
+    fn record_link_directory(&mut self) {
+        if self.history.is_local() {
+            return;
+        }
+        let line = self.history.origin + i64::from(self.grid.grid().cursor.point.line.0);
+        self.history
+            .record_directory(line, self.directory.as_ref().map(|dir| dir.path.clone()));
+    }
+
     fn observe_prompt(&mut self) -> Option<activity::Completion> {
         if self.grid.mode().contains(TermMode::ALT_SCREEN) {
             return None;
@@ -1409,9 +1429,12 @@ impl Emulator {
         {
             self.clear_requested_at = None;
         }
-        if let Some(directory) = prompt.directory {
-            directory.record(&mut self.directory);
+        if !std::mem::take(&mut self.directory_reported) {
+            // Without a fresh shell report, even a previously authoritative path is stale.
+            // A basename-only prompt leaves the directory unknown for subsequent output.
+            self.directory = prompt.directory;
         }
+        self.record_link_directory();
         if let Some(history) = &self.recommendations
             && let Some(text) = prompt.submitted_command
             && let Some(entry) = recommendation::Entry::from_input(text.trim_end_matches(' '))
@@ -1543,6 +1566,8 @@ impl Perform for TerminalSequences {
     }
 
     fn terminated(&self) -> bool {
-        self.alternate.is_some() || !matches!(self.clear, ScreenClear::None)
+        self.alternate.is_some()
+            || self.directory.is_some()
+            || !matches!(self.clear, ScreenClear::None)
     }
 }

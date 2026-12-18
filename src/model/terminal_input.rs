@@ -9,12 +9,13 @@ use uuid::Uuid;
 
 use super::{Session, Workspace};
 use crate::editor_caret::{EditorContent, perform_editor_action};
+use crate::files::{LinkOperation, LinkResolution};
 use crate::ssh::MAX_INPUT_BYTES;
 use crate::style::TERMINAL_FONT_SIZE;
 use crate::terminal::keyboard::KeyInput;
 use crate::terminal::paste_setup::{self, Reply};
 use crate::terminal::{
-    CommandSelection, CommandSelectionTarget, ContinuationOrigin, HistorySource, Input,
+    CommandSelection, CommandSelectionTarget, ContinuationOrigin, HistorySource, Input, LinkTarget,
     MouseSelection, SelectionPoint, Suggestion, Terminal, TerminalMetrics,
 };
 use crate::{Message, TERMINAL_FOCUS, TERMINAL_SEND_TEXT};
@@ -103,6 +104,12 @@ pub(super) struct PressedTerminalKey {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TerminalMenuAction {
+    OpenLink,
+    CopyLink,
+    CopyOriginal,
+    CopyName,
+    RevealLink,
+    DownloadLink,
     Copy,
     Cut,
     Paste,
@@ -112,11 +119,12 @@ pub(crate) enum TerminalMenuAction {
     Find,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct TerminalMenu {
     pub session: usize,
     tab: Option<Uuid>,
     pub position: Point,
+    pub link: Option<LinkTarget>,
+    pub can_download: bool,
     pub can_copy: bool,
     pub can_cut: bool,
     pub can_paste: bool,
@@ -353,7 +361,90 @@ impl Workspace {
         self.pointer_terminal_input(id, tab, Input::AcceptSuggestion(suggestion));
     }
 
-    pub fn open_terminal_menu(&mut self, id: usize, tab: Option<Uuid>, position: Point) -> bool {
+    pub fn open_terminal_link(
+        &mut self,
+        id: usize,
+        tab: Uuid,
+        target: LinkTarget,
+    ) -> Task<Message> {
+        if !self.pane_visible(id)
+            || self
+                .sessions
+                .get(&id)
+                .is_none_or(|session| !session.is_connected() || session.terminal_id() != Some(tab))
+        {
+            return Task::none();
+        }
+        self.focus_pane(id);
+        if !self.terminal_available(id) {
+            return Task::none();
+        }
+        let focus = self.focus_terminal();
+        let session = self.sessions.get_mut(&id).unwrap();
+        if session.multiline_enable_prompt().is_none() {
+            session.input_error = None;
+        }
+        session.files.cancel_link();
+        let task = match target {
+            LinkTarget::Web { url, .. } => {
+                #[cfg(windows)]
+                let open = crate::file_dialog::open_url(url);
+                #[cfg(not(windows))]
+                let open = async move {
+                    let program = if cfg!(target_os = "macos") {
+                        "open"
+                    } else {
+                        "xdg-open"
+                    };
+                    std::process::Command::new(program)
+                        .arg(url)
+                        .status()
+                        .is_ok_and(|status| status.success())
+                };
+                Task::perform(open, move |ok| {
+                    Message::ExternalLinkFinished(
+                        tab,
+                        (!ok).then_some("Could not open the URL in the default browser."),
+                    )
+                })
+            }
+            #[cfg(windows)]
+            LinkTarget::Local(path) if session.ssh_profile().is_none() => {
+                Task::perform(crate::file_dialog::reveal_path(path), move |ok| {
+                    Message::ExternalLinkFinished(
+                        tab,
+                        (!ok).then_some("Could not locate the path in File Explorer."),
+                    )
+                })
+            }
+            #[cfg(windows)]
+            LinkTarget::Local(_) => return focus,
+            LinkTarget::Remote {
+                path,
+                resolution,
+                location,
+                ..
+            } => {
+                self.open_terminal_path(id, path, resolution, LinkOperation::Open, location);
+                return focus;
+            }
+            LinkTarget::MissingDirectory => {
+                session.input_error.get_or_insert(
+                    "The working directory for this line is unknown. Use an absolute path.",
+                );
+                return focus;
+            }
+        };
+        Task::batch([focus, task])
+    }
+
+    pub fn open_terminal_menu(
+        &mut self,
+        id: usize,
+        tab: Option<Uuid>,
+        position: Point,
+        link: Option<LinkTarget>,
+    ) -> bool {
         if !self.terminal_available(id) {
             return false;
         }
@@ -377,6 +468,8 @@ impl Workspace {
             session: id,
             tab,
             position,
+            link: link.filter(|_| can_paste),
+            can_download: self.file_task.is_none(),
             can_copy,
             can_cut: can_paste && screen.command_selection().is_some(),
             can_paste,
@@ -407,6 +500,70 @@ impl Workspace {
         };
         let tab = menu.tab.filter(|_| session.is_connected());
         match action {
+            TerminalMenuAction::OpenLink => match (tab, menu.link) {
+                (Some(tab), Some(link)) => self.open_terminal_link(menu.session, tab, link),
+                _ => Task::none(),
+            },
+            TerminalMenuAction::CopyLink
+            | TerminalMenuAction::CopyOriginal
+            | TerminalMenuAction::CopyName
+            | TerminalMenuAction::RevealLink
+            | TerminalMenuAction::DownloadLink
+                if tab.is_some() =>
+            {
+                session.files.cancel_link();
+                use TerminalMenuAction::*;
+                let text = match (action, menu.link) {
+                    (CopyLink, Some(LinkTarget::Web { url, .. })) => url,
+                    (CopyOriginal, Some(LinkTarget::Web { original, .. })) => original,
+                    #[cfg(windows)]
+                    (CopyLink, Some(LinkTarget::Local(path))) => {
+                        path.to_string_lossy().into_owned()
+                    }
+                    #[cfg(windows)]
+                    (CopyName, Some(LinkTarget::Local(path))) => {
+                        let Some(name) = path.file_name() else {
+                            return Task::none();
+                        };
+                        name.to_string_lossy().into_owned()
+                    }
+                    (CopyName, Some(LinkTarget::Remote { path, .. })) => {
+                        let Some(name) = path.rsplit(|&b| b == b'/').find(|name| !name.is_empty())
+                        else {
+                            return Task::none();
+                        };
+                        String::from_utf8_lossy(name).into_owned()
+                    }
+                    (
+                        action,
+                        Some(LinkTarget::Remote {
+                            path, resolution, ..
+                        }),
+                    ) => {
+                        let operation = match action {
+                            CopyLink
+                                if resolution == LinkResolution::Exact
+                                    && path.starts_with(b"/")
+                                    && !path
+                                        .split(|&b| b == b'/')
+                                        .any(|part| matches!(part, b"." | b"..")) =>
+                            {
+                                return clipboard::write(
+                                    String::from_utf8_lossy(&path).into_owned(),
+                                );
+                            }
+                            CopyLink => LinkOperation::CopyPath,
+                            RevealLink => LinkOperation::Reveal,
+                            DownloadLink if self.file_task.is_none() => LinkOperation::Download,
+                            _ => return Task::none(),
+                        };
+                        self.open_terminal_path(menu.session, path, resolution, operation, None);
+                        return Task::none();
+                    }
+                    _ => return Task::none(),
+                };
+                clipboard::write(text)
+            }
             TerminalMenuAction::Copy => {
                 session.copy_terminal_selection().unwrap_or_else(Task::none)
             }
@@ -435,7 +592,7 @@ impl Workspace {
     }
 
     pub fn check_terminal_menu(&mut self) {
-        if self.terminal_menu.is_some_and(|menu| {
+        if self.terminal_menu.as_ref().is_some_and(|menu| {
             !self.trust.is_empty()
                 || self
                     .sessions

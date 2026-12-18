@@ -16,7 +16,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::files::{
-    self, FileItem, FileOperation, Listing, RemoteFileOperation, RemoteFileResult, Sftp,
+    self, BrowseResult, FileItem, FileOperation, RemoteFileOperation, RemoteFileResult, Sftp,
     TransferProgress,
 };
 use crate::model::Password;
@@ -44,7 +44,7 @@ pub(crate) enum Event {
     CommandHistoryChanged(HistorySource),
     CommandHistoryCleanupDone,
     PasteSetupTimedOut(Uuid, Uuid),
-    Directory(Uuid, Uuid, Result<Arc<Listing>, String>),
+    Directory(Uuid, Uuid, Result<BrowseResult, String>),
     DirectoryCreated(Uuid, Uuid, Result<(), String>),
     TransferProgress(Uuid, Uuid, TransferProgress),
     FileOperationFinished(Uuid, Uuid, Result<String, String>),
@@ -200,7 +200,12 @@ impl Tab {
         self.transport.id
     }
 
-    pub fn list_directory(&self, id: Uuid, path: Vec<u8>) -> Result<oneshot::Sender<()>, String> {
+    pub fn browse(
+        &self,
+        id: Uuid,
+        path: Vec<u8>,
+        link: Option<files::LinkRequest>,
+    ) -> Result<oneshot::Sender<()>, String> {
         let (cancel, cancelled) = oneshot::channel();
         self.transport
             .list
@@ -208,6 +213,7 @@ impl Tab {
                 tab: self.id,
                 id,
                 path,
+                link,
                 cancelled,
             })
             .map_err(|_| "SSH connection closed".to_owned())?;
@@ -304,16 +310,17 @@ struct ListRequest {
     tab: Uuid,
     id: Uuid,
     path: Vec<u8>,
+    link: Option<files::LinkRequest>,
     cancelled: oneshot::Receiver<()>,
 }
 
 impl ListRequest {
-    fn finish(mut self, events: &Events, result: Result<Option<Listing>, Error>) {
+    fn finish(mut self, events: &Events, result: Result<Option<BrowseResult>, Error>) {
         if is_cancelled(&mut self.cancelled) {
             return;
         }
         let result = match result {
-            Ok(Some(listing)) => Ok(Arc::new(listing)),
+            Ok(Some(item)) => Ok(item),
             Ok(None) => return,
             Err(error) => Err(error.to_string()),
         };
@@ -559,8 +566,14 @@ async fn browse_on_channel(
             return;
         };
         let result = within(
-            "Listing remote directory",
-            sftp.list(&request.path, || is_cancelled(&mut request.cancelled)),
+            if request.link.is_some() {
+                "Opening remote path"
+            } else {
+                "Listing remote directory"
+            },
+            sftp.list(&request.path, request.link, || {
+                is_cancelled(&mut request.cancelled)
+            }),
         )
         .await;
         let needs_new_channel = !sftp.is_synchronized();

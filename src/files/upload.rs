@@ -1,32 +1,30 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
-use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::operations::{
-    ATTRS, EXTENDED, EXTENDED_REPLY, LSTAT, OPEN, REMOVE_DIR, RENAME, rename_target,
+    ATTRS, EXTENDED, EXTENDED_REPLY, LSTAT, REMOVE, REMOVE_DIR, RENAME, STAT, rename_target,
 };
 use super::{
-    ATTR_PERMISSIONS, CLOSE, HANDLE, Kind, LIMITS_EXTENSION, MAKE_DIR, MAX_PACKET, NO_SUCH_FILE,
-    PACKET_TIMEOUT, Response, STATUS, Sftp, TransferProgress, invalid, join, path_label,
+    ATTR_PERMISSIONS, Kind, LIMITS_EXTENSION, MAKE_DIR, MAX_LISTING_READS, MAX_PACKET,
+    NO_SUCH_FILE, Response, STATUS, Sftp, TransferProgress, invalid, join, path_label,
     valid_entry_name,
 };
+
+mod pipeline;
 
 const WRITE: u8 = 6;
 pub(super) const OPEN_UPLOAD: u32 = 2 | 8 | 32; // WRITE | CREAT | EXCL
 const MAX_BATCH_ITEMS: usize = 32;
 const DEFAULT_WRITE_SIZE: usize = 32 * 1024;
-const UPLOAD_WINDOW: usize = 16 * 1024 * 1024;
-const MAX_PENDING_WRITES: usize = 512;
-const LOCAL_READ_SIZE: usize = 1024 * 1024;
 
 fn write_header(offset: u64, length: usize) -> [u8; 12] {
     let mut header = [0; 12];
@@ -49,22 +47,6 @@ struct UploadPlan {
 }
 
 impl UploadPlan {
-    async fn read(
-        sources: Vec<PathBuf>,
-        cancelled: &mut oneshot::Receiver<()>,
-    ) -> io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let scan_stop = stop.clone();
-        let scan = spawn_blocking(move || Self::scan(sources, &scan_stop));
-        tokio::select! {
-            _ = cancelled => {
-                stop.store(true, Ordering::Relaxed);
-                Err(upload_cancelled())
-            }
-            result = scan => result.map_err(io::Error::other)?,
-        }
-    }
-
     fn scan(sources: Vec<PathBuf>, stop: &AtomicBool) -> io::Result<Self> {
         if sources.is_empty() {
             return Err(invalid("Choose files or folders to upload"));
@@ -95,37 +77,38 @@ impl UploadPlan {
             if stop.load(Ordering::Relaxed) {
                 return Err(upload_cancelled());
             }
+            if metadata.is_file() {
+                let size = metadata.len();
+                plan.total = plan.total.and_then(|total| total.checked_add(size));
+                plan.files.push(UploadFile {
+                    local: path,
+                    relative,
+                    size,
+                });
+                continue;
+            }
             let scan = || -> io::Result<()> {
-                if metadata.is_dir() {
-                    for entry in fs::read_dir(&path)? {
-                        if stop.load(Ordering::Relaxed) {
-                            return Err(upload_cancelled());
-                        }
-                        let entry = entry?;
-                        let child = entry.path();
-                        let name = upload_name(&child)?;
-                        let metadata = entry
-                            .metadata()
-                            .map_err(|error| local_error(&child, error))?;
-                        pending.push((child, join(&relative, &name), depth + 1, metadata));
-                    }
-                    if plan.directories.len() <= depth {
-                        plan.directories.resize_with(depth + 1, Vec::new);
-                    }
-                    plan.directories[depth].push(relative);
-                } else if metadata.is_file() {
-                    let size = metadata.len();
-                    plan.total = plan.total.and_then(|total| total.checked_add(size));
-                    plan.files.push(UploadFile {
-                        local: path.clone(),
-                        relative,
-                        size,
-                    });
-                } else {
+                if !metadata.is_dir() {
                     return Err(invalid(
                         "Only regular files and directories can be uploaded",
                     ));
                 }
+                for entry in fs::read_dir(&path)? {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err(upload_cancelled());
+                    }
+                    let entry = entry?;
+                    let child = entry.path();
+                    let name = upload_name(&child)?;
+                    let metadata = entry
+                        .metadata()
+                        .map_err(|error| local_error(&child, error))?;
+                    pending.push((child, join(&relative, &name), depth + 1, metadata));
+                }
+                if plan.directories.len() <= depth {
+                    plan.directories.resize_with(depth + 1, Vec::new);
+                }
+                plan.directories[depth].push(relative);
                 Ok(())
             };
             scan().map_err(|error| local_error(&path, error))?;
@@ -148,6 +131,19 @@ struct UploadLimits {
     handles: usize,
 }
 
+impl UploadLimits {
+    fn write_size(&self, handle: &[u8]) -> io::Result<usize> {
+        // Packet length, type, request ID, handle string, offset and data string length.
+        let size = self
+            .write
+            .min(self.packet.saturating_sub(25 + handle.len()));
+        if size == 0 {
+            return Err(invalid("Invalid SFTP write limit"));
+        }
+        Ok(size)
+    }
+}
+
 impl Default for UploadLimits {
     fn default() -> Self {
         Self {
@@ -167,14 +163,24 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         mut cancelled: oneshot::Receiver<()>,
         progress: &Mutex<TransferProgress>,
     ) -> io::Result<String> {
-        let plan = UploadPlan::read(sources.to_vec(), &mut cancelled).await?;
+        // Check the destination and negotiate limits in one round trip during the local scan.
+        let stop = Arc::new(AtomicBool::new(false));
+        let scan_stop = stop.clone();
+        let sources = sources.to_vec();
+        let scan = async move {
+            spawn_blocking(move || UploadPlan::scan(sources, &scan_stop))
+                .await
+                .map_err(io::Error::other)?
+        };
+        let prepared = tokio::select! {
+            _ = &mut cancelled => Err(upload_cancelled()),
+            result = async {
+                tokio::try_join!(scan, self.upload_limits(Some((target, follow_destination))))
+            } => result,
+        };
+        stop.store(true, Ordering::Relaxed);
+        let (plan, limits) = prepared?;
         progress.lock().unwrap().set_total(plan.total);
-        if Kind::from_mode(self.metadata(target, follow_destination).await?.mode) != Kind::Directory
-        {
-            return Err(invalid(
-                "The remote upload destination is no longer a directory",
-            ));
-        }
         for roots in plan.roots.chunks(MAX_BATCH_ITEMS) {
             check_cancelled(&mut cancelled)?;
             let paths: Vec<_> = roots.iter().map(|name| join(target, name)).collect();
@@ -193,7 +199,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 }
             }
         }
-        let limits = self.upload_limits().await?;
         check_cancelled(&mut cancelled)?;
         let staging = join(
             target,
@@ -206,15 +211,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             .await?
             .check_status()?;
 
-        let result = self
-            .upload_plan(&staging, &plan, &limits, &mut cancelled, progress)
+        let result = pipeline::UploadPipeline::new(&plan.files, &limits, progress)
+            .run(self, &staging, &plan.directories, &mut cancelled)
             .await;
         let result = match result.and_then(|()| check_cancelled(&mut cancelled)) {
             Ok(()) => self.publish_upload(&staging, target, &plan.roots).await,
             Err(error) => Err(error),
         };
         if let Err(error) = result {
-            return match self.delete(&staging, Kind::Directory).await {
+            if !self.is_synchronized() {
+                return Err(io::Error::other(format!(
+                    "{error}. Lost SFTP synchronization. Check {} for staged files",
+                    path_label(&staging)
+                )));
+            }
+            return match self.cleanup_upload(&staging).await {
                 Ok(()) => Err(error),
                 Err(cleanup) => Err(io::Error::other(format!(
                     "{error}. Could not remove {}: {cleanup}",
@@ -226,6 +237,65 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         let count = plan.roots.len();
         let unit = if count == 1 { "item" } else { "items" };
         Ok(format!("Uploaded {count} {unit} to {}", path_label(target)))
+    }
+
+    async fn cleanup_upload(&mut self, staging: &[u8]) -> io::Result<()> {
+        // Only walk the private staging tree. Some roots may already have been published.
+        let mut pending = vec![staging.to_vec()];
+        let mut directories = Vec::new();
+        while !pending.is_empty() {
+            let level = std::mem::take(&mut pending);
+            for directory in &level {
+                // Recheck before descending. Never follow a replacement symlink.
+                if Kind::from_mode(self.metadata(directory, false).await?.mode) != Kind::Directory {
+                    return Err(invalid("Upload staging directory changed type"));
+                }
+                let entries = self
+                    .read_directory_until(directory, MAX_LISTING_READS, || false)
+                    .await?;
+                let mut files = Vec::new();
+                let mut unknown = Vec::new();
+                for entry in entries {
+                    if entry.name.contains(&b'\\') {
+                        return Err(invalid(
+                            "Cannot safely remove an upload name containing a backslash",
+                        ));
+                    }
+                    let path = join(directory, &entry.name);
+                    match entry.kind {
+                        Kind::Directory => pending.push(path),
+                        Kind::Unknown => unknown.push(path),
+                        _ => files.push(path),
+                    }
+                }
+                for paths in unknown.chunks(MAX_BATCH_ITEMS) {
+                    let replies = self.upload_requests(LSTAT, paths, &[]).await?;
+                    for (path, reply) in paths.iter().zip(replies) {
+                        let mode = reply.expect(ATTRS)?.attributes(b"")?.mode;
+                        if Kind::from_mode(mode) == Kind::Directory {
+                            pending.push(path.clone());
+                        } else {
+                            files.push(path.clone());
+                        }
+                    }
+                }
+                self.remove_staged(REMOVE, &files).await?;
+            }
+            directories.push(level);
+        }
+        for level in directories.iter().rev() {
+            self.remove_staged(REMOVE_DIR, level).await?;
+        }
+        Ok(())
+    }
+
+    async fn remove_staged(&mut self, kind: u8, paths: &[Vec<u8>]) -> io::Result<()> {
+        for batch in paths.chunks(MAX_BATCH_ITEMS) {
+            for response in self.upload_requests(kind, batch, &[]).await? {
+                response.check_status()?;
+            }
+        }
+        Ok(())
     }
 
     async fn publish_upload(
@@ -266,15 +336,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         Ok(())
     }
 
-    async fn upload_plan(
+    async fn create_upload_directories(
         &mut self,
         staging: &[u8],
-        plan: &UploadPlan,
-        limits: &UploadLimits,
+        directories: &[Vec<Vec<u8>>],
         cancelled: &mut oneshot::Receiver<()>,
-        progress: &Mutex<TransferProgress>,
     ) -> io::Result<()> {
-        for level in &plan.directories {
+        for level in directories {
             for directories in level.chunks(MAX_BATCH_ITEMS) {
                 check_cancelled(cancelled)?;
                 let paths: Vec<_> = directories.iter().map(|path| join(staging, path)).collect();
@@ -286,76 +354,48 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 }
             }
         }
-        let mut buffers = std::array::from_fn(|_| vec![0; LOCAL_READ_SIZE]);
-        let mut packets = Vec::with_capacity(LOCAL_READ_SIZE + 4096);
-        for files in plan.files.chunks(limits.handles) {
-            check_cancelled(cancelled)?;
-            let paths: Vec<_> = files
-                .iter()
-                .map(|file| join(staging, &file.relative))
-                .collect();
-            let mut attributes = [0; 8];
-            attributes[..4].copy_from_slice(&OPEN_UPLOAD.to_be_bytes());
-            let responses = self.upload_requests(OPEN, &paths, &attributes).await?;
-            let mut handles = Vec::with_capacity(files.len());
-            let mut open_error = None;
-            for (file, response) in files.iter().zip(responses) {
-                match response
-                    .expect(HANDLE)
-                    .and_then(|mut payload| payload.string())
-                {
-                    Ok(handle) => handles.push(handle.to_vec()),
-                    Err(error) => {
-                        open_error.get_or_insert_with(|| local_error(&file.local, error));
-                    }
-                }
-            }
-            let result = if let Some(error) = open_error {
-                Err(error)
-            } else {
-                self.upload_data(
-                    files,
-                    &handles,
-                    limits,
-                    cancelled,
-                    progress,
-                    &mut buffers,
-                    &mut packets,
-                )
-                .await
-            };
-            let closed = self
-                .upload_requests(CLOSE, &handles, &[])
-                .await
-                .and_then(|responses| {
-                    responses
-                        .into_iter()
-                        .try_for_each(|response| response.check_status())
-                });
-            result.and(closed)?;
-        }
         Ok(())
     }
 
-    async fn upload_limits(&mut self) -> io::Result<UploadLimits> {
-        let mut limits = UploadLimits::default();
-        if self.limits_extension {
-            let response = self.request(EXTENDED, LIMITS_EXTENSION).await?;
-            if response.kind != STATUS {
-                let mut reply = response.expect(EXTENDED_REPLY)?;
-                let mut next = || {
-                    reply
-                        .take(8)
-                        .map(|bytes| u64::from_be_bytes(bytes.try_into().unwrap()))
-                };
-                let packet = next()?;
-                let _read = next()?;
-                let write = next()?;
-                let handles = next()?;
-                limits.packet = nonzero_limit(packet, MAX_PACKET + 4);
-                limits.write = nonzero_limit(write, MAX_PACKET);
-                limits.handles = nonzero_limit(handles, MAX_BATCH_ITEMS);
+    async fn upload_limits(
+        &mut self,
+        destination: Option<(&[u8], bool)>,
+    ) -> io::Result<UploadLimits> {
+        let lookup =
+            destination.map(|(path, follow)| (if follow { STAT } else { LSTAT }, path, &[][..]));
+        let negotiate = self
+            .limits_extension
+            .then_some((EXTENDED, LIMITS_EXTENSION, &[][..]));
+        let mut replies = self
+            .request_group(lookup.into_iter().chain(negotiate))
+            .await?
+            .into_iter();
+        if destination.is_some() {
+            let target = replies.next().unwrap();
+            let mode = target.expect(ATTRS)?.attributes(b"")?.mode;
+            if Kind::from_mode(mode) != Kind::Directory {
+                return Err(invalid(
+                    "The remote upload destination is no longer a directory",
+                ));
             }
+        }
+        let mut limits = UploadLimits::default();
+        if let Some(response) = replies.next()
+            && response.kind != STATUS
+        {
+            let mut reply = response.expect(EXTENDED_REPLY)?;
+            let mut next = || {
+                reply
+                    .take(8)
+                    .map(|bytes| u64::from_be_bytes(bytes.try_into().unwrap()))
+            };
+            let packet = next()?;
+            let _read = next()?;
+            let write = next()?;
+            let handles = next()?;
+            limits.packet = nonzero_limit(packet, MAX_PACKET + 4);
+            limits.write = nonzero_limit(write, MAX_PACKET);
+            limits.handles = nonzero_limit(handles, MAX_BATCH_ITEMS);
         }
         Ok(limits)
     }
@@ -364,13 +404,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let limits = self.upload_limits().await?;
-        let chunk = limits
-            .write
-            .min(limits.packet.saturating_sub(25 + handle.len()));
-        if chunk == 0 {
-            return Err(invalid("Invalid SFTP write limit"));
-        }
+        let chunk = self.upload_limits(None).await?.write_size(handle)?;
         const BATCH_BLOCKS: usize = 8;
         let mut offset = 0;
         let mut arguments = Vec::with_capacity(BATCH_BLOCKS);
@@ -407,138 +441,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             values.iter().map(|value| (value.as_slice(), attributes)),
         )
         .await
-    }
-
-    async fn upload_data(
-        &mut self,
-        files: &[UploadFile],
-        handles: &[Vec<u8>],
-        limits: &UploadLimits,
-        cancelled: &mut oneshot::Receiver<()>,
-        progress: &Mutex<TransferProgress>,
-        buffers: &mut [Vec<u8>; 2],
-        packets: &mut Vec<u8>,
-    ) -> io::Result<()> {
-        let longest_handle = handles.iter().map(Vec::len).max().unwrap_or(0);
-        // Packet length, type, request ID, handle string, offset and data string length.
-        let chunk = limits
-            .write
-            .min(limits.packet.saturating_sub(25 + longest_handle));
-        if chunk == 0 {
-            return Err(invalid("Invalid SFTP write limit"));
-        }
-        let capacity = (UPLOAD_WINDOW / chunk).clamp(1, MAX_PENDING_WRITES);
-        let window = &Semaphore::new(capacity);
-        let (describe, mut descriptions) = mpsc::unbounded_channel();
-        let next_id = &mut self.next_id;
-        let writer = &mut self.writer;
-        let reader = &mut self.reader;
-
-        let send = async move {
-            let [mut data, mut read_ahead] = buffers.each_mut();
-            let max_read = data.len().min(capacity * chunk);
-            for (file, handle) in files.iter().zip(handles) {
-                let result = async {
-                    check_cancelled(cancelled)?;
-                    let mut local = tokio::fs::File::open(&file.local).await?;
-                    let mut offset = 0u64;
-                    let read_length = |offset| {
-                        file.size.checked_sub(offset).map_or(max_read, |remaining| {
-                            remaining.saturating_add(1).min(max_read as u64) as usize
-                        })
-                    };
-                    let mut length = local.read(&mut data[..read_length(0)]).await?;
-                    while length != 0 {
-                        check_cancelled(cancelled)?;
-                        let Ok(permits) = window.acquire_many(length.div_ceil(chunk) as u32).await
-                        else {
-                            return Ok(());
-                        };
-                        check_cancelled(cancelled)?;
-                        packets.clear();
-                        for block in data[..length].chunks(chunk) {
-                            let id = *next_id;
-                            let header = write_header(offset, block.len());
-                            Self::append_packet(
-                                packets,
-                                WRITE,
-                                id,
-                                Some(handle),
-                                &[&header, block],
-                            )?;
-                            *next_id = id.wrapping_add(1);
-                            offset += block.len() as u64;
-                            if describe.send((id, block.len())).is_err() {
-                                return Ok(());
-                            }
-                        }
-                        permits.forget();
-                        // Finish sending the batch even if reading the next local block fails.
-                        let (sent, next) = tokio::join!(
-                            timeout(PACKET_TIMEOUT, writer.write_all(packets)),
-                            local.read(&mut read_ahead[..read_length(offset)]),
-                        );
-                        sent??;
-                        length = next?;
-                        std::mem::swap(&mut data, &mut read_ahead);
-                    }
-                    progress
-                        .lock()
-                        .unwrap()
-                        .replace_file_size(Some(file.size), Some(offset));
-                    Ok(())
-                }
-                .await;
-                result.map_err(|error| local_error(&file.local, error))?;
-                if window.is_closed() {
-                    break;
-                }
-            }
-            drop(describe);
-            Ok(())
-        };
-        let receive = async {
-            let result = async {
-                let mut pending = HashMap::with_capacity(capacity);
-                let mut packet = Vec::new();
-                let mut failure = None;
-                loop {
-                    if pending.is_empty() {
-                        let Some((id, length)) = descriptions.recv().await else {
-                            break;
-                        };
-                        pending.insert(id, length);
-                    }
-                    let response =
-                        timeout(PACKET_TIMEOUT, Self::read_packet(reader, packet)).await??;
-                    while let Ok((id, length)) = descriptions.try_recv() {
-                        pending.insert(id, length);
-                    }
-                    let bytes = pending
-                        .remove(&response.id())
-                        .ok_or_else(|| invalid("Unexpected SFTP write response ID"))?;
-                    match response.check_status() {
-                        Ok(()) => {
-                            let mut progress = progress.lock().unwrap();
-                            progress.bytes = progress.bytes.saturating_add(bytes as u64);
-                        }
-                        Err(error) => {
-                            failure.get_or_insert(error);
-                            window.close();
-                        }
-                    }
-                    window.add_permits(1);
-                    packet = response.packet;
-                }
-                failure.map_or(Ok(()), Err)
-            }
-            .await;
-            window.close();
-            result
-        };
-        // Read acknowledgements while sending. The SSH channel can apply backpressure in either direction.
-        let (sent, received) = tokio::join!(send, receive);
-        received.and(sent)
     }
 }
 

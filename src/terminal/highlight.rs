@@ -58,6 +58,10 @@ static LOG_HEADER: LazyLock<Regex> = LazyLock::new(|| {
                 (?:\[[^\]\r\n]*\][\x20\t]*){1,4}
                 (?P<logger>[\w.$]+)[\x20\t]*:[\x20\t]*
             )?
+            |
+            (?:\[[^\]\r\n]*\][\x20\t]*){1,4}
+            (?P<thread_logger>[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){2,})
+            (?:[\x20\t]*:[\x20\t]+|[\x20\t]+-[\x20\t]+)
         )?
     ",
     )
@@ -314,19 +318,39 @@ fn top_percentage(text: &str, offsets: &[usize], column: usize) -> Option<Range<
     }
 }
 
+fn log_header(text: &str) -> Option<regex_automata::util::captures::Captures> {
+    let first = text.trim_start().as_bytes().first().copied();
+    if !matches!(
+        first,
+        Some(b'0'..=b'9' | b'[' | b'T' | b'D' | b'I' | b'W' | b'E' | b'F')
+    ) {
+        return None;
+    }
+    let mut header = LOG_HEADER.create_captures();
+    LOG_HEADER.captures(text, &mut header);
+    header.is_match().then_some(header)
+}
+
+fn logger_range(header: &regex_automata::util::captures::Captures) -> Option<Range<usize>> {
+    header
+        .get_group_by_name("logger")
+        .or_else(|| header.get_group_by_name("thread_logger"))
+        .map(|logger| logger.range())
+}
+
+pub(super) fn is_logger_at(text: &str, byte: usize) -> bool {
+    log_header(text)
+        .as_ref()
+        .and_then(logger_range)
+        .is_some_and(|range| range.contains(&byte))
+}
+
 pub(super) fn log(text: &str, continuation: bool, colors: &Palette, marks: &mut Vec<Mark>) -> bool {
     let mut body = 0;
     if !continuation {
-        let first = text.trim_start().as_bytes().first().copied();
-        if !matches!(
-            first,
-            Some(b'0'..=b'9' | b'[' | b'T' | b'D' | b'I' | b'W' | b'E' | b'F')
-        ) {
+        let Some(header) = log_header(text) else {
             return false;
-        }
-
-        let mut header = LOG_HEADER.create_captures();
-        LOG_HEADER.captures(text, &mut header);
+        };
         let Some(level) = header
             .get_group_by_name("level")
             .or_else(|| header.get_group_by_name("tag"))
@@ -335,7 +359,8 @@ pub(super) fn log(text: &str, continuation: bool, colors: &Palette, marks: &mut 
         };
         body = header.get_match().expect("captured log header").end();
         let pid = header.get_group_by_name("pid");
-        if pid.is_none() && text[body..].trim().is_empty() {
+        let logger = logger_range(&header);
+        if pid.is_none() && logger.is_none() && text[body..].trim().is_empty() {
             return false;
         }
 
@@ -348,8 +373,8 @@ pub(super) fn log(text: &str, continuation: bool, colors: &Palette, marks: &mut 
         if let Some(pid) = pid {
             mark(marks, pid.range(), colors.magenta, false);
         }
-        if let Some(logger) = header.get_group_by_name("logger") {
-            mark(marks, logger.range(), colors.cyan, false);
+        if let Some(logger) = logger {
+            mark(marks, logger, colors.cyan, false);
         }
     }
 

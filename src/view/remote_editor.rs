@@ -1,18 +1,24 @@
 use std::ops::Range;
+use std::time::Duration;
 
 use iced::advanced::text::highlighter::{Format, Highlighter};
 use iced::keyboard::Modifiers;
-use iced::widget::{button, checkbox, column, container, row, space, text, text_editor};
+use iced::widget::{
+    button, checkbox, column, container, opaque, row, sensor, space, stack, text, text_editor,
+};
 use iced::{Alignment, Color, Element, Length, Size, border};
 
 use super::{SearchBar, VerticalScrollbar, control, editor, resize};
-use crate::editor_caret::{EditorHighlights, with_editor_scroll};
+use crate::editor_caret::{EditorDecorations, with_editor_scroll};
 use crate::icons::Icon;
 use crate::model::{EditorConfirmation, RemoteEditor, RemoteEditorAction};
 use crate::style::{
     Colors, TERMINAL_FONT, TERMINAL_FONT_SIZE, UI_FONT, accent, interface_text, quiet, surface,
 };
 use crate::{Message, REMOTE_EDITOR_SEARCH, REMOTE_EDITOR_SEARCH_POSITION, REMOTE_EDITOR_TEXT};
+
+// Sensor callbacks run before drawing. Read scroll and match geometry on the next redraw.
+const AFTER_DRAW: Duration = Duration::from_millis(1);
 
 pub(super) fn dialog<'a>(
     file: &'a RemoteEditor,
@@ -36,6 +42,7 @@ fn panel<'a>(
     size: Size,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
+    const PANEL_PADDING: f32 = 12.0;
     let available = !file.saving() && file.confirmation.is_none();
     let action = |label, action| {
         button(interface_text(label))
@@ -96,12 +103,23 @@ fn panel<'a>(
         .spacing(8);
     let body: Element<'_, Message> = if let Some(document) = &file.document {
         let read_only = !file.editable;
+        let search = file.search.as_ref();
+        let scroll = &document.scroll;
+        let decorations = EditorDecorations {
+            scroll,
+            line_count: document.content.line_count(),
+            target_line: document.location.map(|location| location.line - 1),
+            matches: search.map_or(&[][..], |search| search.matches.as_slice()),
+            current: search.and_then(|search| search.input.current),
+            colors,
+        };
+        let padding = decorations.padding();
         let text = text_editor(&document.content)
             .id(REMOTE_EDITOR_TEXT)
             .height(Length::Fill)
             .font(TERMINAL_FONT)
             .size(TERMINAL_FONT_SIZE)
-            .padding(8)
+            .padding(padding)
             .style(move |_, _| text_editor::Style {
                 background: colors.terminal.into(),
                 border: border::rounded(5).width(1).color(colors.rule),
@@ -119,21 +137,11 @@ fn panel<'a>(
             })
             .on_action(|action| Message::RemoteEditor(RemoteEditorAction::Text(action)))
             .key_binding(move |key| key_binding(key, file.editable && available));
-        let scroll = &document.scroll;
-        let highlights = file.search.as_ref().map(|search| EditorHighlights {
-            matches: &search.matches,
-            current: search.input.current,
-            match_color: colors.rule,
-            current_color: colors.accent.scale_alpha(0.32),
-        });
-        row![
-            with_editor_scroll(
-                text,
-                file.editable && available,
-                colors.terminal_foreground,
-                scroll,
-                highlights,
-            ),
+        let editor = with_editor_scroll(text, file.editable && available, decorations);
+        let body = row![
+            sensor(editor)
+                .delay(AFTER_DRAW)
+                .on_show(|_| Message::RemoteEditor(RemoteEditorAction::CenterLocation)),
             Element::new(VerticalScrollbar {
                 owner: None,
                 position: move || scroll.position(),
@@ -146,8 +154,48 @@ fn panel<'a>(
                 colors,
             }),
         ]
-        .height(Length::Fill)
-        .into()
+        .height(Length::Fill);
+        let mut layers = stack![body].width(Length::Fill).height(Length::Fill);
+        if let Some(search) = search {
+            // Keep the gutter and scrollbar clear without changing the text viewport.
+            let inset = padding.right(20);
+            let width = size.width - 2.0 * PANEL_PADDING - inset.x();
+            let bar = SearchBar {
+                input: &search.input,
+                placeholder: "Find in file",
+                query_id: REMOTE_EDITOR_SEARCH,
+                position_id: REMOTE_EDITOR_SEARCH_POSITION,
+                matches: search.matches.len(),
+                case_sensitive: file.search_case_sensitive,
+                searching: false,
+                failed: search.failed,
+            }
+            .floating(width, colors, |action| {
+                Message::RemoteEditor(RemoteEditorAction::Search(action))
+            });
+            let hit = search
+                .input
+                .current
+                .and_then(|i| search.matches.get(i))
+                .copied();
+            let bar = sensor(opaque(bar))
+                .key((hit, size))
+                .delay(AFTER_DRAW)
+                .on_show(|size| Message::RemoteEditor(RemoteEditorAction::PositionSearch(size)));
+            layers = layers.push(
+                container(bar)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(inset)
+                    .align_x(Alignment::End)
+                    .align_y(if search.at_bottom && hit.is_some() {
+                        Alignment::End
+                    } else {
+                        Alignment::Start
+                    }),
+            );
+        }
+        layers.into()
     } else {
         let label = if file.loading() {
             "Opening remote file…"
@@ -178,6 +226,13 @@ fn panel<'a>(
     .clip(true);
     let mut footer = row![file_name].align_y(Alignment::Center).spacing(8);
     if let Some(document) = &file.document {
+        if let Some(location) = document.location {
+            footer = footer.push(
+                interface_text(format!("Ln {}, Col {}", location.line, location.column))
+                    .color(colors.accent)
+                    .wrapping(text::Wrapping::None),
+            );
+        }
         let lock: Element<'_, Message> = if file.editable {
             row![
                 Icon::Unlock.draw(colors.tool),
@@ -201,34 +256,14 @@ fn panel<'a>(
             .push(lock)
             .push(interface_text(document.encoding()).color(colors.secondary));
     }
-    let search: Element<'_, Message> = if let Some(search) = &file.search {
-        SearchBar {
-            input: &search.input,
-            placeholder: "Find in file",
-            query_id: REMOTE_EDITOR_SEARCH,
-            position_id: REMOTE_EDITOR_SEARCH_POSITION,
-            matches: search.matches.len(),
-            case_sensitive: file.search_case_sensitive,
-            searching: false,
-            failed: search.failed,
-        }
-        .view(colors, |action| {
-            Message::RemoteEditor(RemoteEditorAction::Search(action))
-        })
-    } else {
-        space().height(Length::Fixed(0.0)).into()
-    };
-    let document = column![search, body]
-        .spacing(if file.search.is_some() { 8 } else { 0 })
-        .height(Length::Fill);
-    let mut content = column![toolbar, document].spacing(8);
+    let mut content = column![toolbar, body].spacing(8);
     if !status.is_empty() {
         content = content.push(interface_text(status).color(status_color));
     }
     container(content.push(footer))
         .width(size.width)
         .height(size.height)
-        .padding(12)
+        .padding(PANEL_PADDING)
         .clip(true)
         .style(move |_| container::Style {
             border: if file.fullscreen {

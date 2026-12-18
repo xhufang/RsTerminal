@@ -1,19 +1,21 @@
 use std::io::{self, ErrorKind};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
+mod download;
 mod editor;
 mod operations;
+mod read;
 mod upload;
+#[cfg(windows)]
+pub(crate) use download::valid_windows_name;
 pub(crate) use editor::{
     MAX_EDIT_BYTES, RemoteFile, RemoteFileOperation, RemoteFileResult, edit_remote_file,
     validate_editor_text,
 };
-#[cfg(windows)]
-pub(crate) use operations::valid_windows_name;
 pub(crate) use operations::{
     DownloadDestination, FileItem, FileOperation, TransferProgress, TransferTotal, perform,
 };
@@ -105,6 +107,47 @@ pub(crate) struct Listing {
     pub entries: Vec<Entry>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkOperation {
+    Open,
+    Reveal,
+    Download,
+    CopyPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkResolution {
+    Exact,
+    LsOperand { follow_link: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LinkRequest {
+    pub operation: LinkOperation,
+    pub resolution: LinkResolution,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RevealReason {
+    Requested,
+    TooLarge,
+    NonText,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum BrowseResult {
+    Directory {
+        listing: Arc<Listing>,
+        reveal: Option<(usize, RevealReason)>,
+    },
+    File {
+        path: Vec<u8>,
+        file: RemoteFile,
+    },
+    Download(Vec<u8>),
+    ResolvedPath(Vec<u8>),
+}
+
 // SFTP version 3.
 const VERSION: u32 = 3;
 const LIMITS_EXTENSION: &[u8] = b"limits@openssh.com";
@@ -165,8 +208,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
     pub async fn list(
         &mut self,
         path: &[u8],
+        link: Option<LinkRequest>,
         mut cancelled: impl FnMut() -> bool,
-    ) -> io::Result<Option<Listing>> {
+    ) -> io::Result<Option<BrowseResult>> {
         if cancelled() {
             return Ok(None);
         }
@@ -179,18 +223,95 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         } else {
             path.to_vec()
         };
-        if path
+        while path.len() > 1 && path.last() == Some(&b'/') {
+            path.pop();
+        }
+        if let Some(LinkResolution::LsOperand { follow_link }) = link.map(|link| link.resolution) {
+            if cancelled() {
+                return Ok(None);
+            }
+            // For "ls foo", only a directory operand makes the printed "foo" a child.
+            // Use its original name before real_path can replace a symlink with its target.
+            match Kind::from_mode(self.metadata(&path, follow_link).await?.mode) {
+                Kind::Directory => {
+                    let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
+                    path = join(&path, name);
+                }
+                Kind::Unknown => {
+                    return Err(invalid("Cannot determine the type of the ls operand"));
+                }
+                _ => {}
+            }
+        }
+        let operation = link.map(|link| link.operation);
+        if matches!(
+            operation,
+            Some(LinkOperation::Open | LinkOperation::Download)
+        ) || path
             .split(|&byte| byte == b'/')
             .any(|part| matches!(part, b"." | b".."))
         {
             if cancelled() {
                 return Ok(None);
             }
-            // Resolve dot components on the server to preserve symlink semantics.
-            path = self.real_path(&path).await?;
+            // Resolve dot components on the server. For reveal/copy, keep the
+            // last entry intact so ./link selects the symlink itself.
+            let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
+            path = if matches!(
+                operation,
+                Some(LinkOperation::Reveal | LinkOperation::CopyPath)
+            ) && valid_entry_name(name)
+                && let Some(directory) = parent(&path)
+            {
+                join(&self.real_path(directory).await?, name)
+            } else {
+                self.real_path(&path).await?
+            };
         }
-        while path.len() > 1 && path.last() == Some(&b'/') {
-            path.pop();
+        let mut reveal_name = None;
+        if let Some(operation) = operation {
+            if cancelled() {
+                return Ok(None);
+            }
+            let reason = match operation {
+                LinkOperation::CopyPath => return Ok(Some(BrowseResult::ResolvedPath(path))),
+                // Locate the named entry itself, including directories and symbolic links.
+                LinkOperation::Reveal => (path != ROOT).then_some(RevealReason::Requested),
+                LinkOperation::Download => {
+                    if Kind::from_mode(self.metadata(&path, false).await?.mode) != Kind::File {
+                        return Err(invalid(
+                            "Only regular files can be downloaded from a terminal link",
+                        ));
+                    }
+                    return Ok(Some(BrowseResult::Download(path)));
+                }
+                LinkOperation::Open => {
+                    let metadata = self.metadata(&path, false).await?;
+                    if cancelled() {
+                        return Ok(None);
+                    }
+                    match Kind::from_mode(metadata.mode) {
+                        Kind::Directory => None,
+                        Kind::File => match self.read_link_file(&path, &metadata).await? {
+                            editor::LinkFile::Text(file) => {
+                                return Ok(Some(BrowseResult::File { path, file }));
+                            }
+                            editor::LinkFile::Reveal(reason) => Some(reason),
+                        },
+                        _ => {
+                            return Err(invalid(
+                                "Only directories and regular files can be opened",
+                            ));
+                        }
+                    }
+                }
+            };
+            if let Some(reason) = reason {
+                let directory = parent(&path).ok_or_else(|| invalid("Invalid remote file path"))?;
+                let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
+                reveal_name = Some((name.to_vec(), reason));
+                path = directory.to_vec();
+            }
         }
         let mut entries = self
             .read_directory_until(&path, MAX_LISTING_READS, &mut cancelled)
@@ -203,7 +324,19 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 .cmp(&right.kind)
                 .then_with(|| left.name.cmp(&right.name))
         });
-        Ok(Some(Listing { path, entries }))
+        let reveal = reveal_name
+            .map(|(name, reason)| {
+                entries
+                    .iter()
+                    .position(|entry| entry.name == name)
+                    .map(|index| (index, reason))
+                    .ok_or_else(|| invalid("The file is no longer in this directory"))
+            })
+            .transpose()?;
+        Ok(Some(BrowseResult::Directory {
+            listing: Arc::new(Listing { path, entries }),
+            reveal,
+        }))
     }
 
     async fn home_directory(&mut self) -> io::Result<&[u8]> {
@@ -328,7 +461,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             next_id: 1,
             limits_extension: false,
             posix_rename: false,
-            download_read_size: operations::DEFAULT_READ_SIZE,
+            download_read_size: read::DEFAULT_READ_SIZE,
             download_read_probed: false,
             home: None,
             synchronized: true,
@@ -427,14 +560,23 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         kind: u8,
         requests: impl ExactSizeIterator<Item = (&'a [u8], &'a [u8])>,
     ) -> io::Result<Vec<Response>> {
-        let count = requests.len();
-        if count == 0 {
-            return Ok(Vec::new());
-        }
+        self.request_group(requests.map(|(value, attributes)| (kind, value, attributes)))
+            .await
+    }
+
+    async fn request_group<'a>(
+        &mut self,
+        requests: impl Iterator<Item = (u8, &'a [u8], &'a [u8])>,
+    ) -> io::Result<Vec<Response>> {
         let first = self.next_id;
         let mut packets = Vec::new();
-        for (value, attributes) in requests {
+        let mut count = 0;
+        for (kind, value, attributes) in requests {
             self.queue_request(&mut packets, kind, value, attributes)?;
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(Vec::new());
         }
         self.synchronized = false;
         timeout(PACKET_TIMEOUT, self.writer.write_all(&packets)).await??;
@@ -533,9 +675,19 @@ impl Response {
         if code == OK {
             return Ok(());
         }
+        if code == 3 {
+            let reason = if message.is_empty()
+                || message == b"Failure"
+                || message.eq_ignore_ascii_case(b"Permission denied")
+            {
+                "Permission denied".to_owned()
+            } else {
+                format!("Permission denied: {}", path_label(message))
+            };
+            return Err(io::Error::new(ErrorKind::PermissionDenied, reason));
+        }
         let reason = match code {
             2 => "No such file or directory",
-            3 => "Permission denied",
             8 => "Operation not supported",
             _ => "SFTP operation failed",
         };

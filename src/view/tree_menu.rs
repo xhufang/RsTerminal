@@ -12,6 +12,7 @@ use crate::model::{
     TreeTarget, Workspace,
 };
 use crate::style::{Colors, interface_text, quiet, surface};
+use crate::terminal::LinkTarget;
 
 const WIDTH: u32 = 184;
 const ROW_HEIGHT: u32 = 30;
@@ -139,10 +140,58 @@ pub(super) fn tab_menu(
 }
 
 pub(super) fn terminal_menu(
-    menu: TerminalMenu,
+    menu: &TerminalMenu,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
-    let actions = [
+    use TerminalMenuAction as Action;
+    let mut actions = Vec::new();
+    match &menu.link {
+        Some(LinkTarget::Web { .. }) => actions.extend([
+            (Icon::Link, "Open Link", Action::OpenLink, true),
+            (Icon::Copy, "Copy Link", Action::CopyLink, true),
+            (Icon::Copy, "Copy Original Text", Action::CopyOriginal, true),
+        ]),
+        Some(LinkTarget::Remote {
+            path,
+            directory_hint,
+            ..
+        }) => actions.extend([
+            (
+                Icon::Folder,
+                "Open File or Directory",
+                Action::OpenLink,
+                true,
+            ),
+            (Icon::Locate, "Reveal in SFTP", Action::RevealLink, true),
+            (Icon::Copy, "Copy Full Path", Action::CopyLink, true),
+            (
+                Icon::File,
+                "Copy File Name",
+                Action::CopyName,
+                path.as_slice() != b"/",
+            ),
+            (
+                Icon::Download,
+                "Download File…",
+                Action::DownloadLink,
+                menu.can_download && !*directory_hint,
+            ),
+        ]),
+        #[cfg(windows)]
+        Some(LinkTarget::Local(path)) => actions.extend([
+            (Icon::Folder, "Open File Location", Action::OpenLink, true),
+            (Icon::Copy, "Copy Full Path", Action::CopyLink, true),
+            (
+                Icon::File,
+                "Copy File Name",
+                Action::CopyName,
+                path.file_name().is_some(),
+            ),
+        ]),
+        Some(LinkTarget::MissingDirectory) | None => {}
+    }
+    let width = if actions.is_empty() { WIDTH } else { 232 };
+    actions.extend([
         (Icon::Copy, "Copy", TerminalMenuAction::Copy, menu.can_copy),
         (Icon::Cut, "Cut", TerminalMenuAction::Cut, menu.can_cut),
         (
@@ -169,7 +218,7 @@ pub(super) fn terminal_menu(
             TerminalMenuAction::Find,
             menu.can_find,
         ),
-    ];
+    ]);
     let history = menu.can_show_history.then_some((
         Icon::Terminal,
         "Command History",
@@ -189,7 +238,7 @@ pub(super) fn terminal_menu(
             })
             .collect(),
         Message::CloseTerminalMenu,
-        WIDTH,
+        width,
         colors,
     )
 }
@@ -227,6 +276,13 @@ pub(super) fn context_menu(
                     .on_press_maybe(item.action.clone()),
             );
         }
+        let max_height = (size.height - (EDGE + PANEL_PADDING) * 2.0).max(0.0);
+        let content_height = items.len() as f32 * ROW_HEIGHT as f32;
+        let actions: Element<'_, Message> = if content_height > max_height {
+            iced::widget::scrollable(actions).height(max_height).into()
+        } else {
+            actions.into()
+        };
         let panel = container(actions)
             .width(width)
             .padding(PANEL_PADDING)
@@ -240,7 +296,7 @@ pub(super) fn context_menu(
                 ..surface(colors.panel)
             });
 
-        let height = items.len() as f32 * ROW_HEIGHT as f32 + PANEL_PADDING * 2.0;
+        let height = content_height.min(max_height) + PANEL_PADDING * 2.0;
         let x = position
             .x
             .clamp(EDGE, (size.width - width as f32 - EDGE).max(EDGE));

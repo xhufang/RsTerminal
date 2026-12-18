@@ -1,14 +1,15 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 
-use super::undo;
 use super::{
     GRID_HISTORY_LIMIT, ScrollPosition, SelectionPoint, WindowsShell,
     paint::{append_cell, content_end},
 };
+use super::{listing::Listing, undo};
 
 const HISTORY_LINES: usize = 20_000;
 
@@ -41,6 +42,8 @@ pub(super) struct History {
     blocks: VecDeque<Output>,
     folded: Vec<FoldedRange>,
     prompts: VecDeque<(i64, usize)>,
+    // A directory change applies to subsequent output until the next change.
+    directories: VecDeque<(i64, Option<Arc<[u8]>>)>,
 }
 
 impl History {
@@ -59,6 +62,7 @@ impl History {
             blocks: VecDeque::new(),
             folded: Vec::new(),
             prompts: VecDeque::new(),
+            directories: VecDeque::new(),
         }
     }
 
@@ -195,6 +199,16 @@ impl History {
     }
 
     fn prune(&mut self, first: i64) {
+        while self
+            .directories
+            .get(1)
+            .is_some_and(|(line, _)| *line <= first)
+        {
+            self.directories.pop_front();
+        }
+        if let Some((line, _)) = self.directories.front_mut() {
+            *line = (*line).max(first);
+        }
         while self.prompts.front().is_some_and(|&(line, _)| line < first) {
             self.prompts.pop_front();
         }
@@ -253,6 +267,14 @@ impl History {
                     false
                 }
             });
+            self.directories.retain_mut(|(line, _)| {
+                if let Some(mapped) = remap(*line) {
+                    *line = mapped;
+                    true
+                } else {
+                    false
+                }
+            });
             self.prompt = self.prompt.take().and_then(|mut prompt| {
                 prompt.line = remap(prompt.line)?;
                 Some(prompt)
@@ -295,6 +317,7 @@ impl History {
         self.blocks.clear();
         self.folded.clear();
         self.prompts.clear();
+        self.directories.clear();
     }
 
     pub fn clear_screen(&mut self) {
@@ -305,6 +328,32 @@ impl History {
         self.blocks.retain(|block| block.end <= origin);
         self.rebuild_folds();
         self.prompts.retain(|&(line, _)| line < origin);
+        let current = self.directories.back().and_then(|(_, path)| path.clone());
+        self.record_directory(origin, current);
+    }
+
+    pub fn record_directory(&mut self, line: i64, path: Option<Arc<[u8]>>) {
+        while self
+            .directories
+            .back()
+            .is_some_and(|(start, _)| *start >= line)
+        {
+            self.directories.pop_back();
+        }
+        if self.directories.back().and_then(|(_, old)| old.as_deref()) != path.as_deref() {
+            self.directories.push_back((line, path));
+        }
+    }
+
+    pub fn directory_at(&self, line: i64) -> Option<Arc<[u8]>> {
+        let end = self
+            .directories
+            .partition_point(|(start, _)| *start <= line);
+        self.directories.get(end.checked_sub(1)?)?.1.clone()
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local_shell.is_some()
     }
 
     pub fn restart_numbering(&mut self) {
@@ -585,9 +634,16 @@ impl History {
         let mut submitted_command = None;
         let mut had_output = false;
         if let Some(command) = self.pending.take() {
+            let mut listing = None;
             if let Some(start) = self.prompt_end(command.prompt.line) {
                 let text = command.input(grid, self, start, line);
                 ran_mkdir = Command::ran_mkdir(&text);
+                if !self.is_local() {
+                    listing = Listing::parse(text.trim_ascii(), || {
+                        self.directory_at(command.prompt.line)
+                    })
+                    .map(Arc::new);
+                }
                 if command.record_after_prompt {
                     submitted_command = Some(text);
                 }
@@ -602,6 +658,7 @@ impl History {
                     heading: command.prompt.line,
                     output,
                     end: line,
+                    listing,
                     collapsed: false,
                 });
             }
@@ -610,7 +667,19 @@ impl History {
             Ok(index) => self.prompts[index].1 = end,
             Err(index) => self.prompts.insert(index, (line, end)),
         }
-        let directory = style.directory(&text);
+        let directory = if self.is_local() {
+            let path = match &style {
+                PromptStyle::Windows(powershell) => text
+                    .trim_end()
+                    .strip_prefix(if *powershell { "PS " } else { "" })
+                    .and_then(|p| p.strip_suffix('>')),
+                _ => None,
+            };
+            self.record_directory(line, path.map(|path| Arc::from(path.as_bytes())));
+            None
+        } else {
+            style.directory(&text)
+        };
         self.prompt = Some(Prompt { line, style });
         Some(ObservedPrompt {
             directory,
@@ -627,6 +696,15 @@ impl History {
             .binary_search_by_key(&line, |&(row, _)| row)
             .ok()?;
         Some(self.prompts[index].1)
+    }
+
+    pub fn listing_at(&self, line: i64) -> Option<Arc<Listing>> {
+        let index = self.blocks.partition_point(|block| block.output <= line);
+        let block = self.blocks.get(index.checked_sub(1)?)?;
+        if line >= block.end {
+            return None;
+        }
+        block.listing.clone()
     }
 
     pub fn toggle(&mut self, grid: &Grid<Cell>, line: i64) {
@@ -926,6 +1004,7 @@ struct Output {
     heading: i64,
     output: i64,
     end: i64,
+    listing: Option<Arc<Listing>>,
     collapsed: bool,
 }
 

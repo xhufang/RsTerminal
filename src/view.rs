@@ -156,7 +156,7 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     if let Some(menu) = state.pane_chooser {
         layers = layers.push(panes::chooser(state, menu));
     }
-    if let Some(menu) = state.terminal_menu {
+    if let Some(menu) = &state.terminal_menu {
         layers = layers.push(tree_menu::terminal_menu(menu, colors));
     }
     if let Some(menu) = &state.file_menu {
@@ -797,7 +797,6 @@ fn connection_contents<'a>(
 fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
     let active = state.active == Some(id);
     let focused = active && state.terminal_focused;
-    let shift = state.keyboard_modifiers.shift();
     let ctrl_held = state.keyboard_modifiers.control();
     let session = &state.sessions[&id];
     let show_focus =
@@ -968,7 +967,8 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
         revision: screen.selection_revision,
         rows: screen.rows,
         columns: screen.columns,
-        shift,
+        modifiers: state.keyboard_modifiers,
+        links_only: session.continuation.is_some(),
         terminal: session
             .screen
             .as_ref()
@@ -1068,31 +1068,27 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
         .padding(inset)
         .align_x(Alignment::End);
     if let Some(search) = search {
-        let search_width = (width - inset.x()).clamp(0.0, if active { 540.0 } else { 320.0 });
-        let compact = search_width < 430.0;
-        let search_height = if !active {
-            32.0
-        } else if compact {
-            68.0
-        } else {
-            40.0
-        };
-        let bar = if active {
-            terminal_search_bar(id, search, session.search_case_sensitive, compact, colors)
+        let search_width = width - inset.x();
+        let panel = if active {
+            terminal_search_bar(
+                id,
+                search,
+                session.search_case_sensitive,
+                search_width,
+                colors,
+            )
         } else {
             let title = format!("Find: {}  ·  {}", search.input.query, search.match_count());
             let bar = container(clipped_text(interface_text(title).color(colors.secondary)))
                 .padding([0, 8])
-                .center_y(search_height);
-            mouse_area(bar)
-                .on_press(Message::ResumeTerminalSearch(id))
+                .center_y(32);
+            container(mouse_area(bar).on_press(Message::ResumeTerminalSearch(id)))
+                .width(search_width.clamp(0.0, 320.0))
+                .center_y(32)
+                .clip(true)
+                .style(move |_| floating_panel(colors.title_bar, colors.rule, 8.0))
                 .into()
         };
-        let panel = container(bar)
-            .width(search_width)
-            .center_y(search_height)
-            .clip(true)
-            .style(move |_| floating_panel(colors.title_bar, colors.rule, 8.0));
         let mut panel = mouse_area(opaque(panel));
         if ctrl_held {
             panel = panel.on_scroll(move |delta| Message::TerminalWheel(id, delta));
@@ -1246,7 +1242,7 @@ fn terminal_search_bar<'a>(
     id: usize,
     search: &'a TerminalSearch,
     case_sensitive: bool,
-    compact: bool,
+    width: f32,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
     SearchBar {
@@ -1259,10 +1255,9 @@ fn terminal_search_bar<'a>(
         searching: search.searching(),
         failed: search.failed,
     }
-    .sized_view(compact, colors, move |action| {
+    .floating(width, colors, move |action| {
         Message::TerminalSearch(id, action)
     })
-    .into()
 }
 
 fn terminal_gutter(
@@ -1272,7 +1267,7 @@ fn terminal_gutter(
     metrics: TerminalMetrics,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
-    let number_size = metrics.scaled(11.0);
+    let number_size = metrics.scaled(LINE_NUMBER_FONT_SIZE);
     let mut numbers = String::new();
     let mut toggles = Column::new().width(18);
     let mut next_button_row = 0;
@@ -1284,7 +1279,7 @@ fn terminal_gutter(
             Some(RowNumber::Logical(line)) => {
                 let _ = write!(numbers, "{line}");
             }
-            Some(RowNumber::Continuation) => numbers.push('-'),
+            Some(RowNumber::Continuation) => numbers.push(WRAPPED_LINE_MARK),
             None => continue,
         }
         if let Some((output_line, folded)) = row.fold {

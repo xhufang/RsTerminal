@@ -171,6 +171,29 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
         viewport: &Rectangle,
     ) {
         let visible = self.position.is_some();
+        // The draft covers the command rows. Keep links in earlier output interactive.
+        let grid_cursor = if visible
+            && cursor
+                .position()
+                .is_some_and(|point| point.y >= layout.child(1).bounds().y)
+        {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor
+        };
+        self.grid.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout.child(0),
+            grid_cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        if shell.is_event_captured() {
+            return;
+        }
         if matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
             && (self.ctrl_held
                 || !visible
@@ -214,6 +237,16 @@ impl Widget<Message, Theme, Renderer> for TerminalContinuation<'_> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        if self.grid.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout.child(0),
+            cursor,
+            viewport,
+            renderer,
+        ) == mouse::Interaction::Pointer
+        {
+            return mouse::Interaction::Pointer;
+        }
         if self.position.is_none() {
             return mouse::Interaction::None;
         }
