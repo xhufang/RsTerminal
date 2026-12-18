@@ -5,6 +5,8 @@ pub(crate) const UI_FONT: Font = Font::with_name("JetBrains Mono");
 // Use JetBrains Mono with ligatures disabled, including in styled terminal output.
 pub(crate) const TERMINAL_FONT: Font = Font::with_name("JetBrains Mono NL");
 pub(crate) const TERMINAL_FONT_SIZE: f32 = 13.0;
+pub(crate) const LINE_NUMBER_FONT_SIZE: f32 = 11.0;
+pub(crate) const WRAPPED_LINE_MARK: char = '-';
 
 pub(crate) fn interface_text<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
     text(value).font(UI_FONT).size(TERMINAL_FONT_SIZE)

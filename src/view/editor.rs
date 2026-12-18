@@ -245,8 +245,7 @@ fn transfer_dialog<'a>(
 ) -> Element<'a, Message> {
     let completed = task.transfer_complete.as_deref();
     let (title, transferred) = match (task.command, completed.is_some()) {
-        (FileCommand::Upload, true) => ("Upload complete", "Uploaded"),
-        (FileCommand::Upload, false) => ("Upload items", "Uploaded"),
+        (FileCommand::Upload, _) => ("Upload items", "Uploaded"),
         (_, true) => ("Download complete", "Downloaded"),
         (_, false) => ("Download item", "Downloaded"),
     };
@@ -264,6 +263,10 @@ fn transfer_dialog<'a>(
         }
         TransferTotal::Known(_) => ("Recalculating…".into(), None),
         TransferTotal::Calculating => ("Calculating…".into(), None),
+        TransferTotal::Scanning(files) => {
+            let unit = if files == 1 { "file" } else { "files" };
+            (format!("Scanning… · {files} {unit}"), None)
+        }
         TransferTotal::Unavailable => ("Unavailable".into(), None),
     };
     let percentage_label = percent.map_or_else(|| "—".into(), |value| format!("{}%", value as u32));

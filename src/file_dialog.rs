@@ -1,3 +1,5 @@
+mod browser;
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -9,7 +11,7 @@ use iced::futures::channel::oneshot;
 use iced::window::raw_window_handle::RawWindowHandle;
 use iced::{Task, window};
 use uuid::Uuid;
-use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE, HWND};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IServiceProvider,
@@ -19,11 +21,13 @@ use windows::Win32::UI::Shell::{
     FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS,
     FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
     IFileDialog, IFileDialogControlEvents, IFileDialogControlEvents_Impl, IFileDialogCustomize,
-    IFileDialogEvents, IFileDialogEvents_Impl, IFileOpenDialog, IFolderView2, IShellBrowser,
-    IShellItem, IShellItemArray, SID_SCommDlgBrowser, SID_STopLevelBrowser, SIGDN_FILESYSPATH,
-    SVGIO_SELECTION,
+    IFileDialogEvents, IFileDialogEvents_Impl, IFileOpenDialog, IFolderView2, ILCreateFromPathW,
+    ILFree, IShellBrowser, IShellItem, IShellItemArray, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+    SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems, SID_SCommDlgBrowser, SID_STopLevelBrowser,
+    SIGDN_FILESYSPATH, SVGIO_SELECTION, ShellExecuteExW,
 };
-use windows::core::{BOOL, HRESULT, HSTRING, Interface, Ref, implement, w};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{BOOL, HRESULT, HSTRING, Interface, Owned, PCWSTR, Ref, implement, w};
 
 use crate::Message;
 use crate::files::{DownloadDestination, valid_windows_name};
@@ -87,23 +91,23 @@ fn pick_in_window<T: Send + 'static>(
                     "Could not open a file dialog for this window".into(),
                 )));
             };
-            Task::perform(pick_on_thread(owner, show.clone()), complete)
+            let show = show.clone();
+            Task::perform(on_shell_thread(move || show(owner)), complete)
         })
 }
 
-async fn pick_on_thread<T: Send + 'static>(
-    owner: isize,
-    show: impl FnOnce(isize) -> windows::core::Result<Option<T>> + Send + 'static,
-) -> Result<Option<T>, String> {
+async fn on_shell_thread<T: Send + 'static>(
+    show: impl FnOnce() -> windows::core::Result<T> + Send + 'static,
+) -> Result<T, String> {
     let (send, receive) = oneshot::channel();
     std::thread::Builder::new()
-        .name("rs-terminal-file-dialog".into())
+        .name("rs-terminal-shell".into())
         .spawn(move || {
-            // SAFETY: This dedicated thread owns all the dialog's COM interfaces.
+            // SAFETY: This dedicated thread owns all the shell's COM interfaces.
             let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }
                 .and_then(|()| {
                     let _apartment = ComApartment;
-                    show(owner)
+                    show()
                 })
                 .map_err(|error| error.to_string());
             let _ = send.send(result);
@@ -111,7 +115,63 @@ async fn pick_on_thread<T: Send + 'static>(
         .map_err(|error| error.to_string())?;
     receive
         .await
-        .map_err(|_| "The file dialog closed unexpectedly".to_owned())?
+        .map_err(|_| "The Windows shell operation ended unexpectedly".to_owned())?
+}
+
+pub(crate) async fn open_url(url: String) -> bool {
+    on_shell_thread(move || browser::open(&url)).await.is_ok()
+}
+
+pub(crate) async fn reveal_path(path: PathBuf) -> bool {
+    on_shell_thread(move || {
+        use std::path::{Component, Prefix};
+        if !matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+            || !path.is_absolute() {
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        }
+        let path = std::path::absolute(path)?;
+        let metadata = path.metadata()?;
+        let name = HSTRING::from(path.as_os_str());
+        if metadata.is_dir() {
+            return shell_open(HWND::default(), w!("explore"), &name).map(drop);
+        }
+        // Select files in Explorer. Never invoke the default verb of a file printed by a shell.
+        // SAFETY: The absolute PIDL is owned by this thread until the shell call returns.
+        unsafe {
+            let item = ILCreateFromPathW(&name);
+            if item.is_null() {
+                return Err(windows::core::Error::from_thread());
+            }
+            let result = SHOpenFolderAndSelectItems(item, None, 0);
+            ILFree(Some(item));
+            result
+        }
+    }).await.is_ok()
+}
+
+fn shell_open(
+    owner: HWND,
+    verb: PCWSTR,
+    target: &HSTRING,
+) -> windows::core::Result<Option<Owned<HANDLE>>> {
+    let mut launch = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        hwnd: owner,
+        lpVerb: verb,
+        lpFile: PCWSTR(target.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    if !owner.is_invalid() {
+        launch.fMask |= SEE_MASK_NOCLOSEPROCESS;
+    }
+    // SAFETY: Both strings stay live through the call. Any returned process handle
+    // belongs to us, including when a browser starts a short-lived launcher.
+    unsafe {
+        ShellExecuteExW(&mut launch)?;
+        Ok((!launch.hProcess.is_invalid()).then(|| Owned::new(launch.hProcess)))
+    }
 }
 
 struct ComApartment;

@@ -263,10 +263,17 @@ pub(crate) enum Message {
     DragTab(Option<usize>),
     MinimizeTransfer(bool),
     RestoreFileScroll(Uuid),
+    OpenTerminalLink {
+        session: usize,
+        tab: Uuid,
+        target: terminal::LinkTarget,
+    },
+    ExternalLinkFinished(Uuid, Option<&'static str>),
     OpenTerminalMenu {
         session: usize,
         tab: Option<Uuid>,
         position: Point,
+        link: Option<terminal::LinkTarget>,
     },
     CloseTerminalMenu,
     RunTerminalMenuAction(TerminalMenuAction),
@@ -355,6 +362,14 @@ fn event_message(event: Event, status: event::Status, id: window::Id) -> Option<
         }) if status == event::Status::Ignored
             || (key.as_ref() == Key::Named(Named::Escape) && modifiers.is_empty()) =>
         {
+            // On Windows, iced's unmodified key always uses the Num Lock-off mapping.
+            // Resolve the keypad before completion, selection and terminal encoding.
+            let key = if location == keyboard::Location::Numpad && modified_key != Key::Unidentified
+            {
+                modified_key.clone()
+            } else {
+                key
+            };
             Some(Message::KeyPressed(KeyInput {
                 key,
                 modified_key,
@@ -924,6 +939,10 @@ impl Workspace {
             Message::Ssh(event) => {
                 let file_dialog_open = self.directory_draft.is_some() || self.file_task.is_some();
                 let remote_editor_open = self.remote_editor.is_some();
+                let loading_document = self
+                    .remote_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.loading());
                 let refresh_close = matches!(
                     &event,
                     ssh::Event::RemoteFileEdited(..)
@@ -932,24 +951,26 @@ impl Workspace {
                         | ssh::Event::Closed(..)
                         | ssh::Event::TransportClosed(..)
                 );
-                let redrawn = self.ssh_event(event);
+                let task = self.ssh_event(event);
                 if refresh_close {
                     self.refresh_close_prompt();
                 }
                 self.check_terminal_send_dialog();
                 self.check_terminal_menu();
-                let search = if let Some(id) = redrawn.filter(|id| self.pane_visible(*id)) {
-                    self.refresh_pane_search(id)
-                } else {
-                    Task::none()
-                };
                 let file_dialog_closed =
                     file_dialog_open && self.directory_draft.is_none() && self.file_task.is_none();
                 let remote_editor_closed = remote_editor_open && self.remote_editor.is_none();
-                if (file_dialog_closed || remote_editor_closed) && self.trust.is_empty() {
-                    return Task::batch([self.focus_after_file_dialog(), search]);
+                let document_ready = (loading_document || !remote_editor_open)
+                    && self
+                        .remote_editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.document.is_some());
+                if (file_dialog_closed || remote_editor_closed || document_ready)
+                    && self.trust.is_empty()
+                {
+                    return Task::batch([self.focus_after_file_dialog(), task]);
                 }
-                return search;
+                return task;
             }
             Message::TrustHost { id, accept } => {
                 if self.trust.front().is_some_and(|prompt| prompt.id == id) {
@@ -991,13 +1012,31 @@ impl Workspace {
                     return view::restore_file_scroll(session.files.first_row);
                 }
             }
+            Message::OpenTerminalLink {
+                session,
+                tab,
+                target,
+            } => {
+                return self.open_terminal_link(session, tab, target);
+            }
+            Message::ExternalLinkFinished(tab, error) => {
+                if let Some(error) = error
+                    && let Some(session) = self
+                        .sessions
+                        .values_mut()
+                        .find(|session| session.terminal_id() == Some(tab))
+                {
+                    session.input_error.get_or_insert(error);
+                }
+            }
             Message::OpenTerminalMenu {
                 session,
                 tab,
                 position,
+                link,
             } => {
                 self.focus_pane(session);
-                if self.open_terminal_menu(session, tab, position) {
+                if self.open_terminal_menu(session, tab, position, link) {
                     return operation::focus(TERMINAL_FOCUS);
                 }
             }

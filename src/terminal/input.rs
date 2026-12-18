@@ -407,6 +407,8 @@ impl Terminal {
             *clipboard = Some(text);
         }
         if submit || cancel {
+            // Keep the current path for command output, but require a new report at the next prompt.
+            terminal.directory_reported = false;
             terminal.undo = undo::History::default();
         } else {
             terminal.undo.local_required |= grouped_edit;

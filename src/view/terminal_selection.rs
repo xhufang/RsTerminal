@@ -1,10 +1,13 @@
 use std::ops::RangeInclusive;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use iced::advanced::{
     Clipboard, Layout, Renderer as _, Shell, Widget,
-    graphics::text::{Paragraph, cosmic_text::LayoutRun},
+    graphics::text::{
+        Paragraph,
+        cosmic_text::{Cursor, LayoutRun},
+    },
     layout, mouse, renderer,
     text::{self, Paragraph as _, Renderer as _},
     widget::{Tree, tree},
@@ -18,7 +21,8 @@ use uuid::Uuid;
 use crate::Message;
 use crate::style::TERMINAL_FONT;
 use crate::terminal::{
-    MouseSelection, ScreenContent, ScreenRow, SelectionPoint, Terminal, TerminalMetrics,
+    MouseSelection, ScreenContent, ScreenRow, SelectionPoint, Terminal, TerminalLink,
+    TerminalMetrics,
 };
 
 const DRAG_THRESHOLD: f32 = 3.0;
@@ -31,7 +35,8 @@ pub(super) struct TerminalSurface {
     pub revision: u64,
     pub rows: Arc<[ScreenRow]>,
     pub columns: usize,
-    pub shift: bool,
+    pub modifiers: keyboard::Modifiers,
+    pub links_only: bool,
     pub terminal: Option<Arc<Terminal>>,
     pub content: ScreenContent,
     pub foreground: Color,
@@ -41,10 +46,24 @@ pub(super) struct TerminalSurface {
 struct Pointer {
     drag: Option<Drag>,
     click: Option<((usize, Option<Uuid>), mouse::Click)>,
-    shift: bool,
+    modifiers: keyboard::Modifiers,
+    hover: Option<Hover>,
+    link_press: Option<(Uuid, Point, TerminalLink)>,
     content: Option<ScreenContent>,
     paragraph: Paragraph,
     pending_caret: Option<PendingCaret>,
+}
+
+struct Hover {
+    rows: Weak<[ScreenRow]>,
+    point: SelectionPoint,
+    link: Option<TerminalLink>,
+}
+
+impl Pointer {
+    fn link(&self) -> Option<&TerminalLink> {
+        self.hover.as_ref()?.link.as_ref()
+    }
 }
 
 struct Drag {
@@ -72,6 +91,39 @@ struct PendingCaret {
 }
 
 impl TerminalSurface {
+    fn update_hover(
+        &self,
+        pointer: &mut Pointer,
+        position: Option<Point>,
+        bounds: Rectangle,
+    ) -> bool {
+        let point = position
+            .filter(|_| pointer.modifiers == keyboard::Modifiers::CTRL && pointer.drag.is_none())
+            .and_then(|position| self.points(&pointer.paragraph, position, bounds))
+            .and_then(|(_, cell)| cell);
+        let (Some(point), Some(terminal)) = (point, &self.terminal) else {
+            return pointer
+                .hover
+                .take()
+                .is_some_and(|hover| hover.link.is_some());
+        };
+        let rows = Arc::downgrade(&self.rows);
+        if let Some(hover) = &pointer.hover
+            && hover.rows.ptr_eq(&rows)
+            && (hover.point == point
+                || hover
+                    .link
+                    .as_ref()
+                    .is_some_and(|link| link.start <= point && point <= link.last))
+        {
+            return false;
+        }
+        let link = terminal.link_at(&self.rows, point);
+        let changed = pointer.link() != link.as_ref();
+        pointer.hover = Some(Hover { rows, point, link });
+        changed
+    }
+
     fn points(
         &self,
         paragraph: &Paragraph,
@@ -234,7 +286,9 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
         tree::State::new(Pointer {
             drag: None,
             click: None,
-            shift: self.shift,
+            modifiers: self.modifiers,
+            hover: None,
+            link_press: None,
             content: None,
             paragraph: Paragraph::default(),
             pending_caret: None,
@@ -242,7 +296,7 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
     }
 
     fn diff(&self, tree: &mut Tree) {
-        tree.state.downcast_mut::<Pointer>().shift = self.shift;
+        tree.state.downcast_mut::<Pointer>().modifiers = self.modifiers;
     }
 
     fn size(&self) -> Size<Length> {
@@ -314,12 +368,35 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
     ) {
         let owner = (self.session, self.tab, self.revision);
         let pointer = tree.state.downcast_mut::<Pointer>();
-        let drag = &mut pointer.drag;
         let bounds = layout.bounds();
-        match event {
-            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
-                pointer.shift = modifiers.shift();
+        if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
+            pointer.modifiers = *modifiers;
+        }
+        if pointer.modifiers == keyboard::Modifiers::CTRL || pointer.hover.is_some() {
+            let position = cursor
+                .position_over(bounds)
+                .filter(|&p| viewport.contains(p));
+            if self.update_hover(pointer, position, bounds) {
+                shell.request_redraw();
             }
+        }
+        if let Some((_, origin, _)) = &pointer.link_press
+            && (pointer.modifiers != keyboard::Modifiers::CTRL
+                || matches!(event, Event::Mouse(mouse::Event::CursorMoved { position }) if origin.distance(*position) >= DRAG_THRESHOLD))
+        {
+            pointer.link_press = None;
+        }
+        if self.links_only
+            && pointer.link().is_none()
+            && !matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+            )
+        {
+            pointer.link_press = None;
+            return;
+        }
+        match event {
             Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
                 if pointer.pending_caret.take().is_some() {
                     shell.request_redraw();
@@ -331,12 +408,23 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                     && let Some(position) = cursor.position_over(bounds)
                     && viewport.contains(position)
                 {
-                    *drag = None;
+                    // Resolve the cell at the click even when Ctrl hover is inactive.
+                    let link = self
+                        .points(&pointer.paragraph, position, bounds)
+                        .and_then(|(_, point)| point)
+                        .and_then(|point| self.terminal.as_ref()?.link_at(&self.rows, point))
+                        .map(|link| link.target);
+                    if self.links_only && link.is_none() {
+                        return;
+                    }
+                    pointer.drag = None;
+                    pointer.link_press = None;
                     pointer.click = None;
                     shell.publish(Message::OpenTerminalMenu {
                         session: self.session,
                         tab: self.tab,
                         position,
+                        link,
                     });
                     shell.capture_event();
                 }
@@ -348,12 +436,21 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                     && let Some((point, word_anchor)) =
                         self.points(&pointer.paragraph, position, bounds)
                 {
-                    let extend = pointer.shift && self.tab.is_some();
+                    if let Some(tab) = self.tab
+                        && let Some(link) = pointer.link().cloned()
+                    {
+                        pointer.click = None;
+                        pointer.pending_caret = None;
+                        pointer.link_press = Some((tab, position, link));
+                        shell.capture_event();
+                        return;
+                    }
+                    let extend = pointer.modifiers.shift() && self.tab.is_some();
                     let command = self.terminal.as_ref().and_then(|terminal| {
                         terminal.command_drag_range(self.revision, point.line)
                     });
                     pointer.pending_caret = None;
-                    *drag = Some(Drag {
+                    pointer.drag = Some(Drag {
                         owner,
                         origin: position,
                         anchor: point,
@@ -373,7 +470,7 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if let Some(drag) = drag.as_mut().filter(|drag| drag.owner == owner) {
+                if let Some(drag) = pointer.drag.as_mut().filter(|drag| drag.owner == owner) {
                     drag.moved |= drag.origin.distance(*position) >= DRAG_THRESHOLD;
                     if drag.moved
                         && let Some((point, _)) = self.points(&pointer.paragraph, *position, bounds)
@@ -384,7 +481,25 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                let Some(mut drag) = drag
+                if let Some((tab, origin, link)) = pointer.link_press.take() {
+                    if !shell.is_event_captured()
+                        && self.tab == Some(tab)
+                        && pointer.link() == Some(&link)
+                        && cursor
+                            .position_over(bounds)
+                            .is_some_and(|pos| origin.distance(pos) < DRAG_THRESHOLD)
+                    {
+                        shell.publish(Message::OpenTerminalLink {
+                            session: self.session,
+                            tab,
+                            target: link.target,
+                        });
+                        shell.capture_event();
+                    }
+                    return;
+                }
+                let Some(mut drag) = pointer
+                    .drag
                     .take()
                     .filter(|drag| drag.owner == owner && !shell.is_event_captured())
                 else {
@@ -454,16 +569,19 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                 shell.capture_event();
             }
             Event::Mouse(mouse::Event::WheelScrolled { .. }) => {
+                pointer.link_press = None;
                 pointer.click = None;
                 pointer.pending_caret = None;
-                if drag.as_ref().is_some_and(|drag| !drag.moved) {
-                    *drag = None;
-                } else if let Some(drag) = drag {
+                if pointer.drag.as_ref().is_some_and(|drag| !drag.moved) {
+                    pointer.drag = None;
+                } else if let Some(drag) = &mut pointer.drag {
                     drag.command = None;
                 }
             }
             Event::Mouse(mouse::Event::CursorLeft) => {
-                if let Some(drag) = drag.take().filter(|drag| drag.owner == owner) {
+                pointer.hover = None;
+                pointer.link_press = None;
+                if let Some(drag) = pointer.drag.take().filter(|drag| drag.owner == owner) {
                     if drag.moved {
                         self.finish_pointer(pointer, &drag, shell);
                     }
@@ -472,9 +590,11 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                 pointer.click = None;
             }
             Event::Window(window::Event::Unfocused) => {
-                pointer.shift = false;
+                pointer.modifiers = keyboard::Modifiers::empty();
+                pointer.hover = None;
+                pointer.link_press = None;
                 pointer.click = None;
-                *drag = None;
+                pointer.drag = None;
                 pointer.pending_caret = None;
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
@@ -498,7 +618,7 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
 
     fn mouse_interaction(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         viewport: &Rectangle,
@@ -509,7 +629,13 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
             .is_some_and(|point| viewport.contains(point))
             && !self.rows.is_empty()
         {
-            mouse::Interaction::Text
+            if tree.state.downcast_ref::<Pointer>().link().is_some() {
+                mouse::Interaction::Pointer
+            } else if self.links_only {
+                mouse::Interaction::None
+            } else {
+                mouse::Interaction::Text
+            }
         } else {
             mouse::Interaction::None
         }
@@ -575,6 +701,41 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                 }
             }
             renderer.fill_paragraph(paragraph, bounds.position(), self.foreground, clip);
+            if let Some(link) = pointer.link() {
+                for run in paragraph.buffer().layout_runs() {
+                    let Some(row) = self.rows.get(run.line_i) else {
+                        continue;
+                    };
+                    if !(link.start.line..=link.last.line).contains(&row.line) {
+                        continue;
+                    }
+                    let start = if row.line == link.start.line {
+                        row.text_columns.byte_at(link.start.column)
+                    } else {
+                        0
+                    };
+                    let end = if row.line == link.last.line {
+                        row.text_columns.byte_at(link.last.column + 1)
+                    } else {
+                        run.text.len()
+                    };
+                    if let Some((x, width)) =
+                        run.highlight(Cursor::new(run.line_i, start), Cursor::new(run.line_i, end))
+                    {
+                        let y = bounds.y + run.line_top + (cell_height + font_size) / 2.0;
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(bounds.x + x, y),
+                                    Size::new(width, 1.0),
+                                ),
+                                ..Default::default()
+                            },
+                            self.foreground,
+                        );
+                    }
+                }
+            }
             if let Some((row, column, color)) = self.cursor {
                 let owner = (self.session, self.tab, self.revision);
                 let preview = pointer

@@ -3,16 +3,23 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use iced::keyboard::Modifiers;
+use iced::{Task, clipboard};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::{Session, Workspace};
-use crate::files::{self, Listing, ROOT};
+use super::{FileCommand, Session, Workspace, file_menu::FileTarget};
+use crate::Message;
+use crate::files::{
+    self, BrowseResult, LinkOperation, LinkRequest, LinkResolution, Listing, ROOT, RevealReason,
+};
 use crate::ssh::Tab;
+use crate::terminal::SourceLocation;
 
 const MIN_LIST_HEIGHT: f32 = 48.0;
 const MIN_COLUMN_WIDTHS: [f32; 6] = [88.0, 148.0, 74.0, 64.0, 92.0, 72.0];
 const DEFAULT_DIRECTORY_PERMISSIONS: &str = "0755";
+const LARGE_FILE_NOTICE: &str = "File exceeds 2 MiB. Use Download to save a copy.";
+const NON_TEXT_NOTICE: &str = "Not a supported UTF-8 text file. Use Download to save a copy.";
 
 #[derive(Clone, Debug)]
 pub(crate) enum FileAction {
@@ -153,10 +160,10 @@ impl DirectoryDraft {
 #[derive(Default)]
 pub(crate) struct Browser {
     pub listing: Option<(Uuid, Arc<Listing>)>,
-    failure: Option<Failure>,
+    directory: BrowseState,
+    link: BrowseState,
     pub first_row: usize,
     pub selection: Option<FileSelection>,
-    pub pending: Option<Pending>,
     pub notice: Option<String>,
     pub follow_error: Option<String>,
     last_shell_directory: Option<Arc<[u8]>>,
@@ -228,17 +235,30 @@ impl FileSelection {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrowseMode {
+    Manual,
+    Follow,
+    TerminalLink(LinkRequest, Option<SourceLocation>),
+}
+
+#[derive(Default)]
+struct BrowseState {
+    pending: Option<Pending>,
+    failure: Option<Failure>,
+}
+
 pub(crate) struct Failure {
     pub path: Vec<u8>,
     pub message: String,
-    following: bool,
+    mode: BrowseMode,
     dismissed: bool,
 }
 
-pub(crate) struct Pending {
+struct Pending {
     id: Uuid,
-    pub path: Vec<u8>,
-    following: bool,
+    path: Vec<u8>,
+    mode: BrowseMode,
     _cancel: oneshot::Sender<()>,
 }
 
@@ -251,7 +271,20 @@ impl Browser {
 
     pub fn visible_failure(&self) -> Option<&Failure> {
         // Retain dismissed failures to suppress automatic retries of the initial listing.
-        self.failure.as_ref().filter(|failure| !failure.dismissed)
+        self.link.failure.as_ref().or_else(|| {
+            self.directory
+                .failure
+                .as_ref()
+                .filter(|failure| !failure.dismissed && self.link.pending.is_none())
+        })
+    }
+
+    pub fn loading_path(&self) -> Option<&[u8]> {
+        self.link
+            .pending
+            .as_ref()
+            .or(self.directory.pending.as_ref())
+            .map(|request| request.path.as_slice())
     }
 
     fn select(&mut self, entry: usize, count: usize, dragging: bool, modifiers: Modifiers) {
@@ -308,37 +341,17 @@ impl Browser {
         }
     }
 
-    pub(super) fn finish(&mut self, id: Uuid, result: Result<Arc<Listing>, String>) {
-        if !self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.id == id)
-        {
-            return;
-        }
-        let pending = self.pending.take().unwrap();
-        match result {
-            Ok(listing) => {
-                self.listing = Some((id, listing));
-                self.first_row = 0;
-                self.selection = None;
-            }
-            Err(message) => {
-                self.failure = Some(Failure {
-                    path: pending.path,
-                    message,
-                    following: pending.following,
-                    dismissed: false,
-                });
-            }
-        }
+    pub(super) fn cancel_link(&mut self) {
+        self.link = BrowseState::default();
     }
 
-    fn request(&mut self, tab: &Tab, path: Vec<u8>, following: bool) {
-        if let Some(pending) = &mut self.pending
+    fn request(&mut self, tab: &Tab, path: Vec<u8>, mode: BrowseMode) {
+        if let Some(pending) = &mut self.directory.pending
             && pending.path == path
         {
-            pending.following &= following;
+            if mode == BrowseMode::Manual {
+                pending.mode = mode;
+            }
             return;
         }
         if self
@@ -346,46 +359,54 @@ impl Browser {
             .as_ref()
             .is_some_and(|(_, listing)| listing.path == path)
         {
-            self.pending = None;
-            self.failure = None;
+            self.directory = BrowseState::default();
             return;
         }
-        self.start_listing(tab, path, following);
+        self.start_listing(tab, path, mode);
     }
 
     pub(super) fn refresh_directory(&mut self, tab: &Tab, path: &[u8]) {
-        let following = match &self.pending {
-            Some(pending) if pending.path.as_slice() == path => pending.following,
+        let mode = match &self.directory.pending {
+            Some(pending) if pending.path.as_slice() == path => pending.mode,
             None if self
                 .listing
                 .as_ref()
                 .is_some_and(|(_, listing)| listing.path.as_slice() == path) =>
             {
-                false
+                BrowseMode::Manual
             }
             _ => return,
         };
-        self.start_listing(tab, path.to_vec(), following);
+        self.start_listing(tab, path.to_vec(), mode);
     }
 
-    fn start_listing(&mut self, tab: &Tab, path: Vec<u8>, following: bool) {
-        self.pending = None;
-        self.failure = None;
+    fn start_listing(&mut self, tab: &Tab, path: Vec<u8>, mode: BrowseMode) {
+        // A file lookup must never discard an in-flight directory refresh or its retry.
+        let link = match mode {
+            BrowseMode::TerminalLink(request, _) => Some(request),
+            BrowseMode::Manual | BrowseMode::Follow => None,
+        };
+        let state = if link.is_some() {
+            &mut self.link
+        } else {
+            &mut self.directory
+        };
+        *state = BrowseState::default();
         let id = Uuid::new_v4();
-        match tab.list_directory(id, path.clone()) {
+        match tab.browse(id, path.clone(), link) {
             Ok(cancel) => {
-                self.pending = Some(Pending {
+                state.pending = Some(Pending {
                     id,
                     path,
-                    following,
+                    mode,
                     _cancel: cancel,
                 });
             }
             Err(message) => {
-                self.failure = Some(Failure {
+                state.failure = Some(Failure {
                     path,
                     message,
-                    following,
+                    mode,
                     dismissed: false,
                 });
             }
@@ -396,25 +417,27 @@ impl Browser {
         self.last_shell_directory = None;
         self.browsing_manually = false;
         if self
+            .directory
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.following)
+            .is_some_and(|pending| pending.mode == BrowseMode::Follow)
         {
-            self.pending = None;
+            self.directory.pending = None;
         }
         if self
+            .directory
             .failure
             .as_ref()
-            .is_some_and(|failure| failure.following)
+            .is_some_and(|failure| failure.mode == BrowseMode::Follow)
         {
-            self.failure = None;
+            self.directory.failure = None;
         }
     }
 
     pub(super) fn resume_following(&mut self, tab: &Tab, directory: Arc<[u8]>) {
         if self.browsing_manually {
             self.browsing_manually = false;
-            self.request(tab, directory.to_vec(), true);
+            self.request(tab, directory.to_vec(), BrowseMode::Follow);
             self.last_shell_directory = Some(directory);
         }
     }
@@ -431,41 +454,197 @@ impl Browser {
             self.last_shell_directory = Some(directory);
             self.browsing_manually = false;
             if refresh {
-                self.start_listing(tab, path, true);
+                self.start_listing(tab, path, BrowseMode::Follow);
             } else {
-                self.request(tab, path, true);
+                self.request(tab, path, BrowseMode::Follow);
             }
             return;
         }
         if refresh {
             // A pending navigation takes precedence over the rows still on screen.
             let current = self
+                .directory
                 .pending
                 .as_ref()
-                .map(|pending| (&pending.path, pending.following))
+                .map(|pending| (&pending.path, pending.mode))
                 .or_else(|| {
                     self.listing
                         .as_ref()
-                        .map(|(_, listing)| (&listing.path, false))
+                        .map(|(_, listing)| (&listing.path, BrowseMode::Manual))
                 });
-            if let Some((path, following)) = current {
-                self.start_listing(tab, path.clone(), following);
+            if let Some((path, mode)) = current {
+                self.start_listing(tab, path.clone(), mode);
                 return;
             }
         }
-        if self.listing.is_none() && self.pending.is_none() && self.failure.is_none() {
-            self.request(tab, ROOT.to_vec(), false);
+        if self.listing.is_none()
+            && self.directory.pending.is_none()
+            && self.directory.failure.is_none()
+        {
+            self.request(tab, ROOT.to_vec(), BrowseMode::Manual);
         }
     }
 }
 
 impl Session {
     pub fn can_refresh_files(&self) -> bool {
-        self.is_connected() && self.tab.is_some() && self.files.pending.is_none()
+        self.is_connected() && self.tab.is_some() && self.files.directory.pending.is_none()
     }
 }
 
 impl Workspace {
+    pub(super) fn open_terminal_path(
+        &mut self,
+        session: usize,
+        path: Vec<u8>,
+        resolution: LinkResolution,
+        operation: LinkOperation,
+        location: Option<SourceLocation>,
+    ) {
+        let Some(session) = self.sessions.get_mut(&session) else {
+            return;
+        };
+        let Some(tab) = &session.tab else { return };
+        let request = LinkRequest {
+            operation,
+            resolution,
+        };
+        session
+            .files
+            .start_listing(tab, path, BrowseMode::TerminalLink(request, location));
+        if session.files.link.failure.is_some() {
+            self.files_expanded = true;
+        }
+    }
+
+    pub(super) fn finish_browse(
+        &mut self,
+        tab: Uuid,
+        id: Uuid,
+        result: Result<BrowseResult, String>,
+    ) -> Task<Message> {
+        let Some((&session_id, session)) = self
+            .sessions
+            .iter_mut()
+            .find(|(_, session)| session.terminal_id() == Some(tab))
+        else {
+            return Task::none();
+        };
+        let Some(ssh) = &session.tab else {
+            return Task::none();
+        };
+        let profile = session.ssh_profile();
+        let files = &mut session.files;
+        let state = if files
+            .link
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+        {
+            &mut files.link
+        } else {
+            &mut files.directory
+        };
+        let Some(pending) = state.pending.take_if(|pending| pending.id == id) else {
+            return Task::none();
+        };
+        let link = match pending.mode {
+            BrowseMode::TerminalLink(request, location) => Some((request.operation, location)),
+            BrowseMode::Manual | BrowseMode::Follow => None,
+        };
+        if link.is_some() && self.active != Some(session_id) {
+            return Task::none();
+        }
+        let file_target = |path: &[u8]| -> Option<FileTarget> {
+            let parent = files::parent(path)?;
+            let name = path.rsplit(|&byte| byte == b'/').next()?;
+            if name.is_empty() {
+                return None;
+            }
+            Some(FileTarget {
+                tab,
+                parent: parent.to_vec(),
+                items: vec![files::FileItem {
+                    name: name.to_vec(),
+                    kind: files::Kind::File,
+                }],
+            })
+        };
+        match result {
+            Ok(BrowseResult::ResolvedPath(path)) => {
+                if matches!(link, Some((LinkOperation::CopyPath, _))) {
+                    return clipboard::write(String::from_utf8_lossy(&path).into_owned());
+                }
+            }
+            Ok(BrowseResult::Download(path)) => {
+                if self.file_task.is_some() {
+                    session.input_error =
+                        Some("Finish the current file operation before downloading.");
+                } else if matches!(link, Some((LinkOperation::Download, _)))
+                    && self.terminal_available(session_id)
+                    && let Some(target) = file_target(&path)
+                {
+                    return self.start_file_task(target, FileCommand::Download);
+                }
+            }
+            Ok(BrowseResult::File { path, file }) => {
+                let Some((LinkOperation::Open, location)) = link else {
+                    return Task::none();
+                };
+                if self.file_task.is_some() {
+                    session.input_error =
+                        Some("Finish the current file operation before opening a remote file.");
+                } else if self.terminal_available(session_id)
+                    && let Some(target) = file_target(&path)
+                {
+                    self.open_remote_editor(target, Some((file, location)));
+                }
+            }
+            Ok(BrowseResult::Directory { listing, reveal }) => {
+                if link.is_some() {
+                    // Only a confirmed directory or parent listing takes over the panel.
+                    files.directory = BrowseState::default();
+                    self.files_expanded = true;
+                    self.file_path_input = None;
+                    if profile
+                        .is_some_and(|id| self.profiles[id].connection.follow_terminal_directory)
+                    {
+                        files.last_shell_directory = ssh.screen.shell_state().directory;
+                        files.browsing_manually = true;
+                    }
+                }
+                files.selection = None;
+                files.first_row = reveal.map_or(0, |(index, _)| index);
+                if let Some((index, reason)) = reveal {
+                    files.select(index, listing.entries.len(), false, Modifiers::empty());
+                    files.notice = match reason {
+                        RevealReason::Requested => None,
+                        RevealReason::TooLarge => Some(LARGE_FILE_NOTICE.into()),
+                        RevealReason::NonText => Some(NON_TEXT_NOTICE.into()),
+                    };
+                } else if matches!(
+                    files.notice.as_deref(),
+                    Some(LARGE_FILE_NOTICE | NON_TEXT_NOTICE)
+                ) {
+                    files.notice = None;
+                }
+                files.listing = Some((id, listing));
+            }
+            Err(message) => {
+                if link.is_some() {
+                    self.files_expanded = true;
+                }
+                state.failure = Some(Failure {
+                    path: pending.path,
+                    message,
+                    mode: pending.mode,
+                    dismissed: false,
+                });
+            }
+        }
+        Task::none()
+    }
+
     pub fn editable_file_path(&self) -> Option<&[u8]> {
         if !self.files_expanded
             || !self.can_manage_tree()
@@ -662,6 +841,9 @@ impl Workspace {
                 self.files_expanded = !self.files_expanded;
                 self.file_path_input = None;
                 if let Some(session) = self.active.and_then(|id| self.sessions.get_mut(&id)) {
+                    if !self.files_expanded {
+                        session.files.cancel_link();
+                    }
                     session.files.reset_scroll();
                 }
                 self.refresh_active_files();
@@ -704,9 +886,10 @@ impl Workspace {
         let path = match action {
             FileAction::SyncTerminalDirectory => {
                 if let Some(directory) = tab.screen.shell_state().directory {
+                    files.cancel_link();
                     self.file_path_input = None;
                     files.browsing_manually = false;
-                    files.request(tab, directory.to_vec(), false);
+                    files.request(tab, directory.to_vec(), BrowseMode::Manual);
                 }
                 None
             }
@@ -715,9 +898,10 @@ impl Workspace {
                 .and_then(|(_, listing)| files::parent(&listing.path))
                 .map(<[u8]>::to_vec),
             FileAction::Refresh => {
-                if files.pending.is_none() {
+                if files.directory.pending.is_none() {
+                    files.cancel_link();
                     self.file_path_input = None;
-                    files.start_listing(tab, files.current_path().to_vec(), false);
+                    files.start_listing(tab, files.current_path().to_vec(), BrowseMode::Manual);
                 }
                 None
             }
@@ -782,8 +966,9 @@ impl Workspace {
                             kind: entry.kind,
                         }],
                     };
+                    files.cancel_link();
                     files.end_selection();
-                    self.open_remote_editor(target);
+                    self.open_remote_editor(target, None);
                     return;
                 }
                 entry
@@ -798,13 +983,20 @@ impl Workspace {
                 None
             }
             FileAction::Retry => {
-                if let Some(failure) = files.failure.take() {
-                    files.start_listing(tab, failure.path, failure.following);
+                if let Some(failure) = files
+                    .link
+                    .failure
+                    .take()
+                    .or_else(|| files.directory.failure.take())
+                {
+                    files.start_listing(tab, failure.path, failure.mode);
                 }
                 None
             }
             FileAction::DismissListingError => {
-                if let Some(failure) = &mut files.failure {
+                if files.link.failure.take().is_none()
+                    && let Some(failure) = &mut files.directory.failure
+                {
                     failure.dismissed = true;
                 }
                 None
@@ -815,12 +1007,13 @@ impl Workspace {
             | FileAction::ToggleFollow => None,
         };
         if let Some(path) = path {
+            files.cancel_link();
             self.file_path_input = None;
             if self.profiles[profile].connection.follow_terminal_directory {
                 files.last_shell_directory = tab.screen.shell_state().directory;
                 files.browsing_manually = true;
             }
-            files.request(tab, path, false);
+            files.request(tab, path, BrowseMode::Manual);
         }
     }
 }

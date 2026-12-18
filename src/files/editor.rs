@@ -8,8 +8,8 @@ use uuid::Uuid;
 use super::operations::{ATTRS, EXTENDED, LSTAT, OPEN, REMOVE, rename_target};
 use super::upload::OPEN_UPLOAD;
 use super::{
-    ATTR_PERMISSIONS, CLOSE, HANDLE, Kind, Metadata, NO_SUCH_FILE, STATUS, Sftp, invalid, join,
-    parent, path_label, valid_entry_name,
+    ATTR_PERMISSIONS, CLOSE, HANDLE, Kind, Metadata, NO_SUCH_FILE, RevealReason, STATUS, Sftp,
+    invalid, join, parent, path_label, valid_entry_name,
 };
 
 pub(super) const POSIX_RENAME: &[u8] = b"posix-rename@openssh.com";
@@ -115,7 +115,31 @@ pub(crate) async fn edit_remote_file(
 }
 
 fn size_error() -> io::Error {
-    invalid("The editor supports files up to 2 MiB. Use Download for larger files.")
+    io::Error::new(
+        io::ErrorKind::FileTooLarge,
+        "The editor supports files up to 2 MiB. Use Download for larger files.",
+    )
+}
+
+pub(super) enum LinkFile {
+    Text(RemoteFile),
+    Reveal(RevealReason),
+}
+
+fn non_text_extension(path: &[u8]) -> bool {
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
+        return false;
+    };
+    let extension = &name[dot + 1..];
+    [
+        "zip", "jar", "war", "ear", "apk", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar",
+        "pdf", "png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff", "avif", "heic",
+        "svg", "svgz", "class", "exe", "dll", "so", "bin", "doc", "docx", "xls", "xlsx", "ppt",
+        "pptx",
+    ]
+    .iter()
+    .any(|ext| extension.eq_ignore_ascii_case(ext.as_bytes()))
 }
 
 fn conflict() -> io::Error {
@@ -139,9 +163,46 @@ fn check_save_cancelled(cancelled: &mut oneshot::Receiver<()>) -> io::Result<()>
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
+    pub(super) async fn read_link_file(
+        &mut self,
+        path: &[u8],
+        metadata: &Metadata,
+    ) -> io::Result<LinkFile> {
+        if metadata
+            .size
+            .is_some_and(|size| size > MAX_EDIT_BYTES as u64)
+        {
+            return Ok(LinkFile::Reveal(RevealReason::TooLarge));
+        }
+        if non_text_extension(path) {
+            return Ok(LinkFile::Reveal(RevealReason::NonText));
+        }
+        // Keep the verified bytes and version for the editor. Unknown-size files
+        // are still subject to the streaming limit when the server omits SIZE.
+        let file = match self.read_editor_contents(path, metadata).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                return Ok(LinkFile::Reveal(RevealReason::TooLarge));
+            }
+            Err(error) => return Err(error),
+        };
+        if file.bytes.starts_with(b"%PDF-") || validate_editor_text(&file.bytes).is_err() {
+            return Ok(LinkFile::Reveal(RevealReason::NonText));
+        }
+        Ok(LinkFile::Text(file))
+    }
+
     async fn read_for_editor(&mut self, path: &[u8]) -> io::Result<RemoteFile> {
         let metadata = self.metadata(path, false).await?;
-        let version = FileVersion::from_metadata(&metadata)?;
+        self.read_editor_contents(path, &metadata).await
+    }
+
+    async fn read_editor_contents(
+        &mut self,
+        path: &[u8],
+        metadata: &Metadata,
+    ) -> io::Result<RemoteFile> {
+        let version = FileVersion::from_metadata(metadata)?;
         if metadata
             .size
             .is_some_and(|size| size > MAX_EDIT_BYTES as u64)

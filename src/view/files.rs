@@ -362,9 +362,9 @@ fn footer(
             )
         } else if let Some(error) = &browser.follow_error {
             (error.clone(), colors.error)
-        } else if let Some(pending) = &browser.pending {
+        } else if let Some(path) = browser.loading_path() {
             (
-                format!("Loading {}…", files::path_label(&pending.path)),
+                format!("Loading {}…", files::path_label(path)),
                 colors.secondary,
             )
         } else if session.is_connected() && follow && !can_sync {

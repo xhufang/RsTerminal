@@ -162,6 +162,22 @@ pub(super) struct Rows<'a> {
     lines: Range<i64>,
 }
 
+pub(super) struct MappedText {
+    pub text: String,
+    pub clicked: usize,
+    positions: Vec<(usize, SelectionPoint)>,
+}
+
+impl MappedText {
+    pub fn span(&self, range: Range<usize>) -> (SelectionPoint, SelectionPoint) {
+        let start = self
+            .positions
+            .partition_point(|&(end, _)| end <= range.start);
+        let last = self.positions.partition_point(|&(end, _)| end < range.end);
+        (self.positions[start].1, self.positions[last].1)
+    }
+}
+
 impl<'a> Rows<'a> {
     pub fn new(grid: &'a Grid<Cell>, history: Option<&'a History>) -> Self {
         let origin = history.map_or(1, |history| history.origin);
@@ -248,7 +264,7 @@ impl<'a> Rows<'a> {
         const MAX_CELLS: usize = 4096;
         let mut count = 0;
         let mut separator = false;
-        let (mut current, last) = self.word_span(point, |cell| {
+        let (current, last) = self.word_span(point, |cell| {
             if !word_cell(cell) {
                 if cell.flags.contains(Flags::HIDDEN)
                     || !matches!(cell.c, '.' | ':' | '/' | '\\' | '[' | ']')
@@ -267,7 +283,77 @@ impl<'a> Rows<'a> {
             return Some((current, last));
         }
 
-        // Keep a byte-to-cell map only for the clicked token, including soft wraps.
+        let mapped = self.mapped_text(point, current, last, count)?;
+        Some(mapped.span(structured_range(&mapped.text, mapped.clicked)?))
+    }
+
+    pub fn link_text(&self, mut point: SelectionPoint) -> Option<MappedText> {
+        if !self.lines.contains(&point.line) {
+            return None;
+        }
+        let cells = self.cells(point.line);
+        if cells
+            .get(point.column)?
+            .flags
+            .contains(Flags::WIDE_CHAR_SPACER)
+        {
+            point.column = point.column.checked_sub(1)?;
+        }
+        if cells[point.column]
+            .flags
+            .intersects(Flags::HIDDEN | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            return None;
+        }
+        let (first, before) = self.link_edge(point, Self::previous_cell)?;
+        let (last, after) = self.link_edge(point, Self::next_cell)?;
+        self.mapped_text(point, first, last, before + 1 + after)
+    }
+
+    fn link_edge(
+        &self,
+        mut point: SelectionPoint,
+        step: fn(&Self, SelectionPoint) -> Option<SelectionPoint>,
+    ) -> Option<(SelectionPoint, usize)> {
+        // Preserve context on ordinary lines. In a long record stop at a delimiter,
+        // never in the middle of a path or URL just because the scan budget ran out.
+        const RADIUS: usize = 2048;
+        const MAX_TOKEN: usize = 4096;
+        let mut boundary = None;
+        for distance in 0..MAX_TOKEN {
+            let Some(next) = self.adjacent_character(point, step) else {
+                return Some((point, distance));
+            };
+            let cell = &self.cells(next.line)[next.column];
+            if cell.flags.contains(Flags::HIDDEN) {
+                return Some((point, distance));
+            }
+            if (cell.c.is_whitespace()
+                && self
+                    .adjacent_character(next, Self::previous_cell)
+                    .is_none_or(|prev| self.cells(prev.line)[prev.column].c != '\\'))
+                || matches!(cell.c, '<' | '>' | '。' | '；' | '，')
+            {
+                boundary = Some((point, distance));
+            } else if matches!(cell.c, '"' | '\'' | '`') && boundary.is_none() {
+                boundary = Some((next, distance + 1));
+            }
+            if distance >= RADIUS && boundary.is_some() {
+                break;
+            }
+            point = next;
+        }
+        boundary
+    }
+
+    fn mapped_text(
+        &self,
+        point: SelectionPoint,
+        mut current: SelectionPoint,
+        last: SelectionPoint,
+        count: usize,
+    ) -> Option<MappedText> {
+        // Map UTF-8 byte ranges back to cells, including soft wraps and wide glyphs.
         let mut text = String::with_capacity(count);
         let mut positions = Vec::with_capacity(count);
         let mut clicked = 0;
@@ -282,10 +368,11 @@ impl<'a> Rows<'a> {
             }
             current = self.adjacent_character(current, Self::next_cell)?;
         }
-        let range = structured_range(&text, clicked)?;
-        let start = positions.partition_point(|&(end, _)| end <= range.start);
-        let last = positions.partition_point(|&(end, _)| end < range.end);
-        Some((positions[start].1, positions[last].1))
+        Some(MappedText {
+            text,
+            clicked,
+            positions,
+        })
     }
 
     fn adjacent_character(

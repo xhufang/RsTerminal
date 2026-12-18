@@ -15,11 +15,13 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use iced::Task;
 use iced::keyboard::key::Physical;
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
+use crate::Message;
 use crate::ssh::{self, Endpoint};
 use crate::storage::{self, Auth, Config, Connection, Store, credentials};
 use crate::style::Appearance;
@@ -717,6 +719,9 @@ impl Workspace {
 
     fn activate(&mut self, active: Option<usize>) {
         if self.active != active {
+            if let Some(session) = self.active.and_then(|id| self.sessions.get_mut(&id)) {
+                session.files.cancel_link();
+            }
             self.dismiss_terminal_completion();
             self.terminal_send_dialog = None;
             self.terminal_menu = None;
@@ -874,7 +879,7 @@ impl Workspace {
         }
     }
 
-    pub fn ssh_event(&mut self, event: ssh::Event) -> Option<usize> {
+    pub fn ssh_event(&mut self, event: ssh::Event) -> Task<Message> {
         match event {
             ssh::Event::CommandHistoryChanged(source) => {
                 self.refresh_command_history_completion(source);
@@ -949,10 +954,13 @@ impl Workspace {
                 self.refresh_active_files();
             }
             ssh::Event::Redraw(id) => {
-                let (&pane, session) = self
+                let Some((&pane, session)) = self
                     .sessions
                     .iter_mut()
-                    .find(|(_, session)| session.terminal_id() == Some(id))?;
+                    .find(|(_, session)| session.terminal_id() == Some(id))
+                else {
+                    return Task::none();
+                };
                 if let Some(screen) = &session.screen {
                     screen.redraw();
                 }
@@ -962,7 +970,9 @@ impl Workspace {
                 if self.active == Some(pane) {
                     self.refresh_active_files();
                 }
-                return Some(pane);
+                if self.pane_visible(pane) {
+                    return self.refresh_pane_search(pane);
+                }
             }
             ssh::Event::PasteSetupTimedOut(tab, request) => {
                 if let Some(session) = self.live_session(tab) {
@@ -970,9 +980,7 @@ impl Workspace {
                 }
             }
             ssh::Event::Directory(tab, id, result) => {
-                if let Some(session) = self.live_session(tab) {
-                    session.files.finish(id, result);
-                }
+                return self.finish_browse(tab, id, result);
             }
             ssh::Event::DirectoryCreated(tab, id, result) => {
                 self.finish_directory_creation(tab, id, result);
@@ -981,7 +989,7 @@ impl Workspace {
                 self.update_transfer_progress(tab, id, progress);
             }
             ssh::Event::FileOperationFinished(tab, id, result) => {
-                self.finish_file_operation(tab, id, result);
+                return self.finish_file_operation(tab, id, result);
             }
             ssh::Event::RemoteFileEdited(tab, id, result) => {
                 self.finish_remote_edit(tab, id, result);
@@ -1014,7 +1022,7 @@ impl Workspace {
                 self.check_file_connection();
             }
         }
-        None
+        Task::none()
     }
 
     fn live_session(&mut self, id: Uuid) -> Option<&mut Session> {

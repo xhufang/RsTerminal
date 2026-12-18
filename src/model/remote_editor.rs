@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::widget::{operation, text_editor};
-use iced::{Rectangle, Task};
+use iced::{Rectangle, Size, Task};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -14,7 +14,7 @@ use super::{
 };
 use crate::editor_caret::{EditorContent, EditorHighlight, EditorScroll, perform_editor_action};
 use crate::files::{self, MAX_EDIT_BYTES, RemoteFile, RemoteFileOperation, RemoteFileResult};
-use crate::terminal::literal_regex;
+use crate::terminal::{SourceLocation, literal_regex};
 use crate::{
     Message, REMOTE_EDITOR_SEARCH, REMOTE_EDITOR_SEARCH_POSITION, REMOTE_EDITOR_TEXT,
     TERMINAL_FOCUS,
@@ -31,6 +31,8 @@ pub(crate) enum RemoteEditorAction {
     ToggleFullscreen,
     Text(text_editor::Action),
     FocusText,
+    CenterLocation,
+    PositionSearch(Size),
     OpenSearch { use_selection: bool },
     Search(SearchAction),
     Undo,
@@ -75,6 +77,7 @@ pub(crate) struct RemoteEditor {
 pub(crate) struct RemoteEditorSearch {
     pub input: SearchInput,
     pub matches: Vec<EditorHighlight>,
+    pub at_bottom: bool,
     pub failed: bool,
 }
 
@@ -119,6 +122,7 @@ impl RemoteEditorSearch {
         let Some(found) = self.input.current.and_then(|index| self.matches.get(index)) else {
             return;
         };
+        document.location = None;
         document.content.move_to(text_editor::Cursor {
             position: text_editor::Position {
                 line: found.line,
@@ -256,6 +260,16 @@ impl RemoteEditor {
         Task::none()
     }
 
+    fn show_file(&mut self, file: RemoteFile, location: Option<SourceLocation>) {
+        match RemoteDocument::open(file) {
+            Ok(mut document) => {
+                self.error = location.and_then(|location| document.reveal_location(location));
+                self.document = Some(document);
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
     fn read(&mut self, tab: &crate::ssh::Tab) {
         let id = Uuid::new_v4();
         match tab.edit_remote_file(id, self.path.clone(), RemoteFileOperation::Read) {
@@ -315,6 +329,7 @@ struct EditGroup {
 pub(crate) struct RemoteDocument {
     pub content: EditorContent,
     pub scroll: EditorScroll,
+    pub location: Option<SourceLocation>,
     original: RemoteFile,
     initial_text: String,
     size_bound: usize,
@@ -349,6 +364,7 @@ impl RemoteDocument {
         Ok(Self {
             content,
             scroll: EditorScroll::default(),
+            location: None,
             original,
             size_bound: text.len(),
             initial_text: text,
@@ -365,12 +381,52 @@ impl RemoteDocument {
         if self.bom { "UTF-8 BOM" } else { "UTF-8" }
     }
 
+    fn reveal_location(&mut self, requested: SourceLocation) -> Option<String> {
+        let line_count = self.content.line_count();
+        let line = requested
+            .line
+            .saturating_sub(1)
+            .min(line_count.saturating_sub(1));
+        let text = self.content.line(line)?;
+        // Iced stores byte offsets. A terminal location counts characters from one.
+        let mut column = 1;
+        let mut byte = 0;
+        for ch in text.text.chars().take(requested.column.saturating_sub(1)) {
+            byte += ch.len_utf8();
+            column += 1;
+        }
+        self.content.move_to(text_editor::Cursor {
+            position: text_editor::Position { line, column: byte },
+            selection: None,
+        });
+        self.location = Some(SourceLocation {
+            line: line + 1,
+            column,
+        });
+        if requested.line > line_count {
+            Some(format!(
+                "Line {} is outside this file. Showing the last line ({line_count}).",
+                requested.line
+            ))
+        } else if requested.column > column {
+            Some(format!(
+                "Column {} is beyond the end of line {}. Showing column {column}.",
+                requested.column, requested.line
+            ))
+        } else {
+            None
+        }
+    }
+
     fn has_changes(&self) -> bool {
         self.dirty && self.content.text() != self.initial_text
     }
 
     fn apply(&mut self, action: text_editor::Action) -> Result<(), &'static str> {
         use text_editor::{Action, Edit};
+        if !matches!(action, Action::Scroll { .. }) {
+            self.location = None;
+        }
         let Action::Edit(edit) = action else {
             self.group = None;
             perform_editor_action(&mut self.content, action);
@@ -496,7 +552,11 @@ impl Workspace {
         operation::focus(target)
     }
 
-    pub(super) fn open_remote_editor(&mut self, target: FileTarget) {
+    pub(super) fn open_remote_editor(
+        &mut self,
+        target: FileTarget,
+        loaded: Option<(RemoteFile, Option<SourceLocation>)>,
+    ) {
         if self.file_task.is_some()
             || self.remote_editor.is_some()
             || !self.can_manage_tree()
@@ -535,7 +595,11 @@ impl Workspace {
             pending: None,
             save_attempt: None,
         };
-        editor.read(tab);
+        if let Some((file, location)) = loaded {
+            editor.show_file(file, location);
+        } else {
+            editor.read(tab);
+        }
         self.remote_editor = Some(editor);
         self.terminal_focused = false;
     }
@@ -600,6 +664,19 @@ impl Workspace {
                 }
             }
             RemoteEditorAction::FocusText => return operation::focus(REMOTE_EDITOR_TEXT),
+            RemoteEditorAction::CenterLocation => {
+                if let Some(document) = &mut editor.document
+                    && document.location.is_some()
+                    && let Some(action) = document.scroll.center_cursor()
+                {
+                    document.content.perform(action);
+                }
+            }
+            RemoteEditorAction::PositionSearch(size) => {
+                if let (Some(search), Some(document)) = (&mut editor.search, &editor.document) {
+                    search.at_bottom = document.scroll.search_at_bottom(size);
+                }
+            }
             RemoteEditorAction::OpenSearch { use_selection } => {
                 return editor.open_search(use_selection);
             }
@@ -777,10 +854,7 @@ impl Workspace {
             Ok(RemoteFileResult::Opened(file)) if editor.has_unconfirmed_save() => {
                 self.finish_save_verification(tab, file);
             }
-            Ok(RemoteFileResult::Opened(file)) => match RemoteDocument::open(file) {
-                Ok(document) => editor.document = Some(document),
-                Err(error) => editor.error = Some(error),
-            },
+            Ok(RemoteFileResult::Opened(file)) => editor.show_file(file, None),
             Err(error) if editor.has_unconfirmed_save() => {
                 editor.error = Some(format!("Could not confirm the previous save. {error}"));
             }

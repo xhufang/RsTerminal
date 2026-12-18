@@ -5,7 +5,7 @@ use crate::Message;
 use crate::icons::Icon;
 use crate::model::{SearchAction, SearchChange, SearchInput, SearchNavigation};
 use crate::style::{
-    Colors, TERMINAL_FONT_SIZE, UI_FONT, connection_input, interface_text, quiet, selected, surface,
+    Colors, TERMINAL_FONT_SIZE, UI_FONT, connection_input, interface_text, quiet, selected,
 };
 use crate::terminal::CELL_WIDTH;
 
@@ -21,17 +21,23 @@ pub(super) struct SearchBar<'a> {
 }
 
 impl<'a> SearchBar<'a> {
-    pub(super) fn view(
+    pub(super) fn floating(
         self,
+        available_width: f32,
         colors: &'static Colors,
         message: impl Fn(SearchAction) -> Message + Copy + 'a,
     ) -> Element<'a, Message> {
-        self.sized_view(false, colors, message)
-            .style(move |_| surface(colors.title_bar))
+        let width = available_width.clamp(0.0, 540.0);
+        let compact = width < 430.0;
+        container(self.sized_view(compact, colors, message))
+            .width(width)
+            .center_y(if compact { 68.0 } else { 40.0 })
+            .clip(true)
+            .style(move |_| super::floating_panel(colors.title_bar, colors.rule, 8.0))
             .into()
     }
 
-    pub(super) fn sized_view(
+    fn sized_view(
         self,
         compact: bool,
         colors: &'static Colors,
