@@ -31,6 +31,7 @@ pub(crate) enum Input<'a> {
     },
     AcceptSuggestion(&'a Suggestion),
     InsertHistory(&'a str),
+    RestoreDirectory(&'a str),
     SubmitContinuation {
         origin: &'a ContinuationOrigin,
         text: &'a str,
@@ -248,6 +249,44 @@ impl Terminal {
                 };
                 (bytes, None)
             }
+            Input::RestoreDirectory(path) => {
+                // A false result waits for more output. All other outcomes
+                // consume this attempt, including a prompt already at the target.
+                if !terminal.restore_pending {
+                    return Ok(true);
+                }
+                if terminal.prompt_revision == 0
+                    || terminal.parser.sync_timeout().sync_timeout().is_some()
+                {
+                    return Ok(false);
+                }
+                terminal.restore_pending = false;
+                if terminal.prompt_revision != 1
+                    || !terminal
+                        .history
+                        .shell_prompt_for_restore(terminal.directory.is_some())
+                    || !terminal.at_prompt()
+                    || terminal
+                        .live_command_input()
+                        .is_none_or(|input| !input.is_empty())
+                    || self.paste_waiting.load(Ordering::Acquire)
+                    || terminal.undo.pending()
+                    || terminal.paste_setup.is_some()
+                    || terminal
+                        .directory
+                        .as_ref()
+                        .is_some_and(|dir| dir.path.as_ref() == path.as_bytes())
+                {
+                    return Ok(true);
+                }
+                let Some(command) = super::Directory::restore_command(path) else {
+                    return Ok(true);
+                };
+                let mut bytes = paste_bytes(&command, mode);
+                bytes.push(b'\r');
+                submit_key = true;
+                (bytes, None)
+            }
             Input::InsertHistory(text) => {
                 // Validate the destination under the same lock as the write. A dialog can
                 // stay open while the shell starts a program or enters a password prompt.
@@ -391,6 +430,8 @@ impl Terminal {
             Some(recommendation::Submission::AwaitPrompt)
         );
         send(bytes, directory)?;
+        // Never append an automatic command to input that has not echoed yet.
+        terminal.restore_pending = false;
         let output_revision = terminal.output_revision;
         if let Some(history) = &mut terminal.recommendations {
             history.last_input_at = Some(output_revision);

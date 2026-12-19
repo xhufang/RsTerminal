@@ -60,7 +60,7 @@ fn panel<'a>(
             } else {
                 "Save"
             },
-            (connected && file.can_save())
+            (available && connected && file.can_save())
                 .then_some(Message::RemoteEditor(RemoteEditorAction::Save))
         ),
         action(
@@ -234,7 +234,9 @@ fn panel<'a>(
             .style(move |_| surface(colors.terminal))
             .into()
     };
-    let (status, status_color) = if file.saving() && file.has_unconfirmed_save() {
+    let (status, status_color) = if file.checking_version() {
+        ("Checking remote file…", colors.secondary)
+    } else if file.saving() && file.has_unconfirmed_save() {
         ("Checking previous save…", colors.secondary)
     } else if file.saving() {
         ("Saving to remote…", colors.secondary)
@@ -304,7 +306,7 @@ fn panel<'a>(
 
 pub(super) fn confirmation(
     kind: EditorConfirmation,
-    connected: bool,
+    can_save: bool,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
     let (title, detail, accept) = match kind {
@@ -334,7 +336,10 @@ pub(super) fn confirmation(
         button(interface_text(accept))
             .padding([7, 10])
             .style(if closing_editor { quiet } else { accent })
-            .on_press(Message::RemoteEditor(RemoteEditorAction::Confirm)),
+            .on_press_maybe(
+                (!matches!(kind, EditorConfirmation::Save { .. }) || can_save)
+                    .then_some(Message::RemoteEditor(RemoteEditorAction::Confirm)),
+            ),
     ]
     .spacing(8);
     if closing_editor {
@@ -343,7 +348,7 @@ pub(super) fn confirmation(
                 .padding([7, 10])
                 .style(accent)
                 .on_press_maybe(
-                    connected.then_some(Message::RemoteEditor(RemoteEditorAction::SaveOnClose)),
+                    can_save.then_some(Message::RemoteEditor(RemoteEditorAction::SaveOnClose)),
                 ),
         );
     }

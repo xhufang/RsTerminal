@@ -162,6 +162,18 @@ impl TerminalCompletion {
 }
 
 impl Workspace {
+    pub fn retry_session(&mut self, id: usize) -> Task<Message> {
+        if !self.pane_visible(id) || !self.sessions.get(&id).is_some_and(Session::can_retry) {
+            return Task::none();
+        }
+        self.focus_pane(id);
+        if !self.terminal_available(id) {
+            return Task::none();
+        }
+        self.start_session(id);
+        self.focus_terminal()
+    }
+
     pub fn set_keyboard_modifiers(&mut self, modifiers: Modifiers) {
         self.keyboard_modifiers = modifiers;
         if !modifiers.control() {

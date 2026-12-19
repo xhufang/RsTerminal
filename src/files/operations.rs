@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::oneshot;
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use super::conflict::Conflicts;
 use super::{Kind, Metadata, Sftp, TransferRequest, invalid, join, valid_entry_name};
@@ -20,7 +20,7 @@ pub(super) const RENAME: u8 = 18;
 pub(super) const ATTRS: u8 = 105;
 pub(super) const EXTENDED: u8 = 200;
 pub(super) const EXTENDED_REPLY: u8 = 201;
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
 pub(crate) struct FileItem {
@@ -141,12 +141,12 @@ pub(crate) async fn perform(
         connect.await?
     };
     let progress = Mutex::new(TransferProgress::default());
-    let mut conflicts = Conflicts::new(&notify);
     match operation {
         FileOperation::Download(destination) => {
+            let mut conflicts = Conflicts::new(&notify, items.len());
             let cancelled =
                 cancelled.ok_or_else(|| invalid("Missing download cancellation receiver"))?;
-            return report_transfer(
+            let result = report_transfer(
                 sftp.download_items(
                     parent,
                     items,
@@ -159,13 +159,18 @@ pub(crate) async fn perform(
                 report,
             )
             .await;
+            if result.is_err() {
+                conflicts.report_failure();
+            }
+            return result;
         }
         FileOperation::Upload(sources) => {
+            let mut conflicts = Conflicts::new(&notify, sources.len());
             let selected_folder = items.first().map(|item| join(parent, &item.name));
             let target = selected_folder.as_deref().unwrap_or(parent);
             let cancelled =
                 cancelled.ok_or_else(|| invalid("Missing upload cancellation receiver"))?;
-            return report_transfer(
+            let result = report_transfer(
                 sftp.upload(
                     target,
                     items.is_empty(),
@@ -178,6 +183,10 @@ pub(crate) async fn perform(
                 report,
             )
             .await;
+            if result.is_err() {
+                conflicts.report_failure();
+            }
+            return result;
         }
         _ => {}
     }
@@ -216,8 +225,8 @@ async fn report_transfer(
     mut report: impl FnMut(TransferProgress),
 ) -> io::Result<FileNotice> {
     tokio::pin!(transfer);
-    let mut ticks = interval(PROGRESS_INTERVAL);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut ticks = interval_at(Instant::now() + PROGRESS_INTERVAL, PROGRESS_INTERVAL);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_report = TransferProgress::default();
     loop {
         tokio::select! {
@@ -226,7 +235,9 @@ async fn report_transfer(
                 if result.is_ok() {
                     final_progress.total = TransferTotal::Known(final_progress.bytes);
                 }
-                report(final_progress);
+                if final_progress != last_report {
+                    report(final_progress);
+                }
                 return result;
             }
             _ = ticks.tick() => {

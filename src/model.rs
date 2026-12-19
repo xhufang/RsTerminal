@@ -131,6 +131,8 @@ pub(crate) struct Session {
     #[cfg(windows)]
     local_tab: Option<crate::local::Tab>,
     pub status: SessionStatus,
+    separate_output: bool,
+    previous_directory: Option<String>,
     pub input_error: Option<&'static str>,
     pub continuation: Option<TerminalContinuation>,
     paste_lines: VecDeque<String>,
@@ -152,6 +154,8 @@ impl Session {
             #[cfg(windows)]
             local_tab: None,
             status: SessionStatus::Offline("Disconnected".into()),
+            separate_output: false,
+            previous_directory: None,
             input_error: None,
             continuation: None,
             paste_lines: VecDeque::new(),
@@ -164,6 +168,60 @@ impl Session {
 
     pub fn is_connected(&self) -> bool {
         matches!(self.status, SessionStatus::Connected)
+    }
+
+    pub fn can_retry(&self) -> bool {
+        self.terminal_id().is_none()
+            && matches!(
+                self.status,
+                SessionStatus::Offline(_) | SessionStatus::Failed(_)
+            )
+    }
+
+    pub fn can_reconnect(&self) -> bool {
+        self.ssh_profile().is_some() && self.can_retry()
+    }
+
+    fn restore_directory(&mut self) {
+        let (Some(path), Some(tab)) = (&self.previous_directory, &self.tab) else {
+            return;
+        };
+        if !self.is_connected() {
+            return;
+        }
+        // The SSH shell acknowledgement and the login prompt can arrive in
+        // either order. Do not treat this as a manual SFTP navigation.
+        match tab.send(Input::RestoreDirectory(path), |_| {}) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(error) => self.input_error = Some(error),
+        }
+        self.previous_directory = None;
+    }
+
+    fn disconnect(&mut self, status: SessionStatus) {
+        self.mark_activity();
+        if self.is_connected() && self.tab.is_some() {
+            self.separate_output = true;
+            if let Some(path) = self.screen.as_ref().and_then(|s| s.shell_state().directory) {
+                self.previous_directory = std::str::from_utf8(&path)
+                    .ok()
+                    .filter(|path| !path.chars().any(char::is_control))
+                    .map(str::to_owned);
+            }
+        }
+        self.tab = None;
+        #[cfg(windows)]
+        {
+            self.local_tab = None;
+            self.local_multiline.clear();
+        }
+        self.clear_terminal_continuation();
+        self.cancel_terminal_paste();
+        self.clear_terminal_undo();
+        self.input_error = None;
+        self.files.disconnect();
+        self.status = status;
     }
 
     fn mark_activity(&self) {
@@ -473,7 +531,7 @@ pub(crate) struct Workspace {
     pub terminal_completion: Option<TerminalCompletion>,
     pub command_history_dialog: Option<CommandHistoryDialog>,
     pub command_history_cleanup_error: Option<String>,
-    pub(super) completion_enter: Option<Physical>,
+    pub(super) consumed_enter: Option<Physical>,
     pub terminal_menu: Option<TerminalMenu>,
     pub terminal_send_dialog: Option<TerminalSendDialog>,
     pressed_terminal_keys: HashMap<Physical, PressedTerminalKey>,
@@ -569,7 +627,7 @@ impl Workspace {
             terminal_completion: None,
             command_history_dialog: None,
             command_history_cleanup_error: None,
-            completion_enter: None,
+            consumed_enter: None,
             terminal_menu: None,
             terminal_send_dialog: None,
             pressed_terminal_keys: HashMap::new(),
@@ -757,11 +815,10 @@ impl Workspace {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
-        if session.terminal_id().is_some() {
+        if !session.can_retry() {
             return;
         }
         session.cancel_terminal_paste();
-        session.files = Browser::default();
         let profile = match session.target {
             SessionTarget::Ssh(profile) => &self.profiles[profile],
             #[cfg(windows)]
@@ -810,19 +867,21 @@ impl Workspace {
                 .command_history
                 .get_or_insert_with(|| CommandHistoryStore::for_program(&root, self.events.clone()))
                 .open(HistorySource::Ssh(connection.id), connection.address());
-            runtime(&mut self.ssh)?.open(
-                endpoint,
-                root,
-                self.events.clone(),
+            let runtime = runtime(&mut self.ssh)?;
+            session.search = None;
+            let screen = Arc::new(Terminal::new_ssh(
                 session.size,
                 commands,
-            )
+                session.screen.as_deref(),
+                std::mem::take(&mut session.separate_output),
+                session.previous_directory.is_some(),
+            ));
+            screen.set_pane_state(visible, active);
+            session.screen = Some(screen.clone());
+            runtime.open(endpoint, root, self.events.clone(), session.size, screen)
         };
         match start() {
             Ok(tab) => {
-                tab.screen.set_pane_state(visible, active);
-                session.screen = Some(tab.screen.clone());
-                session.search = None;
                 session.tab = Some(tab);
                 session.status = SessionStatus::Connecting;
                 session.input_error = None;
@@ -831,7 +890,7 @@ impl Workspace {
         }
     }
 
-    fn reconcile_session_closures(&mut self) {
+    fn reconcile_session_closures(&mut self, closed_transport: Option<Uuid>) {
         self.pressed_terminal_keys.retain(|_, pressed| {
             self.sessions
                 .get(&pressed.session)
@@ -854,7 +913,7 @@ impl Workspace {
             self.close_tab_menu();
         }
         self.check_directory_connection();
-        self.check_file_connection(None);
+        self.check_file_connection(closed_transport);
     }
 
     pub fn sidebar_width(&self) -> f32 {
@@ -928,31 +987,30 @@ impl Workspace {
                 }
             }
             ssh::Event::TransportClosed(id, result) => {
-                self.trust.retain(|prompt| prompt.id != id);
                 for session in self.sessions.values_mut() {
                     if let Some(tab) = &session.tab
                         && tab.transport_id() == id
                     {
-                        session.mark_activity();
-                        self.pressed_terminal_keys
-                            .retain(|_, pressed| pressed.tab != tab.id);
-                        session.tab = None;
-                        session.clear_terminal_continuation();
-                        session.cancel_terminal_paste();
-                        session.clear_terminal_undo();
-                        session.files = Browser::default();
-                        session.status = result.clone().map_or_else(SessionStatus::Failed, |_| {
-                            SessionStatus::Offline("SSH connection closed".into())
-                        });
+                        session.disconnect(
+                            result.clone().map_or_else(SessionStatus::Failed, |_| {
+                                SessionStatus::Offline("SSH connection closed".into())
+                            }),
+                        );
                     }
                 }
-                self.check_directory_connection();
-                self.check_file_connection(Some(id));
+                // A shell may have closed first. Transfers still need the final
+                // transport notification to release undispatched requests.
+                self.reconcile_session_closures(Some(id));
             }
             ssh::Event::Ready(id) => {
-                if let Some(session) = self.live_session(id) {
-                    session.status = SessionStatus::Connected;
+                let Some(session) = self.live_session(id) else {
+                    return Task::none();
+                };
+                if !matches!(session.status, SessionStatus::Connecting) {
+                    return Task::none();
                 }
+                session.status = SessionStatus::Connected;
+                session.restore_directory();
                 self.remote_editor_session_ready(id);
                 self.refresh_active_files();
             }
@@ -967,6 +1025,7 @@ impl Workspace {
                 if let Some(screen) = &session.screen {
                     screen.redraw();
                 }
+                session.restore_directory();
                 session.advance_command_history();
                 session.advance_terminal_paste();
                 session.advance_paste_setup(None);
@@ -992,8 +1051,10 @@ impl Workspace {
                     result.map(|()| crate::files::FileNotice::Created),
                 );
             }
-            ssh::Event::TransferProgress(tab, id, progress) => {
-                self.transfers.progress(tab, id, progress);
+            ssh::Event::TransferProgress(tab, id, pending) => {
+                if let Some(progress) = pending.lock().unwrap().take() {
+                    self.transfers.progress(tab, id, progress);
+                }
             }
             ssh::Event::TransferRequest(tab, id, request) => {
                 self.transfers.request(tab, id, request, &self.sessions);
@@ -1013,31 +1074,18 @@ impl Workspace {
                 self.finish_remote_edit(tab, id, result);
             }
             ssh::Event::Closed(id, result) => {
-                self.pressed_terminal_keys
-                    .retain(|_, pressed| pressed.tab != id);
-                if let Some(session) = self.live_session(id) {
-                    session.mark_activity();
-                    session.tab = None;
-                    session.clear_terminal_continuation();
-                    session.cancel_terminal_paste();
-                    session.clear_terminal_undo();
-                    #[cfg(windows)]
-                    {
-                        session.local_tab = None;
-                        session.local_multiline.clear();
-                    }
-                    session.files = Browser::default();
-                    let reason = if session.ssh_profile().is_some() {
-                        "Remote shell closed"
-                    } else {
-                        "Local shell closed"
-                    };
-                    session.status = result.map_or_else(SessionStatus::Failed, |_| {
-                        SessionStatus::Offline(reason.into())
-                    });
-                }
-                self.check_directory_connection();
-                self.check_file_connection(None);
+                let Some(session) = self.live_session(id) else {
+                    return Task::none();
+                };
+                let reason = if session.ssh_profile().is_some() {
+                    "Remote shell closed"
+                } else {
+                    "Local shell closed"
+                };
+                session.disconnect(result.map_or_else(SessionStatus::Failed, |_| {
+                    SessionStatus::Offline(reason.into())
+                }));
+                self.reconcile_session_closures(None);
             }
         }
         Task::none()
@@ -1214,6 +1262,11 @@ impl Workspace {
                 .is_some_and(|id| self.profiles[id].connection.follow_terminal_directory),
         };
         let restart = !same_endpoint || !draft.password.0.is_empty();
+        let same_account = original.is_some_and(|old| {
+            old.host.eq_ignore_ascii_case(&connection.host)
+                && old.port == connection.port
+                && old.user == connection.user
+        });
         if let Err(error) = self.persist(Some((target, &connection))) {
             if add_group {
                 self.groups.pop();
@@ -1246,13 +1299,17 @@ impl Workspace {
             let mut restarting = Vec::new();
             for (&tab_id, session) in &mut self.sessions {
                 if session.target == SessionTarget::Ssh(id) {
-                    let mut replacement = Session::new(SessionTarget::Ssh(id));
-                    replacement.size = session.size;
-                    *session = replacement;
+                    if same_account {
+                        session.disconnect(SessionStatus::Offline("Connection edited".into()));
+                    } else {
+                        let mut replacement = Session::new(SessionTarget::Ssh(id));
+                        replacement.size = session.size;
+                        *session = replacement;
+                    }
                     restarting.push(tab_id);
                 }
             }
-            self.reconcile_session_closures();
+            self.reconcile_session_closures(None);
             for tab_id in restarting {
                 self.start_session(tab_id);
             }

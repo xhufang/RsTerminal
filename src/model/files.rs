@@ -166,6 +166,7 @@ pub(crate) struct Browser {
     last_shell_directory: Option<Arc<[u8]>>,
     last_completed_mkdirs: u64,
     browsing_manually: bool,
+    restore_path: Option<Vec<u8>>,
 }
 
 pub(crate) struct FileSelection {
@@ -235,6 +236,7 @@ impl FileSelection {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BrowseMode {
     Manual,
+    Restore,
     Follow,
     TerminalLink(LinkRequest, Option<SourceLocation>),
 }
@@ -260,6 +262,20 @@ struct Pending {
 }
 
 impl Browser {
+    pub(super) fn disconnect(&mut self) {
+        // Keep only a path verified by a previous listing. Never reuse entries,
+        // selections or outstanding requests from the old SSH channel.
+        let restore_path = self
+            .listing
+            .take()
+            .map(|(_, listing)| listing.path.clone())
+            .or_else(|| self.restore_path.take());
+        *self = Self {
+            restore_path,
+            ..Self::default()
+        };
+    }
+
     pub fn changing(&self) -> bool {
         !self.changes.is_empty()
     }
@@ -385,7 +401,7 @@ impl Browser {
         // A file lookup must never discard an in-flight directory refresh or its retry.
         let link = match mode {
             BrowseMode::TerminalLink(request, _) => Some(request),
-            BrowseMode::Manual | BrowseMode::Follow => None,
+            BrowseMode::Manual | BrowseMode::Restore | BrowseMode::Follow => None,
         };
         let state = if link.is_some() {
             &mut self.link
@@ -394,7 +410,7 @@ impl Browser {
         };
         *state = BrowseState::default();
         let id = Uuid::new_v4();
-        match tab.browse(id, path.clone(), link) {
+        match tab.browse(id, path.clone(), link, mode == BrowseMode::Restore) {
             Ok(cancel) => {
                 state.pending = Some(Pending {
                     id,
@@ -440,6 +456,10 @@ impl Browser {
             self.browsing_manually = false;
             self.request(tab, directory.to_vec(), BrowseMode::Follow);
             self.last_shell_directory = Some(directory);
+        } else if self.restore_path.is_some() {
+            // While the panel is hidden, keep the directory before the first
+            // user command. The automatic reconnect command skips this callback.
+            self.last_shell_directory.get_or_insert(directory);
         }
     }
 
@@ -447,6 +467,14 @@ impl Browser {
         let shell = tab.screen.shell_state();
         let refresh = self.last_completed_mkdirs != shell.completed_mkdirs;
         self.last_completed_mkdirs = shell.completed_mkdirs;
+        let restore = self.restore_path.as_ref().filter(|_| {
+            self.directory.pending.is_none() && self.directory.failure.is_none()
+        });
+        // A login prompt can arrive before or after the restored listing.
+        // Only use it as a baseline if no user command already supplied one.
+        if (restore.is_some() || self.browsing_manually) && self.last_shell_directory.is_none() {
+            self.last_shell_directory = shell.directory.clone();
+        }
         if follow
             && let Some(directory) = shell.directory
             && self.last_shell_directory.as_ref() != Some(&directory)
@@ -459,6 +487,11 @@ impl Browser {
             } else {
                 self.request(tab, path, BrowseMode::Follow);
             }
+            return;
+        }
+        if let Some(path) = restore {
+            self.browsing_manually = follow;
+            self.request(tab, path.clone(), BrowseMode::Restore);
             return;
         }
         if refresh {
@@ -551,7 +584,7 @@ impl Workspace {
         };
         let link = match pending.mode {
             BrowseMode::TerminalLink(request, location) => Some((request.operation, location)),
-            BrowseMode::Manual | BrowseMode::Follow => None,
+            BrowseMode::Manual | BrowseMode::Restore | BrowseMode::Follow => None,
         };
         if link.is_some() && self.active != Some(session_id) {
             return Task::none();
@@ -596,6 +629,7 @@ impl Workspace {
                 }
             }
             Ok(BrowseResult::Directory { listing, reveal }) => {
+                files.restore_path = None;
                 if link.is_some() {
                     // Only a confirmed directory or parent listing takes over the panel.
                     files.directory = BrowseState::default();

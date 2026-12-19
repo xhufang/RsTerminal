@@ -45,6 +45,7 @@ use search_bar::SearchBar;
 pub(crate) use terminal_completion::reveal_terminal_completion;
 use terminal_scrollbar::VerticalScrollbar;
 use terminal_selection::TerminalSurface;
+pub(crate) use transfers::scroll_transfers_to_top;
 
 const TREE_ICON_SIZE: u32 = 16;
 const SIDEBAR_RAIL_WIDTH: f32 = 40.0;
@@ -183,11 +184,15 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
         if let Some(confirmation) = file.confirmation
             && state.close_prompt.is_none()
         {
-            layers = layers.push(remote_editor::confirmation(confirmation, connected, colors));
+            layers = layers.push(remote_editor::confirmation(
+                confirmation,
+                connected && file.can_save(),
+                colors,
+            ));
         }
     }
     if state.transfers.open {
-        layers = layers.push(transfers::center(&state.transfers, colors));
+        layers = layers.push(transfers::center(state, colors));
     }
     if let Some(task) = &state.file_form
         && !task.choosing_destination()
@@ -830,7 +835,7 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
                     .on_press(message)
             };
             let label = if session.ssh_profile().is_some() {
-                "Reconnect"
+                "Reconnect (Enter)"
             } else {
                 "Restart"
             };

@@ -21,7 +21,7 @@ use crate::files::{
 };
 use crate::model::Password;
 use crate::storage::{self, Auth, authority};
-use crate::terminal::{CommandHistory, HistorySource, Input, Size, Terminal};
+use crate::terminal::{HistorySource, Input, Size, Terminal};
 
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(12);
 const TRUST_TIMEOUT: Duration = Duration::from_secs(90);
@@ -46,7 +46,7 @@ pub(crate) enum Event {
     PasteSetupTimedOut(Uuid, Uuid),
     Directory(Uuid, Uuid, Result<BrowseResult, String>),
     DirectoryCreated(Uuid, Uuid, Result<(), String>),
-    TransferProgress(Uuid, Uuid, TransferProgress),
+    TransferProgress(Uuid, Uuid, Arc<Mutex<Option<TransferProgress>>>),
     TransferRequest(Uuid, Uuid, files::TransferRequest),
     TransferCanceled(Uuid, Uuid),
     FileOperationFinished(Uuid, Uuid, Result<files::FileNotice, String>),
@@ -141,7 +141,7 @@ impl Runtime {
         root: PathBuf,
         events: Events,
         size: Size,
-        commands: CommandHistory,
+        screen: Arc<Terminal>,
     ) -> Result<Tab, String> {
         self.transports
             .retain(|transport| transport.strong_count() > 0);
@@ -176,7 +176,7 @@ impl Runtime {
             self.transports.push(Arc::downgrade(&transport));
             transport
         });
-        transport.open_tab(size, commands)
+        transport.open_tab(size, screen)
     }
 }
 
@@ -229,6 +229,7 @@ impl Tab {
         id: Uuid,
         path: Vec<u8>,
         link: Option<files::LinkRequest>,
+        restore: bool,
     ) -> Result<oneshot::Sender<()>, String> {
         let (cancel, cancelled) = oneshot::channel();
         self.transport
@@ -238,6 +239,7 @@ impl Tab {
                 id,
                 path,
                 link,
+                restore,
                 cancelled,
             })
             .map_err(|_| "SSH connection closed".to_owned())?;
@@ -335,6 +337,7 @@ struct ListRequest {
     id: Uuid,
     path: Vec<u8>,
     link: Option<files::LinkRequest>,
+    restore: bool,
     cancelled: oneshot::Receiver<()>,
 }
 
@@ -399,9 +402,8 @@ struct Open {
 }
 
 impl Transport {
-    fn open_tab(self: Arc<Self>, size: Size, commands: CommandHistory) -> Result<Tab, String> {
+    fn open_tab(self: Arc<Self>, size: Size, screen: Arc<Terminal>) -> Result<Tab, String> {
         let id = Uuid::new_v4();
-        let screen = Arc::new(Terminal::new(size, Some(commands), None));
         let (input, received) = mpsc::channel(16);
         let (size, resized) = watch::channel(size);
         let (cancel, cancelled) = oneshot::channel();
@@ -600,7 +602,7 @@ async fn browse_on_channel(
             } else {
                 "Listing remote directory"
             },
-            sftp.list(&request.path, request.link, || {
+            sftp.list(&request.path, request.link, request.restore, || {
                 is_cancelled(&mut request.cancelled)
             }),
         )
@@ -669,6 +671,9 @@ async fn receive_directory(
                         Event::DirectoryCreated(tab, id, Ok(()))
                     }
                     DirectoryOperation::Items { items, operation } => {
+                        // Only one notification per transfer can be waiting for
+                        // the UI. Replace its payload even for the final sample.
+                        let pending = Arc::new(Mutex::new(None));
                         let result = files::perform(
                             reader,
                             writer,
@@ -677,8 +682,13 @@ async fn receive_directory(
                             operation,
                             transfer_cancelled,
                             |progress| {
-                                let _ = events
-                                    .unbounded_send(Event::TransferProgress(tab, id, progress));
+                                if pending.lock().unwrap().replace(progress).is_none() {
+                                    let _ = events.unbounded_send(Event::TransferProgress(
+                                        tab,
+                                        id,
+                                        pending.clone(),
+                                    ));
+                                }
                             },
                             |request| {
                                 let _ =

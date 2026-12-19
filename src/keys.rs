@@ -47,11 +47,11 @@ fn focus_connection_field(previous: bool, key_path: bool) -> Task<Message> {
 
 impl Workspace {
     pub(super) fn key_pressed(&mut self, input: &KeyInput) -> Task<Message> {
-        if self.completion_enter == Some(input.physical_key) {
+        if self.consumed_enter == Some(input.physical_key) {
             if input.event == KeyEvent::Repeat {
                 return Task::none();
             }
-            self.completion_enter = None;
+            self.consumed_enter = None;
         }
         let key = input.key.as_ref();
         let modifiers = input.modifiers;
@@ -275,6 +275,20 @@ impl Workspace {
                 Task::none()
             };
         };
+        if input.is_unmodified_enter()
+            && self.file_path_input.is_none()
+            && self
+                .sessions
+                .get(&id)
+                .is_some_and(|session| session.can_reconnect())
+        {
+            if input.event == KeyEvent::Press {
+                // Consume repeats as well, even if the new shell is already ready.
+                self.consumed_enter = Some(input.physical_key);
+                return self.retry_session(id);
+            }
+            return Task::none();
+        }
         if modifiers.is_empty()
             && let Some(completion) = self
                 .terminal_completion
@@ -314,7 +328,7 @@ impl Workspace {
                         if input.event == KeyEvent::Press {
                             let (session, tab) = (completion.session, completion.tab);
                             let suggestion = completion.suggestions[index].clone();
-                            self.completion_enter = Some(input.physical_key);
+                            self.consumed_enter = Some(input.physical_key);
                             self.accept_terminal_suggestion(session, tab, &suggestion);
                         }
                         return Task::none();

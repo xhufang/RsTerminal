@@ -214,6 +214,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         &mut self,
         path: &[u8],
         link: Option<LinkRequest>,
+        restore: bool,
         mut cancelled: impl FnMut() -> bool,
     ) -> io::Result<Option<BrowseResult>> {
         if cancelled() {
@@ -318,9 +319,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 path = directory.to_vec();
             }
         }
-        let mut entries = self
+        let listing = self
             .read_directory_until(&path, MAX_LISTING_READS, &mut cancelled)
-            .await?;
+            .await;
+        let mut entries = match listing {
+            Err(error)
+                if restore
+                    && link.is_none()
+                    && error.kind() == ErrorKind::NotFound
+                    && self.is_synchronized()
+                    && !cancelled() =>
+            {
+                // A vanished directory should not strand the file panel after
+                // reconnect. Ordinary navigation still reports missing paths.
+                path = self.home_directory().await?.to_vec();
+                self.read_directory_until(&path, MAX_LISTING_READS, &mut cancelled)
+                    .await?
+            }
+            result => result?,
+        };
         if cancelled() {
             return Ok(None);
         }
@@ -691,15 +708,15 @@ impl Response {
             };
             return Err(io::Error::new(ErrorKind::PermissionDenied, reason));
         }
-        let reason = match code {
-            2 => "No such file or directory",
-            8 => "Operation not supported",
-            _ => "SFTP operation failed",
+        let (kind, reason) = match code {
+            NO_SUCH_FILE => (ErrorKind::NotFound, "No such file or directory"),
+            8 => (ErrorKind::Other, "Operation not supported"),
+            _ => (ErrorKind::Other, "SFTP operation failed"),
         };
         if message.is_empty() || message == b"Failure" {
-            return Err(io::Error::other(reason));
+            return Err(io::Error::new(kind, reason));
         }
-        Err(io::Error::other(path_label(message)))
+        Err(io::Error::new(kind, path_label(message)))
     }
 }
 

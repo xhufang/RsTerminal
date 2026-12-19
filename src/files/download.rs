@@ -11,7 +11,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, spawn_blocking};
 
-use super::conflict::{ConflictChoice, Conflicts, DestinationChange, FileInfo, TransferPath};
+use super::conflict::{
+    ConflictChoice, Conflicts, DestinationChange, FileInfo, TransferItems, TransferPath,
+};
 use super::operations::{ATTRS, LSTAT, OPEN, STAT};
 #[cfg(not(unix))]
 use super::path_label;
@@ -53,6 +55,7 @@ impl DownloadControl {
 }
 
 struct DownloadEntry {
+    root: usize,
     remote: Vec<u8>,
     local: PathBuf,
     kind: Kind,
@@ -77,6 +80,7 @@ struct DownloadPlan {
 
 #[derive(Default)]
 struct DownloadQueue {
+    items: TransferItems,
     directories: Vec<DownloadEntry>,
     files: VecDeque<DownloadEntry>,
     found: usize,
@@ -153,7 +157,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             }
         };
         let directory = download_location(directory).await?;
-        let mut queue = DownloadQueue::default();
+        let mut queue = DownloadQueue {
+            items: conflicts.items.clone(),
+            ..DownloadQueue::default()
+        };
         let mut limit = MAX_BATCH_ITEMS;
         let mut single_path = None;
         let mut skipped = 0;
@@ -248,6 +255,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                     single_path = Some(local.clone());
                 }
                 selected.push(DownloadEntry {
+                    root: index,
                     remote,
                     local,
                     kind,
@@ -332,8 +340,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             fresh = false;
             queue.report(progress, &active, &batch);
             if !batch.is_empty() {
-                self.download_batch(&batch, queue.files.is_empty(), progress, &mut control)
-                    .await?;
+                self.download_batch(
+                    &batch,
+                    queue.files.is_empty(),
+                    progress,
+                    &mut control,
+                    &queue.items,
+                )
+                .await?;
             }
         }
         Ok(FileNotice::Downloaded {
@@ -427,6 +441,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 }
                 self.queue_children(&dir.entry, entries, queue).await?;
                 if dir.reads == 0 {
+                    queue.items.finish(dir.entry.root);
                     closed.push(std::mem::take(&mut dir.handle));
                 } else {
                     dir.reads = (dir.reads * 2).min(max_reads);
@@ -496,7 +511,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 queue.skipped += 1;
                 continue;
             }
+            queue.items.add_child(directory.root);
             queue.push(DownloadEntry {
+                root: directory.root,
                 remote: join(&directory.remote, &entry.name),
                 local: directory.local.join(local_name(&entry.name)?),
                 kind: entry.kind,
@@ -560,10 +577,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         last_files: bool,
         progress: &Mutex<TransferProgress>,
         control: &mut DownloadControl,
+        items: &TransferItems,
     ) -> io::Result<()> {
         let handles = control.run(self.open_download_handles(OPEN, files)).await?;
         let mut sizes: Vec<_> = files.iter().map(|file| file.size).collect();
-        let (mut sink, mut disk) = DownloadWriter::start(files);
+        let (mut sink, mut disk) = DownloadWriter::start(files, items.clone());
         let staged = control
             .run(self.stage_download_batch(&handles, &mut sizes, last_files, progress, &mut sink))
             .await;
@@ -685,10 +703,13 @@ pub(super) struct DownloadWriter {
 }
 
 impl DownloadWriter {
-    fn start(files: &[DownloadEntry]) -> (Self, JoinHandle<io::Result<bool>>) {
+    fn start(
+        files: &[DownloadEntry],
+        items: TransferItems,
+    ) -> (Self, JoinHandle<io::Result<bool>>) {
         let outputs: Vec<_> = files
             .iter()
-            .map(|file| (file.local.clone(), file.replace))
+            .map(|file| (file.local.clone(), file.replace, file.root))
             .collect();
         let (blocks, mut queued) = mpsc::channel(DOWNLOAD_WRITE_QUEUE);
         let (recycle, recycled) = mpsc::channel(DOWNLOAD_WRITE_QUEUE);
@@ -696,7 +717,7 @@ impl DownloadWriter {
         // transfer without a successful CLOSE never publishes an incomplete file.
         let disk = spawn_blocking(move || {
             let mut temporary = Vec::with_capacity(outputs.len());
-            for (output, _) in &outputs {
+            for (output, _, _) in &outputs {
                 if queued.is_closed() {
                     return Ok(false);
                 }
@@ -719,7 +740,7 @@ impl DownloadWriter {
                     None => return Ok(false),
                 }
             }
-            for (file, (output, replace)) in temporary.into_iter().zip(outputs) {
+            for (file, (output, replace, root)) in temporary.into_iter().zip(outputs) {
                 let temporary = file.into_temp_path();
                 if let Some(version) = replace {
                     let current = std::fs::symlink_metadata(&output)?;
@@ -740,6 +761,7 @@ impl DownloadWriter {
                         .persist_noclobber(output)
                         .map_err(|error| error.error)?;
                 }
+                items.finish(root);
             }
             Ok(true)
         });
