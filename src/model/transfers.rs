@@ -16,6 +16,7 @@ use crate::ssh::Tab;
 
 const MAX_RUNNING: usize = 3;
 const HISTORY_LIMIT: usize = 200;
+const SESSION_CLOSED: &str = "SSH session closed. Check the destination before retrying.";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum TransferFilter {
@@ -31,12 +32,13 @@ pub(crate) enum TransferAction {
     Open,
     Close,
     Cancel(Uuid),
-    Retry(Uuid),
+    Retry(Uuid, Option<Uuid>),
+    Dismiss(Uuid),
     Details(Uuid),
     Filter(TransferFilter),
     ApplyAll(Uuid, bool),
     Choose(Uuid, ConflictChoice),
-    ClearFinished,
+    ClearCompleted,
     #[cfg(windows)]
     ShowFolder(Uuid),
     #[cfg(windows)]
@@ -44,7 +46,7 @@ pub(crate) enum TransferAction {
 }
 
 pub(crate) enum TransferState {
-    Queued,
+    Queued(&'static str),
     Running {
         lease: crate::ssh::TransferLease,
         dispatched: bool,
@@ -73,6 +75,8 @@ pub(crate) struct Transfer {
     pub state: TransferState,
     pub kind: TransferKind,
     destinations: HashMap<usize, DestinationChange>,
+    published: Vec<usize>,
+    skipped: usize,
     session: usize,
     target: FileTarget,
     transport: Uuid,
@@ -112,6 +116,9 @@ impl Transfer {
                 to.push('\n');
             }
             from.push_str(source);
+            if self.published.binary_search(&index).is_ok() {
+                to.push_str("Completed · ");
+            }
             to.push_str(match self.destinations.get(&index) {
                 Some(DestinationChange::Renamed(path)) => path,
                 Some(DestinationChange::Skipped) => "Skipped",
@@ -152,10 +159,49 @@ impl Transfer {
         self.server.1 == port && self.server.0.eq_ignore_ascii_case(host)
     }
 
-    fn session_tab<'a>(&self, sessions: &'a HashMap<usize, Session>) -> Option<&'a Tab> {
-        let session = sessions.get(&self.session)?;
+    pub fn compatible_tab<'a>(&self, session: &'a Session) -> Option<&'a Tab> {
         let tab = session.tab.as_ref()?;
         (session.is_connected() && self.same_server(tab) && self.user == tab.user()).then_some(tab)
+    }
+
+    fn session_tab<'a>(&self, sessions: &'a HashMap<usize, Session>) -> Option<&'a Tab> {
+        self.compatible_tab(sessions.get(&self.session)?)
+    }
+
+    fn original_tab<'a>(&self, sessions: &'a HashMap<usize, Session>) -> Option<&'a Tab> {
+        self.session_tab(sessions)
+            .filter(|tab| tab.id == self.target.tab)
+    }
+
+    pub fn remaining(&self) -> usize {
+        let count = match &self.kind {
+            TransferKind::Upload(sources) => sources.len(),
+            TransferKind::Download(_) => self.target.items.len(),
+        };
+        count.saturating_sub(self.published.len() + self.skipped)
+    }
+
+    pub fn partial(&self) -> bool {
+        !self.published.is_empty() || self.skipped != 0
+    }
+
+    fn retain_unfinished(&mut self) {
+        // Preserve selection order. Keep Both and Replace must be authorized
+        // again, including when the last rename had no server acknowledgement.
+        let mut index = 0;
+        let mut unfinished = || {
+            let keep = self.published.binary_search(&index).is_err()
+                && !matches!(
+                    self.destinations.get(&index),
+                    Some(DestinationChange::Skipped)
+                );
+            index += 1;
+            keep
+        };
+        match &mut self.kind {
+            TransferKind::Upload(sources) => sources.retain(|_| unfinished()),
+            TransferKind::Download(_) => self.target.items.retain(|_| unfinished()),
+        }
     }
 
     fn uses_remote(&self, key: &[u8]) -> bool {
@@ -173,7 +219,7 @@ impl Transfer {
     fn blocks_reservation(&self, tab: &Tab, path: &TransferPath) -> bool {
         // A queued parent already waits for this transfer. Letting it claim
         // every sibling name would exhaust all Keep Both candidates.
-        let queued = matches!(self.state, TransferState::Queued);
+        let queued = matches!(self.state, TransferState::Queued(_));
         match path {
             TransferPath::Remote(_) if !self.same_server(tab) => false,
             TransferPath::Remote(key) if queued => remote_at_or_below(&self.remote, key),
@@ -183,19 +229,20 @@ impl Transfer {
         }
     }
 
-    fn blocked_by(&self, running: &Self) -> bool {
+    fn blocked_by(&self, running: &Self) -> Option<&'static str> {
         if self.transport == running.transport {
-            return true;
+            return Some("Waiting for another transfer on this SSH connection");
         }
         if self.server == running.server
             && (self.uploading() || running.uploading())
             && self.remote.iter().any(|path| running.uses_remote(path))
         {
-            return true;
+            return Some("Waiting for a remote path in use");
         }
         // A local upload source may also be the destination of another download.
-        (!self.uploading() || !running.uploading())
-            && self.local.iter().any(|path| running.uses_local(path))
+        ((!self.uploading() || !running.uploading())
+            && self.local.iter().any(|path| running.uses_local(path)))
+        .then_some("Waiting for a local path in use")
     }
 
     fn start(&mut self, tab: &Tab) {
@@ -224,7 +271,7 @@ impl Transfer {
 
     fn cancel(&mut self) {
         match &mut self.state {
-            TransferState::Queued => self.state = TransferState::Canceled,
+            TransferState::Queued(_) => self.state = TransferState::Canceled,
             TransferState::Running { cancel, .. } => {
                 if let Some(cancel) = cancel.take() {
                     let _ = cancel.send(());
@@ -339,6 +386,7 @@ pub(crate) struct TransferManager {
     pub open: bool,
     pub filter: TransferFilter,
     pub details: Option<Uuid>,
+    pub retry_for: Option<Uuid>,
     pub active: Vec<Transfer>,
     pub history: VecDeque<Transfer>,
     pub new_failures: usize,
@@ -360,13 +408,23 @@ impl TransferManager {
             TransferState::Failed(_) if !self.open => self.new_failures += 1,
             _ => {}
         }
-        if self.history.len() == HISTORY_LIMIT
-            && let Some(oldest) = self.history.pop_front()
-            && self.details == Some(oldest.id)
-        {
-            self.details = None;
+        if self.history.len() == HISTORY_LIMIT {
+            // Prefer retiring successful records over losing a retryable task.
+            let index = self
+                .history
+                .iter()
+                .position(|entry| matches!(entry.state, TransferState::Completed(_)))
+                .unwrap_or(0);
+            self.remove_history(index);
         }
         self.history.push_back(task);
+    }
+
+    fn remove_history(&mut self, index: usize) -> Option<Transfer> {
+        let task = self.history.remove(index)?;
+        self.details = self.details.filter(|&id| id != task.id);
+        self.retry_for = self.retry_for.filter(|&id| id != task.id);
+        Some(task)
     }
 
     pub(super) fn has_tasks(&self, tab: Uuid) -> bool {
@@ -390,50 +448,53 @@ impl TransferManager {
     }
 
     pub(super) fn schedule(&mut self, sessions: &HashMap<usize, Session>) {
-        let mut running = self
-            .active
-            .iter()
-            .filter(|task| matches!(task.state, TransferState::Running { .. }))
-            .count();
-        let mut index = 0;
-        while index < self.active.len() && running < MAX_RUNNING {
+        // Compare queued paths only with the small set of running transfers.
+        // Defer removals so these indices stay valid for the entire pass.
+        let mut running = Vec::with_capacity(MAX_RUNNING);
+        for (index, task) in self.active.iter().enumerate() {
+            if matches!(task.state, TransferState::Running { .. }) {
+                running.push(index);
+            }
+        }
+        let mut failed = Vec::new();
+        for index in 0..self.active.len() {
             let task = &self.active[index];
-            if !matches!(task.state, TransferState::Queued)
-                || self.active.iter().any(|other| {
-                    matches!(other.state, TransferState::Running { .. }) && task.blocked_by(other)
-                })
-            {
-                index += 1;
+            if !matches!(task.state, TransferState::Queued(_)) {
                 continue;
             }
-            let Some(tab) = task
-                .session_tab(sessions)
-                .filter(|tab| tab.id == task.target.tab)
-            else {
-                self.fail_disconnected(index);
+            let Some(tab) = task.original_tab(sessions) else {
+                self.active[index].state = TransferState::Failed(SESSION_CLOSED.into());
+                failed.push(index);
                 continue;
             };
-            if task.remote.iter().any(|path| changing(sessions, tab, path)) {
-                index += 1;
+            let waiting = if running.len() >= MAX_RUNNING {
+                Some("Waiting for a free transfer slot")
+            } else {
+                running
+                    .iter()
+                    .find_map(|&other| task.blocked_by(&self.active[other]))
+                    .or_else(|| {
+                        task.remote
+                            .iter()
+                            .any(|path| changing(sessions, tab, path))
+                            .then_some("Waiting for a remote file operation")
+                    })
+            };
+            if let Some(reason) = waiting {
+                self.active[index].state = TransferState::Queued(reason);
                 continue;
             }
             self.active[index].start(tab);
             if matches!(self.active[index].state, TransferState::Failed(_)) {
-                let failed = self.active.remove(index);
-                self.archive(failed);
+                failed.push(index);
             } else {
-                running += 1;
-                index += 1;
+                running.push(index);
             }
         }
-    }
-
-    fn fail_disconnected(&mut self, index: usize) {
-        let mut task = self.active.remove(index);
-        task.state = TransferState::Failed(
-            "SSH session closed. Check the destination before retrying.".into(),
-        );
-        self.archive(task);
+        for index in failed.into_iter().rev() {
+            let task = self.active.remove(index);
+            self.archive(task);
+        }
     }
 
     pub(super) fn check_connections(
@@ -443,10 +504,7 @@ impl TransferManager {
     ) {
         for index in (0..self.active.len()).rev() {
             let task = &self.active[index];
-            if task
-                .session_tab(sessions)
-                .is_none_or(|tab| tab.id != task.target.tab)
-            {
+            if task.original_tab(sessions).is_none() {
                 // Only TransportClosed is ordered after all Started events.
                 // A shell may close while Started is still in the UI queue.
                 if let TransferState::Running { dispatched, .. } = &task.state
@@ -454,7 +512,9 @@ impl TransferManager {
                 {
                     self.active[index].cancel();
                 } else {
-                    self.fail_disconnected(index);
+                    let mut task = self.active.remove(index);
+                    task.state = TransferState::Failed(SESSION_CLOSED.into());
+                    self.archive(task);
                 }
             }
         }
@@ -508,7 +568,15 @@ impl TransferManager {
                 return;
             }
             TransferRequest::Destinations(changes) => {
+                task.skipped += changes
+                    .values()
+                    .filter(|change| matches!(change, DestinationChange::Skipped))
+                    .count();
                 task.destinations.extend(changes);
+                return;
+            }
+            TransferRequest::Published(indices) => {
+                task.published = indices;
                 return;
             }
             _ if cancel.is_none() => return,
@@ -582,14 +650,12 @@ impl TransferManager {
         };
         let mut task = self.active.remove(index);
         let canceling = matches!(task.state, TransferState::Running { cancel: None, .. });
-        let disconnected =
-            matches!(&task.state, TransferState::Running { lease, .. } if lease.closed());
+        let disconnected = task.original_tab(sessions).is_none()
+            || matches!(&task.state, TransferState::Running { lease, .. } if lease.closed());
         task.state = match result {
             Some(Ok(notice)) => TransferState::Completed(notice.clone()),
             Some(Err(error)) => TransferState::Failed(error.clone()),
-            None if disconnected => TransferState::Failed(
-                "SSH session closed. Check the destination before retrying.".into(),
-            ),
+            None if disconnected => TransferState::Failed(SESSION_CLOSED.into()),
             None if canceling => TransferState::Canceled,
             None => TransferState::Failed("Transfer interrupted".into()),
         };
@@ -680,9 +746,11 @@ impl Workspace {
             host: self.pane_label(session),
             title,
             progress: TransferProgress::default(),
-            state: TransferState::Queued,
+            state: TransferState::Queued("Waiting for a free transfer slot"),
             kind,
             destinations: HashMap::new(),
+            published: Vec::new(),
+            skipped: 0,
             session,
             target,
             transport: tab.transport_id(),
@@ -712,6 +780,7 @@ impl Workspace {
             }
             Close => {
                 manager.open = false;
+                manager.retry_for = None;
                 manager.notice = None;
                 self.terminal_focused = self.active.is_some() && self.remote_editor.is_none();
                 return self.focus_after_file_dialog();
@@ -723,15 +792,29 @@ impl Workspace {
                 }
             }
             _ if !manager.open => return Task::none(),
-            ClearFinished => {
-                manager.history.clear();
-                manager.details = manager
-                    .details
-                    .filter(|id| manager.active.iter().any(|task| task.id == *id));
+            ClearCompleted => {
+                manager
+                    .history
+                    .retain(|task| !matches!(task.state, TransferState::Completed(_)));
+                manager.details = manager.details.filter(|id| {
+                    manager
+                        .active
+                        .iter()
+                        .chain(&manager.history)
+                        .any(|task| task.id == *id)
+                });
                 manager.notice = None;
-                manager.filter = TransferFilter::All;
             }
-            Filter(filter) => manager.filter = filter,
+            Dismiss(id) => {
+                if let Some(index) = manager.history.iter().position(|task| task.id == id) {
+                    manager.remove_history(index);
+                }
+            }
+            Filter(filter) => {
+                manager.filter = filter;
+                manager.retry_for = None;
+                return crate::view::scroll_transfers_to_top();
+            }
             Details(id) => {
                 manager.details = (manager.details != Some(id)).then_some(id);
             }
@@ -745,7 +828,7 @@ impl Workspace {
                     }
                 }
             }
-            Retry(id) => {
+            Retry(id, selected) => {
                 let Some(index) = manager.history.iter().position(|task| {
                     task.id == id
                         && matches!(
@@ -756,25 +839,32 @@ impl Workspace {
                     return Task::none();
                 };
                 let previous = &manager.history[index];
-                let Some(tab) = previous.session_tab(&self.sessions) else {
-                    manager.notice = Some(match self.sessions.get(&previous.session) {
-                        None => "The original tab was closed. Start a new transfer from a connected tab.",
-                        Some(session) if session.is_connected() =>
-                            "The server or account changed. Start a new transfer from the correct tab.",
-                        Some(_) => "Reconnect the original session to retry this transfer.",
-                    }.into());
+                if previous.remaining() == 0 {
                     return Task::none();
-                };
-                let Some(mut task) = manager.history.remove(index) else {
-                    return Task::none();
-                };
-                if manager.details == Some(id) {
-                    manager.details = None;
                 }
+                let tab = match selected {
+                    None => previous.session_tab(&self.sessions),
+                    Some(tab) if manager.retry_for == Some(id) => self
+                        .sessions
+                        .values()
+                        .filter_map(|session| previous.compatible_tab(session))
+                        .find(|current| current.id == tab),
+                    Some(_) => return Task::none(),
+                };
+                let Some(tab) = tab else {
+                    manager.retry_for = Some(id);
+                    return Task::none();
+                };
+                let Some(mut task) = manager.remove_history(index) else {
+                    return Task::none();
+                };
+                task.retain_unfinished();
                 task.target.tab = tab.id;
+                manager.retry_for = None;
                 manager.notice = None;
                 manager.filter = TransferFilter::All;
                 self.enqueue_transfer(task.target, task.kind);
+                return crate::view::scroll_transfers_to_top();
             }
             ApplyAll(id, _) | Choose(id, _) => {
                 // A delayed click must never answer the next conflict in this batch.

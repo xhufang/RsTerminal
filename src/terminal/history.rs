@@ -332,6 +332,20 @@ impl History {
         self.record_directory(origin, current);
     }
 
+    pub fn end_session(&mut self, grid: &mut Grid<Cell>) {
+        // Scroll the occupied part of the primary screen into searchable history.
+        // A new shell must not inherit an unfinished prompt or a pending paste.
+        grid.cursor = Default::default();
+        grid.saved_cursor = Default::default();
+        let before = grid.history_size();
+        grid.clear_viewport();
+        self.advance(grid, before, 1, false);
+        self.clear_screen();
+        self.stop_paste_wait();
+        self.record_directory(self.origin, None);
+        self.compact(grid, false);
+    }
+
     pub fn record_directory(&mut self, line: i64, path: Option<Arc<[u8]>>) {
         while self
             .directories
@@ -399,6 +413,19 @@ impl History {
 
     pub fn has_prompt(&self) -> bool {
         self.prompt.is_some()
+    }
+
+    pub fn shell_prompt_for_restore(&self, directory_reported: bool) -> bool {
+        // Fixed prompts also include arbitrary interactive programs ending
+        // in '>'. Only accept a recognizable shell prompt on reconnect.
+        match self.prompt.as_ref().map(|prompt| &prompt.style) {
+            Some(PromptStyle::HostPath(..) | PromptStyle::Bracketed(..)) => true,
+            Some(PromptStyle::Fixed(text)) => {
+                matches!(text.as_str(), "$" | "#" | "%" | "❯")
+                    || (directory_reported && text.ends_with(['$', '#', '%', '❯']))
+            }
+            _ => false,
+        }
     }
 
     pub fn at_prompt(&self, grid: &Grid<Cell>) -> bool {

@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
@@ -66,24 +68,63 @@ pub(crate) enum DestinationChange {
 pub(crate) enum TransferRequest {
     Started,
     Destinations(HashMap<usize, DestinationChange>),
+    Published(Vec<usize>),
     Prompt(Conflict),
     Reserve(TransferPath, mpsc::UnboundedSender<bool>),
     Release(TransferPath),
 }
 
+// One counter per original selection, initially accounting for the root itself.
+// A download directory stays pending until EOF and all of its children have
+// been published. The disk writer can finish only part of a batch.
+#[derive(Clone, Default)]
+pub(super) struct TransferItems(Arc<[AtomicUsize]>);
+
+impl TransferItems {
+    fn new(count: usize) -> Self {
+        Self((0..count).map(|_| AtomicUsize::new(1)).collect())
+    }
+
+    pub fn add_child(&self, index: usize) {
+        self.0[index].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn finish(&self, index: usize) {
+        self.0[index].fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn published(&self) -> Vec<usize> {
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(|(index, count)| (count.load(Ordering::Relaxed) == 0).then_some(index))
+            .collect()
+    }
+}
+
 // A policy lives for exactly one attempt. A retry must get fresh consent.
 pub(super) struct Conflicts<'a> {
+    pub items: TransferItems,
     notify: &'a (dyn Fn(TransferRequest) + Sync),
     policy: Option<ConflictChoice>,
     changes: HashMap<usize, DestinationChange>,
 }
 
 impl<'a> Conflicts<'a> {
-    pub fn new(notify: &'a (dyn Fn(TransferRequest) + Sync)) -> Self {
+    pub fn new(notify: &'a (dyn Fn(TransferRequest) + Sync), count: usize) -> Self {
         Self {
+            items: TransferItems::new(count),
             notify,
             policy: None,
             changes: HashMap::new(),
+        }
+    }
+
+    pub fn report_failure(&mut self) {
+        self.report_destinations();
+        let published = self.items.published();
+        if !published.is_empty() {
+            (self.notify)(TransferRequest::Published(published));
         }
     }
 

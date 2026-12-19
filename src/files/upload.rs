@@ -11,7 +11,8 @@ use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
 use super::conflict::{
-    ConflictChoice, Conflicts, DestinationChange, FileInfo, TransferPath, numbered_name,
+    ConflictChoice, Conflicts, DestinationChange, FileInfo, TransferItems, TransferPath,
+    numbered_name,
 };
 use super::editor::POSIX_RENAME;
 use super::operations::{
@@ -44,6 +45,7 @@ struct UploadFile {
 }
 
 struct UploadRoot {
+    index: usize,
     name: Vec<u8>,
     destination: Vec<u8>,
     directory: bool,
@@ -71,7 +73,7 @@ impl UploadPlan {
         };
         let mut roots = HashSet::new();
         let mut pending = Vec::new();
-        for path in sources {
+        for (index, path) in sources.into_iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
                 return Err(upload_cancelled());
             }
@@ -82,6 +84,7 @@ impl UploadPlan {
             let metadata =
                 fs::symlink_metadata(&path).map_err(|error| local_error(&path, error))?;
             plan.roots.push(UploadRoot {
+                index,
                 name: name.clone(),
                 destination: name.clone(),
                 directory: metadata.is_dir(),
@@ -229,8 +232,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             .await;
         let result = match result.and_then(|()| check_cancelled(&mut cancelled)) {
             Ok(()) => {
-                self.publish_upload(&staging, target, &plan.roots, &mut cancelled)
-                    .await
+                self.publish_upload(
+                    &staging,
+                    target,
+                    &plan.roots,
+                    &mut cancelled,
+                    &conflicts.items,
+                )
+                .await
             }
             Err(error) => Err(error),
         };
@@ -276,13 +285,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
     ) -> io::Result<usize> {
         let mut reserved: HashSet<_> = plan.roots.iter().map(|root| root.name.clone()).collect();
         let mut skipped = HashSet::new();
-        for (batch, roots) in plan.roots.chunks_mut(MAX_BATCH_ITEMS).enumerate() {
+        for roots in plan.roots.chunks_mut(MAX_BATCH_ITEMS) {
             let paths: Vec<_> = roots.iter().map(|root| join(target, &root.name)).collect();
             let replies = self.upload_requests(LSTAT, &paths, &[]).await?;
-            for (offset, ((root, path), reply)) in
-                roots.iter_mut().zip(paths).zip(replies).enumerate()
-            {
-                let index = batch * MAX_BATCH_ITEMS + offset;
+            for ((root, path), reply) in roots.iter_mut().zip(paths).zip(replies) {
+                let index = root.index;
                 if reply.kind == STATUS {
                     if reply.status()?.0 == NO_SUCH_FILE {
                         continue;
@@ -445,6 +452,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         target: &[u8],
         roots: &[UploadRoot],
         cancelled: &mut oneshot::Receiver<()>,
+        items: &TransferItems,
     ) -> io::Result<()> {
         let mut completed = 0;
         for batch in roots.chunks(MAX_BATCH_ITEMS) {
@@ -498,7 +506,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             let mut failure = None;
             for (root, response) in batch.iter().zip(responses) {
                 match response.check_status() {
-                    Ok(()) => completed += 1,
+                    Ok(()) => {
+                        items.finish(root.index);
+                        completed += 1;
+                    }
                     Err(error) => {
                         failure.get_or_insert((&root.destination, error));
                     }

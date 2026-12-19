@@ -8,6 +8,7 @@ use super::{clipped_text, editor, files::size_label, horizontal_rule};
 use crate::Message;
 use crate::files::{ConflictChoice, TransferTotal};
 use crate::icons::Icon;
+use crate::model::Workspace;
 use crate::model::transfers::{
     Transfer, TransferAction as Action, TransferFilter, TransferManager, TransferState,
     TransferTitle,
@@ -15,6 +16,19 @@ use crate::model::transfers::{
 use crate::style::{
     Colors, UI_FONT, accent, danger, interface_text, quiet, scroll_thumb, selected,
 };
+
+const TRANSFER_LIST: &str = "transfer-list";
+
+pub(crate) fn scroll_transfers_to_top() -> iced::Task<Message> {
+    use iced::widget::operation;
+    operation::scroll_to(
+        TRANSFER_LIST,
+        operation::AbsoluteOffset {
+            x: None,
+            y: Some(0.0),
+        },
+    )
+}
 
 impl std::fmt::Display for TransferTitle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -107,7 +121,7 @@ pub(super) fn status(
     let queued = manager
         .active
         .iter()
-        .filter(|task| matches!(task.state, TransferState::Queued))
+        .filter(|task| matches!(task.state, TransferState::Queued(_)))
         .count();
     let running = manager.active.len() - queued - waiting;
     let (title, color) = if waiting > 0 {
@@ -176,11 +190,9 @@ pub(super) fn status(
     .into()
 }
 
-pub(super) fn center<'a>(
-    manager: &'a TransferManager,
-    colors: &'static Colors,
-) -> Element<'a, Message> {
+pub(super) fn center<'a>(state: &'a Workspace, colors: &'static Colors) -> Element<'a, Message> {
     use TransferFilter::*;
+    let manager = &state.transfers;
     let mut toolbar = row![].align_y(Alignment::Center).spacing(6);
     for (filter, label) in [
         (All, "All"),
@@ -201,15 +213,38 @@ pub(super) fn center<'a>(
     }
     let mut content = column![
         toolbar.push(space().width(Length::Fill)).push(
-            button(interface_text("Clear finished"))
+            button(interface_text("Clear completed"))
                 .padding([5, 9])
                 .style(quiet)
                 .on_press_maybe(
-                    (!manager.history.is_empty()).then_some(message(Action::ClearFinished))
+                    manager
+                        .history
+                        .iter()
+                        .any(|task| matches!(task.state, TransferState::Completed(_)))
+                        .then_some(message(Action::ClearCompleted))
                 ),
         ),
     ]
     .spacing(10);
+    let waiting = manager
+        .active
+        .iter()
+        .filter(|task| task.conflict().is_some())
+        .count();
+    if waiting != 0 {
+        content = content.push(
+            row![
+                interface_text(format!("{waiting} awaiting a conflict decision"))
+                    .color(colors.validation)
+                    .width(Length::Fill),
+                button(interface_text("Review"))
+                    .padding([4, 8])
+                    .style(accent)
+                    .on_press(message(Action::Filter(Active))),
+            ]
+            .align_y(Alignment::Center),
+        );
+    }
     if let Some(notice) = manager.notice.as_deref() {
         content = content.push(wrapped_text(notice).color(colors.validation));
     }
@@ -226,7 +261,7 @@ pub(super) fn center<'a>(
             All => true,
             Active => matches!(
                 task.state,
-                TransferState::Queued | TransferState::Running { .. }
+                TransferState::Queued(_) | TransferState::Running { .. }
             ),
             Completed => matches!(task.state, TransferState::Completed(_)),
             Failed => matches!(task.state, TransferState::Failed(_)),
@@ -235,10 +270,7 @@ pub(super) fn center<'a>(
             continue;
         }
         count += 1;
-        list = list.push(
-            task.id,
-            transfer_row(task, manager.details == Some(task.id), colors),
-        );
+        list = list.push(task.id, transfer_row(state, task, colors));
     }
     if count == 0 {
         content =
@@ -246,6 +278,7 @@ pub(super) fn center<'a>(
     } else {
         content = content.push(
             scrollable(list)
+                .id(TRANSFER_LIST)
                 .width(Length::Fill)
                 .height(Length::Shrink)
                 .spacing(8)
@@ -278,18 +311,19 @@ fn detail(
 }
 
 fn transfer_row<'a>(
+    state: &'a Workspace,
     task: &'a Transfer,
-    expanded: bool,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
     let id = task.id;
+    let expanded = state.transfers.details == Some(id);
     let (icon, direction) = if task.uploading() {
         (Icon::Upload, "Upload to")
     } else {
         (Icon::Download, "Download from")
     };
     let (label, color) = match &task.state {
-        TransferState::Queued => ("Queued", colors.secondary),
+        TransferState::Queued(_) => ("Queued", colors.secondary),
         TransferState::Running { cancel: None, .. } => ("Canceling…", colors.secondary),
         TransferState::Running {
             conflict: Some(_), ..
@@ -323,12 +357,31 @@ fn transfer_row<'a>(
     ]
     .align_y(Alignment::Center)
     .spacing(8);
+    let retryable = matches!(
+        task.state,
+        TransferState::Failed(_) | TransferState::Canceled
+    );
+    if retryable {
+        controls = controls.push(
+            button(interface_text("Dismiss"))
+                .padding([4, 8])
+                .style(quiet)
+                .on_press(message(Action::Dismiss(id))),
+        );
+    }
     let action = match &task.state {
-        TransferState::Queued
+        TransferState::Queued(_)
         | TransferState::Running {
             cancel: Some(_), ..
         } => Some(("Cancel", Action::Cancel(id))),
-        TransferState::Failed(_) | TransferState::Canceled => Some(("Retry", Action::Retry(id))),
+        _ if retryable && task.remaining() != 0 => Some((
+            if task.partial() {
+                "Retry remaining"
+            } else {
+                "Retry"
+            },
+            Action::Retry(id, None),
+        )),
         #[cfg(windows)]
         TransferState::Completed(_) if !task.uploading() => {
             Some(("Open folder", Action::ShowFolder(id)))
@@ -348,6 +401,47 @@ fn transfer_row<'a>(
         column![header, controls].spacing(4),
     ]
     .spacing(8);
+    if let TransferState::Queued(reason) = &task.state {
+        content = content.push(wrapped_text(*reason).size(12).color(colors.secondary));
+    }
+    if retryable && task.partial() {
+        content = content.push(
+            wrapped_text(format!(
+                "Remaining: {} · Completed and skipped items are excluded.",
+                task.remaining()
+            ))
+            .size(12)
+            .color(colors.secondary),
+        );
+    }
+    if state.transfers.retry_for == Some(id) {
+        let mut choices: Vec<_> = state
+            .sessions
+            .iter()
+            .filter_map(|(&session_id, session)| {
+                task.compatible_tab(session).map(|tab| (session_id, tab.id))
+            })
+            .collect();
+        choices.sort_unstable_by_key(|&(session_id, _)| session_id);
+        if choices.is_empty() {
+            content = content.push(
+                wrapped_text(
+                    "Reconnect or open a tab for the same server, port and account to retry.",
+                )
+                .color(colors.validation),
+            );
+        } else {
+            content = content.push(interface_text("Choose a connected tab to retry"));
+            for (session_id, tab) in choices {
+                content = content.push(
+                    button(interface_text(state.pane_label(session_id)))
+                        .padding([4, 8])
+                        .style(quiet)
+                        .on_press(message(Action::Retry(id, Some(tab)))),
+                );
+            }
+        }
+    }
     if expanded {
         let (source, destination) = task.paths();
         content =

@@ -289,7 +289,7 @@ impl Workspace {
             }
         }
         self.sessions.retain(|id, _| !closing.contains(id));
-        self.reconcile_session_closures();
+        self.reconcile_session_closures(None);
         self.activate(self.current_group().selected);
     }
 

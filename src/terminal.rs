@@ -253,6 +253,7 @@ struct Emulator {
     selection: Selection,
     undo: undo::History,
     directory: Option<Directory>,
+    restore_pending: bool,
     directory_reported: bool,
     awaiting_prompt: bool,
     command_started: Option<Instant>,
@@ -325,6 +326,7 @@ impl Terminal {
                 selection: Selection::default(),
                 undo: undo::History::default(),
                 directory: None,
+                restore_pending: false,
                 directory_reported: false,
                 awaiting_prompt: false,
                 command_started: None,
@@ -340,6 +342,46 @@ impl Terminal {
             redraw_pending: AtomicBool::new(false),
             paste_waiting: AtomicBool::new(false),
         }
+    }
+
+    pub fn new_ssh(
+        size: Size,
+        commands: CommandHistory,
+        previous: Option<&Self>,
+        separate: bool,
+        restore_pending: bool,
+    ) -> Self {
+        let Some(previous) = previous else {
+            return Self::new(size, Some(commands), None);
+        };
+        // Move the primary grid and its line metadata together. The old reader
+        // can still finish, but has no access to the new shell's parser or grid.
+        let mut old = previous.mutate();
+        let Emulator { grid, history, .. } = &mut *old;
+        if grid.mode().contains(TermMode::ALT_SCREEN) {
+            grid.swap_alt();
+            history.leave_alternate(grid.grid());
+        }
+        let original = Size {
+            columns: grid.columns() as u32,
+            rows: grid.screen_lines() as u32,
+        };
+        let screen = Self::new(original, Some(commands), None);
+        {
+            let mut next = screen.mutate();
+            next.restore_pending = restore_pending;
+            history.end_session(grid.grid_mut());
+            std::mem::swap(grid.grid_mut(), next.grid.grid_mut());
+            std::mem::swap(history, &mut next.history);
+        }
+        drop(old);
+        if original != size {
+            screen.resize(size);
+        }
+        if separate {
+            let _ = screen.advance(b"\x1b[90m--- Previous SSH session ended ---\x1b[0m\r\n");
+        }
+        screen
     }
 
     pub fn advance(&self, mut bytes: &[u8]) -> Vec<u8> {
@@ -654,6 +696,7 @@ impl Terminal {
             let terminal = self.emulator.lock();
             terminal.paste_setup.is_some()
                 || terminal.undo.pending()
+                || (terminal.restore_pending && terminal.prompt_revision != 0)
                 || (self.paste_waiting.load(Ordering::Acquire)
                     && (terminal.at_prompt() || terminal.at_cmd_continuation()))
         };
@@ -1380,6 +1423,7 @@ impl Emulator {
             self.search_revision = self.search_revision.wrapping_add(1);
         }
         if alternate != now_alternate {
+            self.restore_pending = false;
             self.undo = undo::History::default();
         }
         if alternate != now_alternate

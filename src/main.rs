@@ -483,15 +483,7 @@ impl Workspace {
                 self.select_tab(id);
                 return self.focus_selected_tab();
             }
-            Message::RetrySession(id) => {
-                if !self.sessions.contains_key(&id) {
-                    return Task::none();
-                }
-                self.focus_pane(id);
-                self.start_session(id);
-                self.terminal_focused = true;
-                return operation::focus(TERMINAL_FOCUS);
-            }
+            Message::RetrySession(id) => return self.retry_session(id),
             Message::CloseTab(id) => return self.request_close(CloseTarget::Tabs(vec![id])),
             Message::OpenTabMenu(id) => {
                 if self.open_tab_menu(id) {
@@ -1117,15 +1109,15 @@ impl Workspace {
                 physical_key,
                 modifiers,
             } => {
-                if self.completion_enter == Some(physical_key) {
-                    self.completion_enter = None;
+                if self.consumed_enter == Some(physical_key) {
+                    self.consumed_enter = None;
                 }
                 self.release_terminal_key(physical_key, modifiers);
             }
             Message::ReleaseTerminalKeys => {
                 self.terminal_zoom_panel = None;
                 self.dismiss_terminal_completion();
-                self.completion_enter = None;
+                self.consumed_enter = None;
                 self.release_all_terminal_keys();
             }
             Message::ModifiersChanged(modifiers) => self.set_keyboard_modifiers(modifiers),

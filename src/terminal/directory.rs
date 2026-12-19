@@ -13,6 +13,35 @@ pub(super) struct Directory {
 }
 
 impl Directory {
+    pub fn restore_command(path: &str) -> Option<String> {
+        // The path may originate in remote OSC output. Expand only our own
+        // HOME prefix and keep all path characters literal, including quotes.
+        if path.chars().any(char::is_control) {
+            return None;
+        }
+        if path == "~" {
+            return Some("cd".into());
+        }
+        let (prefix, suffix) = if path.starts_with("~/") {
+            ("\"$HOME\"", &path[1..])
+        } else if path.starts_with('/') {
+            ("", path)
+        } else {
+            return None;
+        };
+        let mut command = format!("cd {prefix}'");
+        for ch in suffix.chars() {
+            match ch {
+                '\'' => command.push_str("'\\''"),
+                '\\' => command.push_str("'\\\\'"),
+                _ => command.push(ch),
+            }
+        }
+        // cd itself is the existence/access check, in the same login shell.
+        command.push_str("' 2>/dev/null || cd");
+        Some(command)
+    }
+
     pub fn record(self, current: &mut Option<Self>) {
         if current.as_ref().is_none_or(|old| self.source >= old.source) {
             *current = Some(self);

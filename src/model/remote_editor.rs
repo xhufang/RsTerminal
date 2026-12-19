@@ -161,7 +161,11 @@ impl RemoteEditor {
     }
 
     pub fn saving(&self) -> bool {
-        self.pending.is_some() && self.document.is_some()
+        self.pending.is_some() && self.save_attempt.is_some()
+    }
+
+    pub fn checking_version(&self) -> bool {
+        self.pending.is_some() && self.document.is_some() && self.save_attempt.is_none()
     }
 
     pub fn has_unconfirmed_save(&self) -> bool {
@@ -177,10 +181,7 @@ impl RemoteEditor {
     }
 
     pub fn can_save(&self) -> bool {
-        self.editable
-            && (self.dirty() || self.has_unconfirmed_save())
-            && !self.saving()
-            && self.confirmation.is_none()
+        self.editable && (self.dirty() || self.has_unconfirmed_save()) && self.pending.is_none()
     }
 
     fn open_search(&mut self, use_selection: bool) -> Task<Message> {
@@ -623,24 +624,21 @@ impl Workspace {
                     editor.confirmation = Some(EditorConfirmation::Close { backup });
                     return Task::none();
                 }
-                (RemoteEditorAction::SaveOnClose, EditorConfirmation::Close { backup }) => {
-                    editor.confirmation = None;
+                (RemoteEditorAction::SaveOnClose, EditorConfirmation::Close { backup })
+                | (RemoteEditorAction::Confirm, EditorConfirmation::Save { backup }) => {
                     return self.save_remote_editor(backup);
                 }
                 (RemoteEditorAction::Cancel, _) => {
                     editor.confirmation = None;
                     return operation::focus(REMOTE_EDITOR_TEXT);
                 }
-                (RemoteEditorAction::Confirm, confirmation) => {
+                (RemoteEditorAction::Confirm, EditorConfirmation::Unlock) => {
                     editor.confirmation = None;
-                    return match confirmation {
-                        EditorConfirmation::Unlock => {
-                            editor.editable = true;
-                            operation::focus(REMOTE_EDITOR_TEXT)
-                        }
-                        EditorConfirmation::Save { backup } => self.save_remote_editor(backup),
-                        EditorConfirmation::Close { .. } => self.close_remote_editor(),
-                    };
+                    editor.editable = true;
+                    return operation::focus(REMOTE_EDITOR_TEXT);
+                }
+                (RemoteEditorAction::Confirm, EditorConfirmation::Close { .. }) => {
+                    return self.close_remote_editor();
                 }
                 _ => return Task::none(),
             }
@@ -741,7 +739,7 @@ impl Workspace {
                 if self
                     .sessions
                     .get(&session)
-                    .is_some_and(|session| session.tab.is_none())
+                    .is_some_and(|session| session.can_reconnect())
                 {
                     editor.reconnecting = true;
                     editor.error = None;
@@ -787,6 +785,8 @@ impl Workspace {
             editor.error = Some("SSH session closed. Your edits were kept.".into());
             return operation::focus(REMOTE_EDITOR_TEXT);
         };
+        // A delayed save click during revalidation must leave the dialog intact.
+        editor.confirmation = None;
         if editor.has_unconfirmed_save() {
             editor.read(tab);
             return operation::focus(REMOTE_EDITOR_TEXT);
@@ -858,7 +858,20 @@ impl Workspace {
             Ok(RemoteFileResult::Opened(file)) if editor.has_unconfirmed_save() => {
                 self.finish_save_verification(tab, file);
             }
-            Ok(RemoteFileResult::Opened(file)) => editor.show_file(file, None),
+            Ok(RemoteFileResult::Opened(file)) => {
+                // Revalidation is read-only. Replacing the document would also
+                // lose the draft, undo stack, search and cursor position.
+                let Some(document) = &editor.document else {
+                    editor.show_file(file, None);
+                    return;
+                };
+                if document.original != file {
+                    editor.error = Some(
+                        "The remote file changed while disconnected. Your local copy was kept."
+                            .into(),
+                    );
+                }
+            }
             Err(error) if editor.has_unconfirmed_save() => {
                 editor.error = Some(format!("Could not confirm the previous save. {error}"));
             }
@@ -970,8 +983,6 @@ impl Workspace {
         editor.target.tab = id;
         editor.reconnecting = false;
         editor.error = None;
-        if editor.document.is_none() || editor.has_unconfirmed_save() {
-            editor.read(tab);
-        }
+        editor.read(tab);
     }
 }
