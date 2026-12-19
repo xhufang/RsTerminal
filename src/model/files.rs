@@ -467,9 +467,10 @@ impl Browser {
         let shell = tab.screen.shell_state();
         let refresh = self.last_completed_mkdirs != shell.completed_mkdirs;
         self.last_completed_mkdirs = shell.completed_mkdirs;
-        let restore = self.restore_path.as_ref().filter(|_| {
-            self.directory.pending.is_none() && self.directory.failure.is_none()
-        });
+        let restore = self
+            .restore_path
+            .as_ref()
+            .filter(|_| self.directory.pending.is_none() && self.directory.failure.is_none());
         // A login prompt can arrive before or after the restored listing.
         // Only use it as a baseline if no user command already supplied one.
         if (restore.is_some() || self.browsing_manually) && self.last_shell_directory.is_none() {

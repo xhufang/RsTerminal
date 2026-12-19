@@ -181,9 +181,7 @@ impl RemoteEditor {
     }
 
     pub fn can_save(&self) -> bool {
-        self.editable
-            && (self.dirty() || self.has_unconfirmed_save())
-            && self.pending.is_none()
+        self.editable && (self.dirty() || self.has_unconfirmed_save()) && self.pending.is_none()
     }
 
     fn open_search(&mut self, use_selection: bool) -> Task<Message> {
