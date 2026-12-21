@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::style::{Appearance, TERMINAL_FONT_SIZE};
@@ -44,6 +45,29 @@ pub(crate) struct Connection {
     pub credential_id: Option<Uuid>,
     #[serde(default)]
     pub follow_terminal_directory: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<Tunnel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid_tunnels: Vec<Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TunnelKind {
+    Local,
+    Remote,
+    Dynamic,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Tunnel {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: TunnelKind,
+    pub listen_port: u16,
+    pub destination: Option<(String, u16)>,
+    #[serde(default)]
+    pub auto_start: bool,
 }
 
 impl Connection {
@@ -145,14 +169,63 @@ fn read_config(path: &Path) -> io::Result<Config> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
         Err(error) => return Err(error),
     };
-    let config: Config = serde_json::from_slice(&bytes)?;
+    // Decode tunnel entries separately so a bad field in one rule cannot
+    // prevent the connection, or the rest of the workspace, from loading.
+    let mut document: Value = serde_json::from_slice(&bytes)?;
+    let mut rules = Vec::new();
+    if let Some(connections) = document
+        .get_mut("connections")
+        .and_then(Value::as_array_mut)
+    {
+        for connection in connections {
+            rules.push(take_tunnel_entries(connection));
+        }
+    }
+    let mut config: Config = serde_json::from_value(document)?;
     if config.version != VERSION {
         return Err(io::Error::other(format!(
             "Unsupported configuration version {}",
             config.version
         )));
     }
+    let mut ids = HashSet::new();
+    for (connection, (entries, invalid)) in config.connections.iter_mut().zip(rules) {
+        // Keep rejected entries separate even if the original owner of a
+        // duplicate ID is later deleted. They must never auto-start.
+        connection.invalid_tunnels = invalid;
+        for entry in entries {
+            if entry.is_object()
+                && let Ok(rule) = Tunnel::deserialize(&entry)
+                && rule.valid()
+                && ids.insert(rule.id)
+            {
+                connection.tunnels.push(rule);
+            } else {
+                connection.invalid_tunnels.push(entry);
+            }
+        }
+    }
     Ok(config)
+}
+
+fn take_tunnel_entries(connection: &mut Value) -> (Vec<Value>, Vec<Value>) {
+    let Some(fields) = connection.as_object_mut() else {
+        return Default::default();
+    };
+    let mut invalid = match fields.remove("invalid_tunnels") {
+        Some(Value::Array(entries)) => entries,
+        Some(other) => vec![other],
+        None => Vec::new(),
+    };
+    let entries = match fields.remove("tunnels") {
+        Some(Value::Array(entries)) => entries,
+        Some(other) => {
+            invalid.push(other);
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    (entries, invalid)
 }
 
 pub(crate) fn lock(dir: &Path, name: &str) -> io::Result<File> {

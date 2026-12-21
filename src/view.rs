@@ -14,6 +14,7 @@ mod terminal_scrollbar;
 mod terminal_selection;
 mod transfers;
 mod tree_menu;
+mod tunnels;
 
 use std::{fmt::Write, time::Duration};
 
@@ -106,6 +107,7 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             (protocol, address, session.is_connected())
         }),
         window_transfers,
+        (!state.profiles.is_empty()).then(|| tunnels::toolbar_button(&state.tunnels, colors)),
         state.window_state,
         state.appearance,
         state.can_manage_tree() && state.tree_menu.is_none(),
@@ -193,6 +195,9 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     }
     if state.transfers.open {
         layers = layers.push(transfers::center(state, colors));
+    }
+    if let Some(dialog) = &state.tunnels.dialog {
+        layers = layers.push(tunnels::center(state, dialog, colors));
     }
     if let Some(task) = &state.file_form
         && !task.choosing_destination()

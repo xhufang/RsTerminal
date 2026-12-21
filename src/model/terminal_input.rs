@@ -988,6 +988,7 @@ impl Workspace {
             return false;
         }
         self.active == Some(id)
+            && self.tunnels.dialog.is_none()
             && self.command_history_dialog.is_none()
             && self.terminal_send_dialog.is_none()
             && self.terminal_menu.is_none()

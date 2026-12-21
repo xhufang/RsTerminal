@@ -14,6 +14,7 @@ pub(super) fn frame<'a>(
     body: Element<'a, Message>,
     session: Option<(&'static str, String, bool)>,
     transfers: Option<Element<'static, Message>>,
+    tunnels: Option<Element<'static, Message>>,
     window_state: WindowState,
     appearance: Appearance,
     can_create: bool,
@@ -25,7 +26,8 @@ pub(super) fn frame<'a>(
             window_state,
             appearance,
             can_create,
-            can_manage_history
+            can_manage_history,
+            tunnels
         ))
         .width(Length::Fill)
         .style(move |_| surface(colors.title_bar)),
@@ -86,6 +88,7 @@ fn title_bar(
     appearance: Appearance,
     can_create: bool,
     can_manage_history: bool,
+    tunnels: Option<Element<'static, Message>>,
 ) -> Element<'static, Message> {
     const ACTION_ICON_SIZE: u32 = 17;
 
@@ -113,7 +116,7 @@ fn title_bar(
         .style(quiet)
         .on_press_maybe(can_create.then_some(message))
     };
-    let create_actions = row![
+    let mut left_actions = row![
         new_action(Icon::FolderPlus, "New group", Message::OpenGroupEditor),
         new_action(
             Icon::ServerPlus,
@@ -122,6 +125,9 @@ fn title_bar(
         ),
     ]
     .spacing(10);
+    if let Some(tunnels) = tunnels {
+        left_actions = left_actions.push(tunnels);
+    }
 
     let (size_icon, size_label) = match window_state {
         WindowState::Windowed => (Icon::Maximize, "Maximize"),
@@ -156,7 +162,7 @@ fn title_bar(
         "Manage command history",
         quiet,
     );
-    let title = row![create_actions, drag_space, history];
+    let title = row![left_actions, drag_space, history];
     #[cfg(windows)]
     let title = title.push(control(
         Icon::Update,

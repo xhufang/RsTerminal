@@ -27,6 +27,10 @@ fn focus_connection_field(previous: bool, key_path: bool) -> Task<Message> {
         fields.push(CONNECTION_KEY_PATH);
     }
     fields.push(CONNECTION_PASSWORD);
+    focus_field(fields, previous)
+}
+
+fn focus_field(fields: Vec<&'static str>, previous: bool) -> Task<Message> {
     Task::batch(
         fields.iter().enumerate().map(|(index, &id)| {
             operation::is_focused(id).map(move |focused| focused.then_some(index))
@@ -72,6 +76,30 @@ impl Workspace {
             } else {
                 Task::none()
             };
+        }
+        if let Some(dialog) = &self.tunnels.dialog {
+            use crate::model::tunnels::{Action, Field};
+            if key == Key::Named(Named::Escape) && modifiers.is_empty() {
+                return Task::done(Message::Tunnel(Action::Cancel));
+            }
+            if key == Key::Named(Named::Tab) && (modifiers - keyboard::Modifiers::SHIFT).is_empty()
+            {
+                if dialog.socks_test().is_some() {
+                    return focus_field(
+                        vec![Field::Host.id(), Field::Port.id()],
+                        modifiers.shift(),
+                    );
+                }
+                let Some(draft) = &dialog.draft else {
+                    return Task::none();
+                };
+                let mut fields = vec![Field::Name.id(), Field::Listen.id()];
+                if draft.kind != crate::storage::TunnelKind::Dynamic {
+                    fields.extend([Field::Host.id(), Field::Port.id()]);
+                }
+                return focus_field(fields, modifiers.shift());
+            }
+            return Task::none();
         }
         #[cfg(windows)]
         if let Some(state) = &self.update_dialog {

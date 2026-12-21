@@ -10,6 +10,7 @@ mod terminal_input;
 mod terminal_search;
 pub(crate) mod transfers;
 mod tree;
+pub(crate) mod tunnels;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -101,6 +102,21 @@ pub(crate) struct Profile {
 }
 
 impl Profile {
+    fn endpoint(&self) -> Result<Endpoint, String> {
+        let connection = &self.connection;
+        let secret = self.secret()?;
+        if connection.auth.needs_secret() && secret.0.is_empty() {
+            return Err("Enter the SSH password in Edit connection.".into());
+        }
+        Ok(Endpoint {
+            host: connection.host.clone(),
+            port: connection.port,
+            user: connection.user.clone(),
+            auth: connection.auth.clone(),
+            secret,
+        })
+    }
+
     fn secret(&self) -> Result<Password, String> {
         if !self.secret.0.is_empty() {
             return Ok(self.secret.clone());
@@ -378,6 +394,17 @@ pub(crate) struct ConnectionDraft {
 }
 
 impl ConnectionDraft {
+    pub fn changes_tunnel_account(&self) -> bool {
+        self.original.as_ref().is_some_and(|old| {
+            !old.tunnels.is_empty()
+                && self.endpoint().is_some_and(|new| {
+                    !old.host.eq_ignore_ascii_case(&new.host)
+                        || old.port != new.port
+                        || old.user != new.user
+                })
+        })
+    }
+
     pub fn change(&mut self, field: Field, value: String) {
         let input = match field {
             Field::Name => &mut self.name,
@@ -548,6 +575,7 @@ pub(crate) struct Workspace {
     pub file_menu: Option<FileMenu>,
     pub file_form: Option<FileForm>,
     pub transfers: transfers::TransferManager,
+    pub tunnels: tunnels::Manager,
     pub remote_editor: Option<RemoteEditor>,
     #[cfg(windows)]
     pub file_drop: crate::file_drop::DropArea,
@@ -581,6 +609,7 @@ impl Workspace {
         };
         let file_panel = storage::load_file_panel_state();
         let sidebar = storage::SidebarState::load(DEFAULT_SIDEBAR_WIDTH);
+        let tunnels = tunnels::Manager::new(&profiles);
         Self {
             groups,
             profiles,
@@ -644,6 +673,7 @@ impl Workspace {
             file_menu: None,
             file_form: None,
             transfers: transfers::TransferManager::default(),
+            tunnels,
             remote_editor: None,
             #[cfg(windows)]
             file_drop: crate::file_drop::DropArea::default(),
@@ -846,17 +876,7 @@ impl Workspace {
         };
         let mut start = || -> Result<ssh::Tab, String> {
             let connection = &profile.connection;
-            let secret = profile.secret()?;
-            if connection.auth.needs_secret() && secret.0.is_empty() {
-                return Err("Enter the SSH password in Edit connection.".into());
-            }
-            let endpoint = Endpoint {
-                host: connection.host.clone(),
-                port: connection.port,
-                user: connection.user.clone(),
-                auth: connection.auth.clone(),
-                secret,
-            };
+            let endpoint = profile.endpoint()?;
             let root = self
                 .store
                 .as_ref()
@@ -899,6 +919,7 @@ impl Workspace {
         });
         self.trust.retain(|prompt| {
             self.test.as_ref().is_some_and(|(id, _)| *id == prompt.id)
+                || self.tunnels.uses_transport(prompt.id)
                 || self.sessions.values().any(|session| {
                     session
                         .tab
@@ -956,7 +977,8 @@ impl Workspace {
                 }
             }
             ssh::Event::Verify(prompt) => {
-                let mut waiting = self.test.as_ref().is_some_and(|(id, _)| *id == prompt.id);
+                let mut waiting = self.test.as_ref().is_some_and(|(id, _)| *id == prompt.id)
+                    || self.tunnels.uses_transport(prompt.id);
                 // Multiple tabs can be blocked on the same host key decision.
                 for session in self.sessions.values().filter(|session| {
                     session
@@ -970,6 +992,9 @@ impl Workspace {
                 if waiting {
                     self.trust.push_back(prompt);
                 } else {
+                    // A target check alone never grants trust to a new SSH host.
+                    self.tunnels.unverified_host(prompt.id);
+                    self.sync_tunnel_stats();
                     prompt.respond(false);
                 }
             }
@@ -986,7 +1011,12 @@ impl Workspace {
                     }
                 }
             }
+            ssh::Event::Tunnel(update) => self.tunnels.update(update),
+            ssh::Event::TunnelTested(id, result) => self.tunnels.test_finished(id, result),
+            ssh::Event::TunnelTick => {}
             ssh::Event::TransportClosed(id, result) => {
+                self.tunnels.disconnected(id, result.as_ref().err());
+                let result = result.map_err(|error| error.message);
                 for session in self.sessions.values_mut() {
                     if let Some(tab) = &session.tab
                         && tab.transport_id() == id
@@ -1011,6 +1041,10 @@ impl Workspace {
                 }
                 session.status = SessionStatus::Connected;
                 session.restore_directory();
+                if let (Some(profile), Some(tab)) = (session.ssh_profile(), &session.tab) {
+                    let transport = tab.transport_id();
+                    self.start_profile_tunnels(profile, transport);
+                }
                 self.remote_editor_session_ready(id);
                 self.refresh_active_files();
             }
@@ -1245,7 +1279,7 @@ impl Workspace {
                 }
             };
         let name = draft.name.trim();
-        let connection = Connection {
+        let mut connection = Connection {
             id: original.map_or_else(Uuid::new_v4, |connection| connection.id),
             group_id: group.map(|id| self.groups[id].id),
             name: if name.is_empty() {
@@ -1260,6 +1294,10 @@ impl Workspace {
             credential_id,
             follow_terminal_directory: target
                 .is_some_and(|id| self.profiles[id].connection.follow_terminal_directory),
+            tunnels: original.map(|old| old.tunnels.clone()).unwrap_or_default(),
+            invalid_tunnels: original
+                .map(|old| old.invalid_tunnels.clone())
+                .unwrap_or_default(),
         };
         let restart = !same_endpoint || !draft.password.0.is_empty();
         let same_account = original.is_some_and(|old| {
@@ -1267,6 +1305,11 @@ impl Workspace {
                 && old.port == connection.port
                 && old.user == connection.user
         });
+        if !same_account {
+            for rule in &mut connection.tunnels {
+                rule.auto_start = false;
+            }
+        }
         if let Err(error) = self.persist(Some((target, &connection))) {
             if add_group {
                 self.groups.pop();
@@ -1296,6 +1339,9 @@ impl Workspace {
             self.expand_group_path(group);
         }
         if restart && target.is_some() {
+            self.tunnels
+                .reset(&self.profiles[id].connection, same_account);
+            self.sync_tunnel_stats();
             let mut restarting = Vec::new();
             for (&tab_id, session) in &mut self.sessions {
                 if session.target == SessionTarget::Ssh(id) {

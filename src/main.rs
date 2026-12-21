@@ -262,6 +262,7 @@ pub(crate) enum Message {
     ResizePanes(Uuid, f32),
     DragTab(Option<usize>),
     Transfer(model::transfers::TransferAction),
+    Tunnel(model::tunnels::Action),
     RestoreFileScroll(Uuid),
     OpenTerminalLink {
         session: usize,
@@ -407,6 +408,10 @@ impl Workspace {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(message, Message::Ssh(ssh::Event::TunnelTick)) {
+            self.tunnel_tick();
+            return Task::none();
+        }
         #[cfg(windows)]
         if self.window_transition.is_some() && matches!(message, Message::RefreshWindowState(_)) {
             // WindowTransitionFinished reads the final native state once.
@@ -936,9 +941,20 @@ impl Workspace {
                         | ssh::Event::FileOperationFinished(..)
                         | ssh::Event::DirectoryCreated(..)
                         | ssh::Event::Closed(..)
+                        | ssh::Event::Tunnel(..)
                         | ssh::Event::TransportClosed(..)
                 );
+                let refresh_tunnels = matches!(
+                    &event,
+                    ssh::Event::Tunnel(..)
+                        | ssh::Event::TunnelTested(..)
+                        | ssh::Event::TransportClosed(..)
+                        | ssh::Event::Ready(_)
+                );
                 let task = self.ssh_event(event);
+                if refresh_tunnels {
+                    self.sync_tunnel_stats();
+                }
                 if refresh_close {
                     self.refresh_close_prompt();
                 }
@@ -976,6 +992,7 @@ impl Workspace {
                 self.group_layout.resize(divider, ratio);
             }
             Message::Transfer(action) => return self.transfer_action(action),
+            Message::Tunnel(action) => return self.tunnel_action(action),
             Message::RestoreFileScroll(listing) => {
                 if let Some(session) = self.active.and_then(|id| self.sessions.get(&id))
                     && session
@@ -1184,6 +1201,9 @@ impl Workspace {
                 self.open_editor(Some(id), None);
                 operation::focus(CONNECTION_NAME)
             }
+            (TreeIndex::Connection(id), TreeAction::Tunnels) => {
+                self.tunnel_action(model::tunnels::Action::Open(Some(id)))
+            }
             (_, TreeAction::Move) => {
                 self.open_move(menu.target);
                 operation::focus(TERMINAL_FOCUS)
@@ -1192,7 +1212,8 @@ impl Workspace {
                 self.open_delete(menu.target);
                 operation::focus(TERMINAL_FOCUS)
             }
-            (TreeIndex::Connection(_), TreeAction::NewGroup | TreeAction::NewConnection) => {
+            (TreeIndex::Connection(_), TreeAction::NewGroup | TreeAction::NewConnection)
+            | (TreeIndex::Group(_), TreeAction::Tunnels) => {
                 self.terminal_focused = self.active.is_some();
                 Task::none()
             }
