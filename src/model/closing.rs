@@ -79,6 +79,12 @@ impl Workspace {
                         .flat_map(|g| g.tabs.iter().map(|tab| tab.id))
                         .collect::<Vec<_>>(),
                 );
+                let tunnels = self.tunnels.active_count();
+                if tunnels == 1 {
+                    warnings.push("Closing RsTerminal stops the active SSH tunnel.".into());
+                } else if tunnels > 1 {
+                    warnings.push(format!("Closing RsTerminal stops {tunnels} SSH tunnels."));
+                }
                 if self
                     .terminal_send_dialog
                     .as_ref()

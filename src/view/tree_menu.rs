@@ -41,6 +41,7 @@ pub(super) fn menu(menu: TreeMenu, colors: &'static Colors) -> Element<'static, 
         ],
         TreeTarget::Connection(_) => &[
             (Icon::Edit, "Edit", TreeAction::Edit),
+            (Icon::Link, "SSH tunnels", TreeAction::Tunnels),
             (Icon::Move, "Move to…", TreeAction::Move),
             (Icon::Trash, "Delete…", TreeAction::Delete),
         ],

@@ -15,6 +15,7 @@ pub(crate) enum TreeTarget {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TreeAction {
     Edit,
+    Tunnels,
     NewGroup,
     NewConnection,
     Move,
@@ -103,6 +104,7 @@ impl Workspace {
 
     pub fn can_manage_tree(&self) -> bool {
         self.store.is_some()
+            && self.tunnels.dialog.is_none()
             && self.command_history_dialog.is_none()
             && self.editor.is_none()
             && self.group_draft.is_none()
@@ -192,11 +194,28 @@ impl Workspace {
         let removal = self.removal(index);
         let connections = removal.profiles.iter().filter(|&&removed| removed).count();
         let closing = self.removed_sessions(&removal);
+        let mut warnings = self.session_warnings(&closing);
+        let tunnels: usize = self
+            .profiles
+            .iter()
+            .zip(&removal.profiles)
+            .filter(|(_, removed)| **removed)
+            .map(|(profile, _)| {
+                profile.connection.tunnels.len() + profile.connection.invalid_tunnels.len()
+            })
+            .sum();
+        if tunnels == 1 {
+            warnings.push("This also stops and deletes the saved SSH tunnel.".into());
+        } else if tunnels > 1 {
+            warnings.push(format!(
+                "This also stops and deletes {tunnels} SSH tunnels."
+            ));
+        }
         self.management = Some(Management::Delete(DeleteDraft {
             target,
             name,
             connections,
-            warnings: self.session_warnings(&closing),
+            warnings,
             error: None,
         }));
     }
@@ -373,6 +392,12 @@ impl Workspace {
             .collect();
 
         self.write_config(config)?;
+        for (profile, &removed) in self.profiles.iter().zip(&removal.profiles) {
+            if removed {
+                self.tunnels.remove_connection(&profile.connection);
+            }
+        }
+        self.sync_tunnel_stats();
         self.close_sessions(self.removed_sessions(&removal));
 
         retain_unmarked(&mut self.groups, &removal.groups);

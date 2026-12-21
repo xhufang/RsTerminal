@@ -1,3 +1,5 @@
+pub(crate) mod tunnels;
+
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -38,7 +40,10 @@ pub(crate) type Events = ui::UnboundedSender<Event>;
 pub(crate) enum Event {
     Verify(TrustPrompt),
     TestFinished(Uuid, Result<(), String>),
-    TransportClosed(Uuid, Result<(), String>),
+    TransportClosed(Uuid, Result<(), TransportError>),
+    Tunnel(tunnels::Update),
+    TunnelTested(Uuid, Result<Duration, String>),
+    TunnelTick,
     Ready(Uuid),
     Redraw(Uuid),
     CommandHistoryChanged(HistorySource),
@@ -52,6 +57,51 @@ pub(crate) enum Event {
     FileOperationFinished(Uuid, Uuid, Result<files::FileNotice, String>),
     RemoteFileEdited(Uuid, Uuid, Result<RemoteFileResult, String>),
     Closed(Uuid, Result<(), String>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TransportError {
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl TransportError {
+    fn network(error: impl ToString) -> Self {
+        Self {
+            message: error.to_string(),
+            retryable: true,
+        }
+    }
+
+    // A host-key decision, a bad credential or an incompatible SSH server
+    // requires user action. Only retry identifiable network failures.
+    fn ssh(error: Error) -> Self {
+        let retryable = matches!(
+            error.downcast_ref::<russh::Error>(),
+            Some(
+                russh::Error::IO(_)
+                    | russh::Error::SendError
+                    | russh::Error::Disconnect
+                    | russh::Error::HUP
+                    | russh::Error::ConnectionTimeout
+                    | russh::Error::KeepaliveTimeout
+                    | russh::Error::InactivityTimeout
+            )
+        ) || error.downcast_ref::<io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::TimedOut
+            )
+        });
+        Self {
+            message: error.to_string(),
+            retryable,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -108,7 +158,10 @@ impl Runtime {
         self.handle
             .spawn(async move {
                 let result: Result<(), Error> = async {
-                    let session = connect(id, &endpoint, root, events.clone()).await?;
+                    let session = connect(id, &endpoint, root, events.clone())
+                        .await
+                        .map_err(|error| error.message)?
+                        .session;
                     let mut channel = channel(&session).await?;
                     let result = start_shell(&mut channel, Size::default(), None).await;
                     let _ = timeout(NETWORK_TIMEOUT, channel.close()).await;
@@ -143,6 +196,11 @@ impl Runtime {
         size: Size,
         screen: Arc<Terminal>,
     ) -> Result<Tab, String> {
+        self.transport(endpoint, root, events)
+            .open_tab(size, screen)
+    }
+
+    fn transport(&mut self, endpoint: Endpoint, root: PathBuf, events: Events) -> Arc<Transport> {
         self.transports
             .retain(|transport| transport.strong_count() > 0);
         let existing = self
@@ -150,7 +208,7 @@ impl Runtime {
             .iter()
             .filter_map(Weak::upgrade)
             .find(|transport| transport.endpoint == endpoint && !transport.open.is_closed());
-        let transport = existing.unwrap_or_else(|| {
+        existing.unwrap_or_else(|| {
             let (open, requests) = mpsc::unbounded_channel();
             let (list, listings) = mpsc::unbounded_channel();
             let (shutdown, stopped) = oneshot::channel();
@@ -160,9 +218,7 @@ impl Runtime {
                 tokio::select! {
                     _ = stopped => {}
                     result = transport_loop(id, connection, root, events.clone(), requests, listings) => {
-                        let _ = events.unbounded_send(Event::TransportClosed(
-                            id, result.map_err(|error| error.to_string()),
-                        ));
+                        let _ = events.unbounded_send(Event::TransportClosed(id, result));
                     }
                 }
             });
@@ -175,8 +231,7 @@ impl Runtime {
             });
             self.transports.push(Arc::downgrade(&transport));
             transport
-        });
-        transport.open_tab(size, screen)
+        })
     }
 }
 
@@ -330,6 +385,8 @@ impl Tab {
 enum Request {
     Shell(Open),
     Directory(DirectoryRequest),
+    Tunnel(tunnels::Request),
+    TestTunnel(tunnels::TestRequest),
 }
 
 struct ListRequest {
@@ -434,15 +491,24 @@ async fn transport_loop(
     events: Events,
     mut requests: mpsc::UnboundedReceiver<Request>,
     listings: mpsc::UnboundedReceiver<ListRequest>,
-) -> Result<(), Error> {
-    let mut session = connect(id, &endpoint, root, events.clone()).await?;
+) -> Result<(), TransportError> {
+    let Connected {
+        session,
+        routes,
+        mut disconnected,
+    } = connect(id, &endpoint, root, events.clone()).await?;
+    let session = Arc::new(session);
+    let mut tunnels = tokio::task::JoinSet::new();
     drop(endpoint);
     let (open_browser, mut browser_requests) = mpsc::channel::<ChannelReply>(1);
     let browser_channel = Mutex::new(None);
     let dispatch = async {
         loop {
             tokio::select! {
-                result = &mut session => return result,
+                result = &mut disconnected => {
+                    return result.map_err(TransportError::network)?.map_err(TransportError::ssh);
+                }
+                Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {}
                 Some(reply) = browser_requests.recv() => {
                     let _ = reply.send(channel(&session).await);
                 }
@@ -453,6 +519,12 @@ async fn transport_loop(
                     };
                     let events = events.clone();
                     match request {
+                        Request::Tunnel(request) => {
+                            tunnels.spawn(request.run(session.clone(), routes.clone(), events));
+                        }
+                        Request::TestTunnel(test) => {
+                            tunnels.spawn(test.run(Some(session.clone()), events));
+                        }
                         Request::Shell(mut request) => {
                             let channel = tokio::select! {
                                 _ = &mut request.cancel => continue,
@@ -895,18 +967,25 @@ async fn within<T, E: Into<Error>>(
         .map_err(|error| format!("{action}: {}", error.into()).into())
 }
 
+struct Connected {
+    session: Session,
+    routes: tunnels::Routes,
+    disconnected: oneshot::Receiver<Result<(), Error>>,
+}
+
 async fn connect(
     id: Uuid,
     endpoint: &Endpoint,
     root: PathBuf,
     events: Events,
-) -> Result<Session, Error> {
+) -> Result<Connected, TransportError> {
     let stream = within(
         "Connecting to the host",
         TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
     )
-    .await?;
-    stream.set_nodelay(true)?;
+    .await
+    .map_err(TransportError::network)?;
+    stream.set_nodelay(true).map_err(TransportError::network)?;
     let config = client::Config {
         channel_buffer_size: 128,
         // Russh refreshes the receive window below half of its initial size.
@@ -915,7 +994,11 @@ async fn connect(
         keepalive_max: 3,
         ..client::Config::default()
     };
+    let routes = tunnels::Routes::default();
+    let (closed, disconnected) = oneshot::channel();
     let handler = VerifyHost {
+        routes: routes.clone(),
+        closed: Some(closed),
         id,
         root,
         events,
@@ -932,9 +1015,21 @@ async fn connect(
         client::connect_stream(Arc::new(config), stream, handler),
     )
     .await
-    .map_err(|_| "SSH handshake timed out")??;
-    within("SSH authentication", authenticate(&mut session, endpoint)).await?;
-    Ok(session)
+    .map_err(|_| TransportError::network("SSH handshake timed out"))?
+    .map_err(TransportError::ssh)?;
+    timeout(NETWORK_TIMEOUT, authenticate(&mut session, endpoint))
+        .await
+        .map_err(|_| TransportError::network("SSH authentication timed out"))?
+        .map_err(|error| {
+            let mut failure = TransportError::ssh(error);
+            failure.message = format!("SSH authentication: {}", failure.message);
+            failure
+        })?;
+    Ok(Connected {
+        session,
+        routes,
+        disconnected,
+    })
 }
 
 async fn authenticate(session: &mut Session, endpoint: &Endpoint) -> Result<(), Error> {
@@ -977,6 +1072,8 @@ async fn authenticate(session: &mut Session, endpoint: &Endpoint) -> Result<(), 
 }
 
 struct VerifyHost {
+    routes: tunnels::Routes,
+    closed: Option<oneshot::Sender<Result<(), Error>>>,
     id: Uuid,
     root: PathBuf,
     events: Events,
@@ -987,6 +1084,38 @@ struct VerifyHost {
 
 impl Handler for VerifyHost {
     type Error = Error;
+
+    // The handle is shared by independent channel opens, so it cannot also
+    // be polled mutably as a Future by the transport loop.
+    async fn disconnected(&mut self, reason: client::DisconnectReason<Error>) -> Result<(), Error> {
+        if let Some(closed) = self.closed.take() {
+            let _ = closed.send(match reason {
+                client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+                client::DisconnectReason::Error(error) => Err(error),
+            });
+        }
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Shell,
+        connected_address: &str,
+        connected_port: u32,
+        originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Error> {
+        self.routes.incoming(
+            connected_address,
+            connected_port,
+            originator_address,
+            channel,
+            reply,
+        );
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,

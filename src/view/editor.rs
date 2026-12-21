@@ -582,6 +582,12 @@ pub(super) fn connection_editor<'a>(
         );
     }
     form = form.push(labeled("Group", group));
+    if draft.changes_tunnel_account() {
+        form = form.push(
+            interface_text("Changing the SSH server or username stops this connection's tunnels and turns off their automatic start.")
+                .color(colors.validation),
+        );
+    }
     if draft.port_number().is_none() {
         form = form.push(interface_text("Enter a port from 1 to 65535").color(colors.validation));
     }
@@ -878,7 +884,7 @@ pub(super) fn dialog_actions<'a>(
     .spacing(8)
 }
 
-fn labeled<'a>(
+pub(super) fn labeled<'a>(
     label: &'static str,
     control: impl Into<Element<'a, Message>>,
 ) -> Column<'a, Message> {
