@@ -36,9 +36,10 @@ Name: "{autodesktop}\RsTerminal"; Filename: "{app}\rs-terminal.exe"; Tasks: desk
 Filename: "{app}\rs-terminal.exe"; Description: "{cm:LaunchProgram,RsTerminal}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Command: String;
 begin
