@@ -13,12 +13,12 @@ use crate::files::{
     self, BrowseResult, FileNotice, LinkOperation, LinkRequest, LinkResolution, Listing, ROOT,
     RevealReason,
 };
+use crate::i18n::tr;
 use crate::ssh::Tab;
 use crate::terminal::SourceLocation;
 
 const MIN_LIST_HEIGHT: f32 = 48.0;
 const MIN_COLUMN_WIDTHS: [f32; 6] = [88.0, 148.0, 74.0, 64.0, 92.0, 72.0];
-const DEFAULT_DIRECTORY_PERMISSIONS: &str = "0755";
 
 #[derive(Clone, Debug)]
 pub(crate) enum FileAction {
@@ -142,13 +142,7 @@ impl DirectoryDraft {
     }
 
     pub fn mode(&self) -> Option<u32> {
-        let value = self.permissions.trim();
-        if !(3..=4).contains(&value.len())
-            || !value.bytes().all(|digit| (b'0'..=b'7').contains(&digit))
-        {
-            return None;
-        }
-        u32::from_str_radix(value, 8).ok()
+        files::directory_mode(&self.permissions)
     }
 }
 
@@ -157,6 +151,7 @@ pub(crate) struct Browser {
     pub(super) changes: HashMap<Uuid, super::file_menu::PendingChange>,
     pub change_errors: std::collections::VecDeque<(String, String)>,
     pub listing: Option<(Uuid, Arc<Listing>)>,
+    options: files::ListingOptions,
     directory: BrowseState,
     link: BrowseState,
     pub first_row: usize,
@@ -262,6 +257,19 @@ struct Pending {
 }
 
 impl Browser {
+    pub(super) fn configure(&mut self, options: files::ListingOptions) {
+        if self.options == options {
+            return;
+        }
+        self.options = options;
+        if let Some((_, listing)) = &mut self.listing {
+            listing.apply_options(options, None);
+            // Selections and queued pointer events refer to the previous row order.
+            self.selection = None;
+            self.reset_scroll();
+        }
+    }
+
     pub(super) fn disconnect(&mut self) {
         // Keep only a path verified by a previous listing. Never reuse entries,
         // selections or outstanding requests from the old SSH channel.
@@ -410,7 +418,13 @@ impl Browser {
         };
         *state = BrowseState::default();
         let id = Uuid::new_v4();
-        match tab.browse(id, path.clone(), link, mode == BrowseMode::Restore) {
+        match tab.browse(
+            id,
+            path.clone(),
+            link,
+            mode == BrowseMode::Restore,
+            self.options,
+        ) {
             Ok(cancel) => {
                 state.pending = Some(Pending {
                     id,
@@ -629,7 +643,13 @@ impl Workspace {
                     self.open_remote_editor(target, Some((file, location)));
                 }
             }
-            Ok(BrowseResult::Directory { listing, reveal }) => {
+            Ok(BrowseResult::Directory {
+                mut listing,
+                reveal,
+            }) => {
+                listing.apply_options(files.options, reveal.map(|(index, _)| index));
+                let reveal = reveal
+                    .and_then(|(index, reason)| listing.row_for(index).map(|row| (row, reason)));
                 files.restore_path = None;
                 if link.is_some() {
                     // Only a confirmed directory or parent listing takes over the panel.
@@ -646,7 +666,7 @@ impl Workspace {
                 files.selection = None;
                 files.first_row = reveal.map_or(0, |(index, _)| index);
                 if let Some((index, reason)) = reveal {
-                    files.select(index, listing.entries.len(), false, Modifiers::empty());
+                    files.select(index, listing.len(), false, Modifiers::empty());
                     files.notice = match reason {
                         RevealReason::Requested => None,
                         RevealReason::TooLarge => Some(FileNotice::TooLarge),
@@ -714,7 +734,7 @@ impl Workspace {
         self.directory_draft = Some(DirectoryDraft {
             parent: listing.path.clone(),
             name: String::new(),
-            permissions: DEFAULT_DIRECTORY_PERMISSIONS.into(),
+            permissions: self.sftp_settings.directory_permissions.clone(),
             error: None,
             tab: tab.id,
         });
@@ -766,7 +786,7 @@ impl Workspace {
             .transfers
             .busy(&self.sessions, tab, std::slice::from_ref(&path))
         {
-            draft.error = Some("This path is in use by another file operation.".into());
+            draft.error = Some(tr("This path is in use by another file operation.").into());
             return;
         }
         match tab.create_directory(id, path.clone(), mode) {
@@ -785,7 +805,7 @@ impl Workspace {
         if let Some(draft) = &mut self.directory_draft
             && Self::directory_tab(&self.sessions, draft.tab).is_none()
         {
-            draft.error = Some("SSH session closed".into());
+            draft.error = Some(tr("SSH session closed").into());
         }
     }
 
@@ -839,6 +859,10 @@ impl Workspace {
             FileAction::TogglePanel => {
                 self.files_expanded = !self.files_expanded;
                 self.file_path_input = None;
+                #[cfg(windows)]
+                if !self.files_expanded {
+                    self.file_drop.clear();
+                }
                 if let Some(session) = self.active.and_then(|id| self.sessions.get_mut(&id)) {
                     if !self.files_expanded {
                         session.files.cancel_link();
@@ -919,21 +943,21 @@ impl Workspace {
             } => {
                 if let Some((id, current)) = current
                     && *id == listing
-                    && entry <= current.entries.len()
+                    && entry <= current.len()
                 {
-                    files.select(entry, current.entries.len(), dragging, modifiers);
+                    files.select(entry, current.len(), dragging, modifiers);
                 }
                 None
             }
             FileAction::ExtendSelection { listing, entry } => {
                 if let Some((id, current)) = current
                     && *id == listing
-                    && entry <= current.entries.len()
+                    && entry <= current.len()
                     && let Some(selection) = &mut files.selection
                     && selection.drag_end.is_some_and(|end| end != entry)
                 {
                     selection.drag_end = Some(entry);
-                    selection.replace_range(selection.range_to(entry, current.entries.len()));
+                    selection.replace_range(selection.range_to(entry, current.len()));
                 }
                 None
             }
@@ -953,7 +977,7 @@ impl Workspace {
                 else {
                     return;
                 };
-                let Some(entry) = listing.entries.get(entry) else {
+                let Some(entry) = listing.get(entry) else {
                     return;
                 };
                 if entry.kind == files::Kind::File {

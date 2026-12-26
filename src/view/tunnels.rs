@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::{clipped_text, control, editor, files::size_label, horizontal_rule};
 use crate::Message;
+use crate::i18n::{tr, tr_format};
 use crate::icons::Icon;
 use crate::model::Workspace;
 use crate::model::tunnels::{
@@ -19,16 +20,6 @@ use crate::style::*;
 
 fn message(action: Action) -> Message {
     Message::Tunnel(action)
-}
-
-impl fmt::Display for TunnelKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Local => "Local",
-            Self::Remote => "Remote",
-            Self::Dynamic => "SOCKS5",
-        })
-    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -43,6 +34,7 @@ impl fmt::Display for Choice {
 pub(super) fn toolbar_button(
     manager: &Manager,
     colors: &'static Colors,
+    compact: bool,
 ) -> Element<'static, Message> {
     let states = &manager.states;
     let skipped = manager.skipped;
@@ -64,12 +56,15 @@ pub(super) fn toolbar_button(
             _ => {}
         }
     }
-    let mut details = format!("SSH tunnels · {listening} listening");
+    let mut details = tr_format!(
+        "SSH tunnels · {listening} listening",
+        "SSH 隧道 · {listening} 个正在监听"
+    );
     for (count, status) in [
-        (degraded, "degraded"),
-        (reconnecting, "reconnecting"),
-        (failed, "failed"),
-        (skipped, "skipped"),
+        (degraded, tr("degraded")),
+        (reconnecting, tr("reconnecting")),
+        (failed, tr("failed")),
+        (skipped, tr("skipped")),
     ] {
         if count > 0 {
             details.push_str(&format!(" · {count} {status}"));
@@ -82,27 +77,24 @@ pub(super) fn toolbar_button(
     } else if listening > 0 {
         colors.online
     } else {
-        details = "Manage SSH tunnels".into();
+        details = tr("Manage SSH tunnels").into();
         colors.ink
     };
     let label = if skipped > 0 && states.is_empty() {
-        "Tunnels (!)".to_owned()
+        tr("Tunnels (!)").to_owned()
     } else if states.is_empty() {
-        "Tunnels".to_owned()
+        tr("Tunnels").to_owned()
     } else {
-        format!("Tunnels ({listening})")
+        tr_format!("Tunnels ({listening})", "隧道 ({listening})")
     };
-    let action = button(
-        row![
-            Icon::Link.draw(color).width(17).height(17),
-            interface_text(label).color(color),
-        ]
-        .spacing(7)
-        .align_y(Alignment::Center),
-    )
-    .padding([6, 8])
-    .style(quiet)
-    .on_press(message(Action::Open(None)));
+    let mut content = row![Icon::Link.draw(color).width(17).height(17)];
+    if !compact {
+        content = content.push(interface_text(label).color(interface_ink(color)));
+    }
+    let action = button(content.spacing(7).align_y(Alignment::Center))
+        .padding([6, 8])
+        .style(quiet)
+        .on_press(message(Action::Open(None)));
     tooltip(
         action,
         interface_text(details).size(12).color(colors.tooltip_ink),
@@ -134,7 +126,12 @@ pub(super) fn center<'a>(
         && let Some(rule) = connection.tunnels.iter().find(|rule| rule.id == id)
     {
         let mut content = column![
-            interface_text(format!("Remove {} from {}?", rule.name, connection.name)),
+            interface_text(tr_format!(
+                "Remove {} from {}?",
+                "从“{1}”中移除“{0}”？",
+                rule.name,
+                connection.name
+            )),
             interface_text(route(rule)).color(colors.secondary),
         ]
         .spacing(12);
@@ -142,9 +139,9 @@ pub(super) fn center<'a>(
             content = content.push(interface_text(error).color(colors.error));
         }
         return editor::dialog(
-            "Delete SSH tunnel?",
+            tr("Delete SSH tunnel?"),
             content.push(editor::dialog_actions(
-                "Delete",
+                tr("Delete"),
                 Some(message(Action::ConfirmDelete)),
                 message(Action::Cancel),
                 danger,
@@ -169,10 +166,13 @@ pub(super) fn center<'a>(
                 .count();
             let mut label = format!("{}  ·  {}", conn.name, conn.address());
             if running > 0 {
-                label.push_str(&format!("  ·  {running} listening"));
+                label.push_str(&tr_format!(
+                    "  ·  {running} listening",
+                    "  ·  {running} 个正在监听"
+                ));
             }
             if manager.needs_attention(conn) {
-                label.push_str("  ·  Check tunnels");
+                label.push_str(tr("  ·  Check tunnels"));
             }
             Choice(index, label)
         })
@@ -183,12 +183,12 @@ pub(super) fn center<'a>(
     })
     .width(Length::Fill)
     .padding([6, 8])
-    .text_size(TERMINAL_FONT_SIZE)
+    .text_size(interface_font_size())
     .font(UI_FONT)
     .menu_style(group_menu);
     let toolbar = row![
         selector,
-        button(interface_text("New tunnel"))
+        button(interface_text(tr("New tunnel")))
             .padding([7, 12])
             .style(accent)
             .on_press(message(Action::Add)),
@@ -200,15 +200,16 @@ pub(super) fn center<'a>(
         let count = connection.invalid_tunnels.len();
         let rules = if count == 1 { "rule" } else { "rules" };
         list = list.push(
-            interface_text(format!(
-                "Skipped {count} invalid or duplicate tunnel {rules}. Saving preserves the original data in invalid_tunnels in connections.json."
+            interface_text(tr_format!(
+                "Skipped {count} invalid or duplicate tunnel {rules}. Saving preserves the original data in invalid_tunnels in connections.json.",
+                "已跳过 {count} 条无效或重复的隧道规则。保存时，原始数据将保留在 connections.json 的 invalid_tunnels 字段中。"
             ))
             .color(colors.validation),
         );
     }
     if connection.tunnels.is_empty() {
         list = list.push(
-            interface_text("Choose Local to access a service from this PC, Remote to access one from the SSH server, or Dynamic to set up a SOCKS5 proxy.")
+            interface_text(tr("Choose Local to access a service from this PC, Remote to access one from the SSH server, or Dynamic to set up a SOCKS5 proxy."))
                 .color(colors.secondary),
         );
     }
@@ -223,7 +224,7 @@ pub(super) fn center<'a>(
     let content = column![
         toolbar,
         interface_text(
-            "Tunnels stay open after you close a tab and reconnect after network interruptions. Listening means the port is open. Active means a client is connected."
+            tr("Tunnels stay open after you close a tab and reconnect after network interruptions. Listening means the port is open. Active means a client is connected.")
         )
         .color(colors.secondary),
         scrollable(list)
@@ -233,7 +234,13 @@ pub(super) fn center<'a>(
             .style(scroll_thumb),
     ]
     .spacing(12);
-    editor::dialog_panel("SSH tunnels", content, 760, message(Action::Cancel), colors)
+    editor::dialog_panel(
+        tr("SSH tunnels"),
+        content,
+        760,
+        message(Action::Cancel),
+        colors,
+    )
 }
 
 fn route(rule: &Tunnel) -> String {
@@ -242,12 +249,21 @@ fn route(rule: &Tunnel) -> String {
         Some((host, port)) => {
             let target = authority(host, *port);
             if rule.kind == TunnelKind::Remote {
-                format!("SSH server {listener}  →  This PC  →  {target}")
+                tr_format!(
+                    "SSH server {listener}  →  This PC  →  {target}",
+                    "SSH 服务器 {listener}  →  本机  →  {target}"
+                )
             } else {
-                format!("This PC {listener}  →  SSH server  →  {target}")
+                tr_format!(
+                    "This PC {listener}  →  SSH server  →  {target}",
+                    "本机 {listener}  →  SSH 服务器  →  {target}"
+                )
             }
         }
-        None => format!("This PC {listener}  →  SOCKS5 proxy via SSH"),
+        None => tr_format!(
+            "This PC {listener}  →  SOCKS5 proxy via SSH",
+            "本机 {listener}  →  通过 SSH 建立的 SOCKS5 代理"
+        ),
     }
 }
 
@@ -267,28 +283,32 @@ fn tunnel_row<'a>(
             attempt,
         }) => {
             let (count, sent, received, error) = handle.stats.snapshot();
-            stats = Some(format!(
+            stats = Some(tr_format!(
                 "Connections {count}     Sent {}     Received {}",
+                "连接数 {count}     已发送 {}     已接收 {}",
                 size_label(sent),
                 size_label(received)
             ));
             if handle.stopping() {
-                ("Stopping…", colors.secondary)
+                (tr("Stopping…"), colors.secondary)
             } else if *phase == Phase::Connecting {
                 if *attempt > 0 {
-                    ("Reconnecting…", colors.accent)
+                    (tr("Reconnecting…"), colors.accent)
                 } else {
-                    ("Connecting…", colors.accent)
+                    (tr("Connecting…"), colors.accent)
                 }
             } else if *phase == Phase::Starting {
-                ("Starting…", colors.accent)
+                (tr("Starting…"), colors.accent)
             } else if let Some(error) = error {
-                notice = Some(format!("Still listening. Last forwarding error: {error}"));
-                ("Degraded", colors.validation)
+                notice = Some(tr_format!(
+                    "Still listening. Last forwarding error: {error}",
+                    "仍在监听。上次转发错误为 {error}"
+                ));
+                (tr("Degraded"), colors.validation)
             } else if count > 0 {
-                ("Active", colors.online)
+                (tr("Connected"), colors.online)
             } else {
-                ("Listening", colors.accent)
+                (tr("Listening"), colors.accent)
             }
         }
         Some(State::Reconnecting {
@@ -300,14 +320,17 @@ fn tunnel_row<'a>(
                 .saturating_duration_since(Instant::now())
                 .as_secs_f32()
                 .ceil();
-            notice = Some(format!("{reason}. Retry {attempt} in {seconds} s."));
-            ("Reconnecting", colors.accent)
+            notice = Some(tr_format!(
+                "{reason}. Retry {attempt} in {seconds} s.",
+                "{reason}。将在 {seconds} 秒后进行第 {attempt} 次重试。"
+            ));
+            (tr("Reconnecting"), colors.accent)
         }
         Some(State::Failed(error)) => {
             notice = Some(error.clone());
-            ("Failed", colors.error)
+            (tr("Failed"), colors.error)
         }
-        None => ("Stopped", colors.secondary),
+        None => (tr("Stopped"), colors.secondary),
     };
     let active = state.is_some_and(State::active);
     let stopping = matches!(state, Some(State::Active { handle, .. }) if handle.stopping());
@@ -317,13 +340,13 @@ fn tunnel_row<'a>(
             ..surface(color)
         }),
         clipped_text(interface_text(&rule.name).color(colors.ink)),
-        interface_text(rule.kind.to_string()).color(colors.secondary),
+        interface_text(tr(rule.kind.name())).color(colors.secondary),
         interface_text(status).color(color),
     ]
     .align_y(Alignment::Center)
     .spacing(9);
     if rule.auto_start {
-        header = header.push(interface_text("Auto").color(colors.accent));
+        header = header.push(interface_text(tr("Auto")).color(colors.accent));
     }
     if !active {
         header = header
@@ -333,7 +356,7 @@ fn tunnel_row<'a>(
                 26,
                 26,
                 message(Action::Edit(id)),
-                "Edit tunnel",
+                tr("Edit tunnel"),
                 quiet,
             ))
             .push(control(
@@ -342,13 +365,13 @@ fn tunnel_row<'a>(
                 26,
                 26,
                 message(Action::Delete(id)),
-                "Delete tunnel",
+                tr("Delete tunnel"),
                 quiet,
             ));
     }
     if matches!(state, Some(State::Reconnecting { .. })) {
         header = header.push(
-            button(interface_text("Retry now"))
+            button(interface_text(tr("Retry now")))
                 .padding([5, 7])
                 .style(quiet)
                 .on_press(message(Action::Start(id))),
@@ -360,10 +383,14 @@ fn tunnel_row<'a>(
         Action::Start(id)
     };
     header = header.push(
-        button(interface_text(if active { "Stop" } else { "Start" }))
-            .padding([5, 12])
-            .style(if active { quiet } else { accent })
-            .on_press_maybe((!stopping).then(|| message(action))),
+        button(interface_text(if active {
+            tr("Stop")
+        } else {
+            tr("Start")
+        }))
+        .padding([5, 12])
+        .style(if active { quiet } else { accent })
+        .on_press_maybe((!stopping).then(|| message(action))),
     );
     let path = row![
         interface_text(route(rule))
@@ -375,7 +402,7 @@ fn tunnel_row<'a>(
             26,
             24,
             message(Action::Copy(id)),
-            "Copy listening address",
+            tr("Copy listening address"),
             quiet
         ),
         test_button(dialog, Some(id)),
@@ -401,9 +428,9 @@ fn test_button(dialog: &Dialog, rule: Option<Uuid>) -> Element<'static, Message>
     let running = dialog.testing();
     let cancel = running && dialog.test.as_ref().is_some_and(|test| test.rule == rule);
     button(interface_text(if cancel {
-        "Cancel test"
+        tr("Cancel test")
     } else {
-        "Test connection"
+        tr("Test connection")
     }))
     .padding([6, 10])
     .style(quiet)
@@ -423,9 +450,9 @@ fn test_message<'a>(
     let text = match &test.status {
         TestStatus::Idle => return None,
         TestStatus::Running(_) => interface_text(if remote {
-            "Testing the destination from this PC…"
+            tr("Testing the destination from this PC…")
         } else {
-            "Testing the destination via SSH…"
+            tr("Testing the destination via SSH…")
         })
         .color(colors.secondary),
         TestStatus::Reached(elapsed) => {
@@ -435,17 +462,23 @@ fn test_message<'a>(
                 format!("{} ms", elapsed.as_millis())
             };
             let detail = if remote {
-                format!(
-                    "TCP destination reachable from this PC · {latency}. SSH listener not tested."
+                tr_format!(
+                    "TCP destination reachable from this PC · {latency}. SSH listener not tested.",
+                    "本机可连接到 TCP 目标 · {latency}。未测试 SSH 监听端口。"
                 )
             } else {
-                format!("TCP destination reachable via SSH · {latency}")
+                tr_format!(
+                    "TCP destination reachable via SSH · {latency}",
+                    "通过 SSH 可连接到 TCP 目标 · {latency}"
+                )
             };
             interface_text(detail).color(colors.online)
         }
-        TestStatus::Unverified(reason) => {
-            interface_text(format!("Destination not tested. {reason}")).color(colors.validation)
-        }
+        TestStatus::Unverified(reason) => interface_text(tr_format!(
+            "Destination not tested. {reason}",
+            "未测试目标地址。{reason}"
+        ))
+        .color(colors.validation),
         TestStatus::Failed(reason) => interface_text(reason).color(colors.error),
     };
     Some(text.into())
@@ -460,7 +493,7 @@ fn tunnel_input<'a>(
     text_input(hint, value)
         .id(field.id())
         .font(UI_FONT)
-        .size(TERMINAL_FONT_SIZE)
+        .size(interface_font_size())
         .padding([6, 8])
         .style(connection_input)
         .on_input(move |value| message(Action::Change(field, value)))
@@ -476,10 +509,15 @@ fn destination_fields<'a>(
     row![
         editor::labeled(
             label,
-            tunnel_input(Field::Host, "Hostname or IP", &target.host, submit.clone())
+            tunnel_input(
+                Field::Host,
+                tr("Hostname or IP"),
+                &target.host,
+                submit.clone()
+            )
         ),
         editor::labeled(
-            "Destination port",
+            tr("Destination port"),
             tunnel_input(Field::Port, "8080", &target.port, submit)
         )
         .width(134),
@@ -496,13 +534,13 @@ fn socks_test<'a>(
     let submit = (!test.running()).then(|| message(Action::RunTest));
     let mut content = column![
         interface_text(format!("{}  ·  {}", connection.name, connection.address())),
-        interface_text(
+        interface_text(tr(
             "Choose a temporary TCP destination for this test. It won’t be saved with the proxy."
-        )
+        ))
         .color(colors.secondary),
         destination_fields(
             &test.target,
-            "Destination host as seen by the SSH server",
+            tr("Destination host as seen by the SSH server"),
             submit
         ),
     ]
@@ -511,13 +549,13 @@ fn socks_test<'a>(
         content = content.push(result);
     }
     let (label, action) = if test.running() {
-        ("Cancel test", Action::CancelTest)
+        (tr("Cancel test"), Action::CancelTest)
     } else {
-        ("Test connection", Action::RunTest)
+        (tr("Test connection"), Action::RunTest)
     };
     let actions = row![
         space().width(Length::Fill),
-        button(interface_text("Back"))
+        button(interface_text(tr("Back")))
             .padding([7, 10])
             .style(quiet)
             .on_press(message(Action::Cancel)),
@@ -528,7 +566,7 @@ fn socks_test<'a>(
     ]
     .spacing(8);
     editor::dialog(
-        "Test SOCKS5 destination",
+        tr("Test SOCKS5 destination"),
         content.push(actions),
         540,
         message(Action::Cancel),
@@ -546,9 +584,9 @@ fn form<'a>(
     let save = (!dialog.testing()).then(|| message(Action::Save { start: false }));
     let mut types = row![].spacing(6);
     for (kind, label) in [
-        (Local, "Local"),
-        (Remote, "Remote"),
-        (Dynamic, "Dynamic · SOCKS5"),
+        (Local, tr("Local")),
+        (Remote, tr("Remote")),
+        (Dynamic, tr("Dynamic · SOCKS5")),
     ] {
         types = types.push(
             button(interface_text(label))
@@ -559,18 +597,24 @@ fn form<'a>(
     }
     let (help, listener, placeholder) = match draft.kind {
         Local => (
-            "Let apps on this PC reach a service through the SSH server. If the service runs on that server, use 127.0.0.1 as the destination host.",
-            "Local port",
+            tr(
+                "Let apps on this PC reach a service through the SSH server. If the service runs on that server, use 127.0.0.1 as the destination host.",
+            ),
+            tr("Local port"),
             "18080",
         ),
         Remote => (
-            "Let apps on the SSH server reach a service through this PC. For a service running on this PC, leave the destination host as 127.0.0.1.",
-            "Server port",
+            tr(
+                "Let apps on the SSH server reach a service through this PC. For a service running on this PC, leave the destination host as 127.0.0.1.",
+            ),
+            tr("Server port"),
             "18080",
         ),
         Dynamic => (
-            "Route an app through the SSH server using a local SOCKS5 proxy. Supports TCP connections without proxy authentication.",
-            "Local port",
+            tr(
+                "Route an app through the SSH server using a local SOCKS5 proxy. Supports TCP connections without proxy authentication.",
+            ),
+            tr("Local port"),
             "1080",
         ),
     };
@@ -581,8 +625,13 @@ fn form<'a>(
         interface_text(help).color(colors.secondary),
         row![
             editor::labeled(
-                "Name (optional)",
-                tunnel_input(Field::Name, "e.g. Development", &draft.name, save.clone())
+                tr("Name (optional)"),
+                tunnel_input(
+                    Field::Name,
+                    tr("e.g. Development"),
+                    &draft.name,
+                    save.clone()
+                )
             ),
             editor::labeled(
                 listener,
@@ -595,9 +644,9 @@ fn form<'a>(
     .spacing(12);
     if draft.kind != Dynamic {
         let host_label = if draft.kind == Local {
-            "Destination host as seen by the SSH server"
+            tr("Destination host as seen by the SSH server")
         } else {
-            "Destination host as seen by this PC"
+            tr("Destination host as seen by this PC")
         };
         content = content.push(destination_fields(&draft.target, host_label, save.clone()));
     }
@@ -605,17 +654,26 @@ fn form<'a>(
         && port != 0
     {
         let hint = match draft.kind {
-            Local => format!("Connect your app on this PC to 127.0.0.1:{port}."),
-            Remote => format!("Connect the app on the SSH server to 127.0.0.1:{port}."),
-            Dynamic => format!("Set your app’s SOCKS5 proxy to 127.0.0.1:{port}."),
+            Local => tr_format!(
+                "Connect your app on this PC to 127.0.0.1:{port}.",
+                "请将本机应用连接到 127.0.0.1:{port}。"
+            ),
+            Remote => tr_format!(
+                "Connect the app on the SSH server to 127.0.0.1:{port}.",
+                "请将 SSH 服务器上的应用连接到 127.0.0.1:{port}。"
+            ),
+            Dynamic => tr_format!(
+                "Set your app’s SOCKS5 proxy to 127.0.0.1:{port}.",
+                "请将应用的 SOCKS5 代理设为 127.0.0.1:{port}。"
+            ),
         };
         content = content.push(interface_text(hint).color(colors.accent));
     }
     content = content.push(
         checkbox(draft.auto_start)
-            .label("Start automatically when an SSH session connects")
+            .label(tr("Start automatically when an SSH session connects"))
             .font(UI_FONT)
-            .text_size(TERMINAL_FONT_SIZE)
+            .text_size(interface_font_size())
             .size(14)
             .on_toggle(|checked| message(Action::AutoStart(checked))),
     );
@@ -630,15 +688,15 @@ fn form<'a>(
     let actions = row![
         test_button(dialog, None),
         space().width(Length::Fill),
-        button(interface_text("Cancel"))
+        button(interface_text(tr("Cancel")))
             .padding([7, 10])
             .style(quiet)
             .on_press(message(Action::Cancel)),
-        button(interface_text("Save"))
+        button(interface_text(tr("Save")))
             .padding([7, 10])
             .style(quiet)
             .on_press_maybe(save),
-        button(interface_text("Save and start"))
+        button(interface_text(tr("Save and start")))
             .padding([7, 10])
             .style(accent)
             .on_press_maybe((!dialog.testing()).then(|| message(Action::Save { start: true }))),
@@ -646,9 +704,9 @@ fn form<'a>(
     .spacing(8);
     editor::dialog(
         if draft.editing.is_some() {
-            "Edit SSH tunnel"
+            tr("Edit SSH tunnel")
         } else {
-            "New SSH tunnel"
+            tr("New SSH tunnel")
         },
         content.push(actions),
         590,

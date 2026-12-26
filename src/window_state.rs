@@ -7,15 +7,19 @@ use windows::Win32::Foundation::HWND;
 use crate::model::WindowState;
 #[cfg(windows)]
 use crate::model::Workspace;
-use crate::{INITIAL_WINDOW_SIZE, Message};
+use crate::{INITIAL_WINDOW_SIZE, Message, storage};
 
 #[cfg(windows)]
 mod animation;
 #[cfg(windows)]
 mod placement;
+#[cfg(windows)]
+mod tray;
 
 #[cfg(windows)]
 pub(crate) use animation::{FullscreenOrigin, PendingFrame};
+#[cfg(windows)]
+pub(crate) use tray::{TrayAction, hide_to_tray};
 
 #[cfg(windows)]
 #[derive(Default)]
@@ -24,18 +28,20 @@ pub(crate) struct WindowTransition {
     pub close_requested: bool,
 }
 
-pub(super) fn restore(id: window::Id) -> Task<Message> {
+pub(super) fn restore(_preferences: &mut storage::Preferences) -> Task<Message> {
     #[cfg(windows)]
-    if let Some(placement) = placement::Placement::load() {
-        return window::run(id, move |window| placement.restore(window)).then(move |restored| {
-            if restored {
-                Task::done(Message::RefreshWindowState(id))
-            } else {
-                fit_window(id)
-            }
+    if let Some(placement) = _preferences.load::<placement::Placement>(placement::FILE) {
+        return window::oldest().and_then(move |id| {
+            window::run(id, move |window| placement.restore(window)).then(move |restored| {
+                if restored {
+                    Task::done(Message::RefreshWindowState(id))
+                } else {
+                    fit_window(id)
+                }
+            })
         });
     }
-    fit_window(id)
+    window::oldest().and_then(fit_window)
 }
 
 fn fit_window(id: window::Id) -> Task<Message> {
@@ -48,23 +54,29 @@ fn fit_window(id: window::Id) -> Task<Message> {
     })
 }
 
-fn save_and_close(id: window::Id) -> Task<Message> {
+pub(crate) fn save_and_close(_preferences: &storage::Preferences) -> Task<Message> {
     #[cfg(windows)]
-    return window::mode(id).then(move |mode| {
-        if mode == window::Mode::Fullscreen {
-            window::close(id)
-        } else {
-            window::run(id, placement::capture)
-                .then(save_placement)
-                .chain(window::close(id))
-        }
-    });
-    #[cfg(not(windows))]
-    window::close(id)
+    if let Ok(file) = _preferences.writable(placement::FILE) {
+        return window::oldest().and_then(move |id| {
+            window::mode(id).then(move |mode| {
+                if mode == window::Mode::Fullscreen {
+                    window::close(id)
+                } else {
+                    window::run(id, placement::capture)
+                        .then(move |placement| save_placement(placement, file))
+                        .chain(window::close(id))
+                }
+            })
+        });
+    }
+    window::oldest().and_then(window::close)
 }
 
 #[cfg(windows)]
-fn save_placement(placement: Option<placement::Placement>) -> Task<Message> {
+fn save_placement(
+    placement: Option<placement::Placement>,
+    file: storage::WritablePreference,
+) -> Task<Message> {
     let Some(placement) = placement else {
         return Task::none();
     };
@@ -74,7 +86,9 @@ fn save_placement(placement: Option<placement::Placement>) -> Task<Message> {
     if let Err(error) = std::thread::Builder::new()
         .name("rs-terminal-window-placement".into())
         .spawn(move || {
-            placement.save();
+            if let Err(error) = file.save(&placement) {
+                eprintln!("{error}");
+            }
             let _ = done.send(());
         })
     {
@@ -99,7 +113,7 @@ impl WindowAction {
             Self::Drag => window::drag(id),
             Self::Resize(direction) => window::drag_resize(id, direction),
             Self::Minimize => window::minimize(id, true),
-            Self::Close => save_and_close(id),
+            Self::Close => window::close(id),
             #[cfg(windows)]
             Self::Fullscreen | Self::MaximizeOrRestore => {
                 read_window_state(id).map(move |current| Message::ChangeWindowState {
@@ -152,11 +166,14 @@ impl Workspace {
         // even when Windows briefly restores the window on the way to fullscreen.
         self.window_state_request += 1;
         self.window_state = target;
+        let file = if target == Fullscreen {
+            self.preferences.writable(placement::FILE).ok()
+        } else {
+            None
+        };
         window::run(id, move |window| {
             // Capture both coordinate systems before winit changes the window.
-            let placement = (target == Fullscreen)
-                .then(|| placement::capture(window))
-                .flatten();
+            let placement = file.and_then(|_| placement::capture(window));
             let preview = animation::Preview::show(window, current, target, origin);
             (placement, preview)
         })
@@ -171,9 +188,11 @@ impl Workspace {
                 Some(preview) => preview.transition(id, change),
                 None => change,
             };
-            Task::batch([transition, save_placement(placement)]).chain(Task::done(
-                Message::WindowTransitionFinished(id, next_origin),
-            ))
+            let save = file.map_or_else(Task::none, |file| save_placement(placement, file));
+            Task::batch([transition, save]).chain(Task::done(Message::WindowTransitionFinished(
+                id,
+                next_origin,
+            )))
         })
     }
 }

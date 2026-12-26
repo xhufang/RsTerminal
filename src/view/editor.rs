@@ -8,6 +8,7 @@ use iced::{Alignment, Color, Element, Length, Theme, border};
 use super::{clipped_text, files::permissions_label};
 use crate::editor_caret::with_selection_caret;
 use crate::files::path_label;
+use crate::i18n::{tr, tr_format};
 use crate::icons::Icon;
 use crate::model::{
     AuthChoice, ConnectionDraft, DeleteDraft, DirectoryDraft, Field, FileCommand, FileForm,
@@ -32,16 +33,16 @@ pub(super) fn group_dialog<'a>(
     colors: &'static Colors,
 ) -> Element<'a, Message> {
     let save = can_save.then_some(Message::SaveGroup);
-    let name = text_input("Group name", &draft.name)
+    let name = text_input(tr("Group name"), &draft.name)
         .font(UI_FONT)
         .id(GROUP_NAME)
-        .size(TERMINAL_FONT_SIZE)
+        .size(interface_font_size())
         .padding([7, 8])
         .style(connection_input)
         .on_input(Message::ChangeGroupName)
         .on_submit_maybe(save.clone());
     let editing = draft.target.is_some();
-    let mut form = column![labeled("Name", name)].spacing(12);
+    let mut form = column![labeled(tr("Name"), name)].spacing(12);
     if !editing {
         let parent = group_picker(
             state,
@@ -51,24 +52,30 @@ pub(super) fn group_dialog<'a>(
             Message::ChangeGroupParent,
             colors,
         );
-        form = form.push(labeled("Parent group", parent));
+        form = form.push(labeled(tr("Parent group"), parent));
     }
     if !draft.name.trim().is_empty() && !can_save {
         form = form.push(
-            interface_text("A group with this name already exists under this parent")
-                .color(colors.validation),
+            interface_text(tr(
+                "A group with this name already exists under this parent",
+            ))
+            .color(colors.validation),
         );
     }
     if let Some(error) = &draft.error {
         form = form.push(interface_text(error).color(colors.validation));
     }
     let action = if editing {
-        "Save changes"
+        tr("Save changes")
     } else {
-        "Create group"
+        tr("Create group")
     };
     dialog(
-        if editing { "Edit group" } else { "New group" },
+        if editing {
+            tr("Edit group")
+        } else {
+            tr("New group")
+        },
         form.push(dialog_actions(action, save, Message::CloseEditor, accent)),
         420,
         Message::CloseEditor,
@@ -82,10 +89,10 @@ pub(super) fn directory_dialog<'a>(
     colors: &'static Colors,
 ) -> Element<'a, Message> {
     let create = can_create.then_some(Message::CreateDirectory);
-    let name = text_input("Folder name", &draft.name)
+    let name = text_input(tr("Folder name"), &draft.name)
         .font(UI_FONT)
         .id(DIRECTORY_NAME)
-        .size(TERMINAL_FONT_SIZE)
+        .size(interface_font_size())
         .padding([7, 8])
         .style(connection_input)
         .on_input(Message::ChangeDirectoryName)
@@ -93,7 +100,7 @@ pub(super) fn directory_dialog<'a>(
     let permissions = text_input("0755", &draft.permissions)
         .font(UI_FONT)
         .id(DIRECTORY_PERMISSIONS)
-        .size(TERMINAL_FONT_SIZE)
+        .size(interface_font_size())
         .padding([7, 8])
         .style(connection_input)
         .on_input(Message::ChangeDirectoryPermissions)
@@ -102,9 +109,9 @@ pub(super) fn directory_dialog<'a>(
     let preview = mode.map_or_else(|| "—".into(), permissions_label);
     let mut content = column![
         interface_text(path_label(&draft.parent)).color(colors.secondary),
-        labeled("Name", name),
+        labeled(tr("Name"), name),
         labeled(
-            "Permissions (octal)",
+            tr("Permissions (octal)"),
             row![
                 permissions,
                 interface_text(preview).color(colors.secondary).width(84)
@@ -116,9 +123,9 @@ pub(super) fn directory_dialog<'a>(
     .spacing(12);
     let error = draft.error.as_deref().or_else(|| {
         if !draft.name.is_empty() && !draft.valid_name() {
-            Some("Enter a single folder name without a path separator")
+            Some(tr("Enter a single folder name without a path separator"))
         } else if mode.is_none() {
-            Some("Enter 3 or 4 octal digits, for example 0755")
+            Some(tr("Enter 3 or 4 octal digits, for example 0755"))
         } else {
             None
         }
@@ -128,9 +135,9 @@ pub(super) fn directory_dialog<'a>(
     }
     let cancel = Message::CloseDirectoryEditor;
     dialog(
-        "New folder",
+        tr("New folder"),
         content.push(dialog_actions(
-            "Create folder",
+            tr("Create folder"),
             create,
             cancel.clone(),
             accent,
@@ -148,24 +155,34 @@ pub(super) fn file_form_dialog<'a>(
 ) -> Element<'a, Message> {
     let multiple = task.target.items.len() > 1;
     let (title, confirm, field) = match task.command {
-        FileCommand::Delete if multiple => ("Delete items", "Delete", None),
-        FileCommand::Delete => ("Delete item", "Delete", None),
-        FileCommand::Rename => ("Rename item", "Rename", Some("New name")),
-        FileCommand::Move if multiple => {
-            ("Move items", "Move", Some("Remote destination directory"))
-        }
-        FileCommand::Move => ("Move item", "Move", Some("Remote destination directory")),
-        FileCommand::Upload => ("Upload items", "Choose files and folders…", None),
+        FileCommand::Delete if multiple => (tr("Delete items"), tr("Delete"), None),
+        FileCommand::Delete => (tr("Delete item"), tr("Delete"), None),
+        FileCommand::Rename => (tr("Rename item"), tr("Rename"), Some(tr("New name"))),
+        FileCommand::Move if multiple => (
+            tr("Move items"),
+            tr("Move"),
+            Some(tr("Remote destination directory")),
+        ),
+        FileCommand::Move => (
+            tr("Move item"),
+            tr("Move"),
+            Some(tr("Remote destination directory")),
+        ),
+        FileCommand::Upload => (tr("Upload items"), tr("Choose files and folders…"), None),
         FileCommand::Download => {
             let title = if multiple {
-                "Download items"
+                tr("Download items")
             } else {
-                "Download item"
+                tr("Download item")
             };
             if task.uses_native_picker() {
-                (title, "Choose location…", None)
+                (title, tr("Choose location…"), None)
             } else {
-                (title, "Download", Some("Local destination directory"))
+                (
+                    title,
+                    tr("Download"),
+                    Some(tr("Local destination directory")),
+                )
             }
         }
     };
@@ -187,7 +204,7 @@ pub(super) fn file_form_dialog<'a>(
             text_input(field, &task.value)
                 .font(UI_FONT)
                 .id(FILE_FORM_VALUE)
-                .size(TERMINAL_FONT_SIZE)
+                .size(interface_font_size())
                 .padding([7, 8])
                 .style(connection_input)
                 .on_input(Message::ChangeFileFormValue)
@@ -195,11 +212,11 @@ pub(super) fn file_form_dialog<'a>(
         ));
     } else if task.command == FileCommand::Delete {
         let message = if multiple {
-            "This will permanently delete all selected items and any folder contents."
+            tr("This will permanently delete all selected items and any folder contents.")
         } else if task.target.items[0].kind == crate::files::Kind::Directory {
-            "This will permanently delete the folder and its contents."
+            tr("This will permanently delete the folder and its contents.")
         } else {
-            "This will permanently delete the selected item."
+            tr("This will permanently delete the selected item.")
         };
         form = form.push(interface_text(message).color(colors.secondary));
     }
@@ -236,7 +253,7 @@ pub(super) fn move_dialog<'a>(
     );
     let mut form = column![
         interface_text(&draft.name).color(colors.ink),
-        labeled("Destination", destination),
+        labeled(tr("Destination"), destination),
     ]
     .spacing(12);
     if let Some(error) = &draft.error {
@@ -247,9 +264,9 @@ pub(super) fn move_dialog<'a>(
         .is_some()
         .then_some(Message::ApplyManagement);
     dialog(
-        "Move to",
+        tr("Move to"),
         form.push(dialog_actions(
-            "Move",
+            tr("Move"),
             save,
             Message::CloseManagement,
             accent,
@@ -344,7 +361,8 @@ fn group_picker<'a>(
     }
     if row_count == 0 {
         rows = rows.push(
-            container(interface_text("No matching groups").color(colors.secondary)).padding([5, 8]),
+            container(interface_text(tr("No matching groups")).color(colors.secondary))
+                .padding([5, 8]),
         );
         row_count = 1;
     }
@@ -401,26 +419,29 @@ pub(super) fn delete_dialog<'a>(
 ) -> Element<'a, Message> {
     let group = matches!(draft.target, TreeTarget::Group(_));
     let title = if group {
-        "Delete group?"
+        tr("Delete group?")
     } else {
-        "Delete connection?"
+        tr("Delete connection?")
     };
     let mut form = column![interface_text(&draft.name).color(colors.ink)].spacing(12);
     if group {
         form = form.push(interface_text(
-            "This also deletes all subgroups and every saved connection in this group or its subgroups."
+            tr("This also deletes all subgroups and every saved connection in this group or its subgroups.")
         ).color(colors.error));
         form = form.push(
-            interface_text(format!(
+            interface_text(tr_format!(
                 "Saved connections to delete ({})",
+                "将删除的已保存连接（{}）",
                 draft.connections
             ))
             .color(colors.secondary),
         );
     } else {
         form = form.push(
-            interface_text("This removes the saved connection and closes all its tabs.")
-                .color(colors.secondary),
+            interface_text(tr(
+                "This removes the saved connection and closes all its tabs.",
+            ))
+            .color(colors.secondary),
         );
     }
     for warning in &draft.warnings {
@@ -432,7 +453,7 @@ pub(super) fn delete_dialog<'a>(
     dialog(
         title,
         form.push(dialog_actions(
-            "Delete",
+            tr("Delete"),
             Some(Message::ApplyManagement),
             Message::CloseManagement,
             danger,
@@ -453,9 +474,9 @@ pub(super) fn connection_editor<'a>(
     let enabled = draft.can_submit() && !testing;
     let save = enabled.then_some(Message::SaveConnection);
     let test = button(interface_text(if testing {
-        "Testing…"
+        tr("Testing…")
     } else {
-        "Test connection"
+        tr("Test connection")
     }))
     .padding([7, 10])
     .style(quiet)
@@ -463,15 +484,15 @@ pub(super) fn connection_editor<'a>(
     let input = |field, placeholder: &str, value: &str| {
         text_input(placeholder, value)
             .font(UI_FONT)
-            .size(TERMINAL_FONT_SIZE)
+            .size(interface_font_size())
             .padding([6, 8])
             .style(connection_input)
             .on_input(move |value| Message::ChangeField(field, value))
             .on_submit_maybe(save.clone())
     };
-    let group_input = text_input("Choose or enter a group", draft.group.label())
+    let group_input = text_input(tr("Choose or enter a group"), draft.group.label())
         .font(UI_FONT)
-        .size(TERMINAL_FONT_SIZE)
+        .size(interface_font_size())
         .padding([6, 8])
         .style(connection_input)
         .on_input(|value| Message::ChangeConnectionGroup(GroupChoice::Named(value)));
@@ -481,7 +502,7 @@ pub(super) fn connection_editor<'a>(
         Icon::Down
     };
     let browse = button(
-        row![interface_text("Browse"), arrow.draw(colors.tool)]
+        row![interface_text(tr("Browse")), arrow.draw(colors.tool)]
             .spacing(6)
             .align_y(Alignment::Center),
     )
@@ -508,27 +529,27 @@ pub(super) fn connection_editor<'a>(
     }
     let host = draft.host.trim();
     let name_placeholder = if host.is_empty() {
-        "Defaults to IP or hostname"
+        tr("Defaults to IP or hostname")
     } else {
         host
     };
 
     let mut form = column![
         labeled(
-            "Name",
+            tr("Name"),
             input(Field::Name, name_placeholder, &draft.name).id(CONNECTION_NAME)
         ),
         labeled(
-            "Host",
-            input(Field::Host, "Hostname or IP address", &draft.host).id(CONNECTION_HOST)
+            tr("Host"),
+            input(Field::Host, tr("Hostname or IP address"), &draft.host).id(CONNECTION_HOST)
         ),
         row![
             labeled(
-                "Username",
-                input(Field::User, "Username", &draft.user).id(CONNECTION_USER)
+                tr("Username"),
+                input(Field::User, tr("Username"), &draft.user).id(CONNECTION_USER)
             ),
             labeled(
-                "Port",
+                tr("Port"),
                 input(Field::Port, "22", &draft.port).id(CONNECTION_PORT)
             )
             .width(60),
@@ -544,27 +565,34 @@ pub(super) fn connection_editor<'a>(
     )
     .width(Length::Fill)
     .padding([6, 8])
-    .text_size(TERMINAL_FONT_SIZE)
+    .text_size(interface_font_size())
     .font(UI_FONT)
     .menu_style(group_menu);
-    form = form.push(labeled("SSH authentication", method));
+    form = form.push(labeled(tr("SSH authentication"), method));
     if draft.auth == AuthChoice::PrivateKey {
         form = form.push(labeled(
-            "Private key file",
-            input(Field::KeyPath, "Path to the private key", &draft.key_path)
-                .id(CONNECTION_KEY_PATH),
+            tr("Private key file"),
+            input(
+                Field::KeyPath,
+                tr("Path to the private key"),
+                &draft.key_path,
+            )
+            .id(CONNECTION_KEY_PATH),
         ));
     }
     let (secret_label, placeholder) = match draft.auth {
-        AuthChoice::PrivateKey => ("Passphrase", "Optional"),
-        AuthChoice::Password if is_new => ("Password", "Required"),
-        AuthChoice::Password => ("Password", "Enter a password to replace the current one"),
+        AuthChoice::PrivateKey => (tr("Passphrase"), tr("Optional")),
+        AuthChoice::Password if !draft.has_cached_secret => (tr("Password"), tr("Required")),
+        AuthChoice::Password => (
+            tr("Password"),
+            tr("Enter a password to replace the current one"),
+        ),
     };
     let password = text_input(placeholder, &draft.password.0)
         .font(UI_FONT)
         .id(CONNECTION_PASSWORD)
         .secure(true)
-        .size(TERMINAL_FONT_SIZE)
+        .size(interface_font_size())
         .padding([6, 8])
         .style(connection_input)
         .on_input(|value| Message::ChangePassword(Password(value)))
@@ -574,28 +602,28 @@ pub(super) fn connection_editor<'a>(
     {
         form = form.push(
             checkbox(draft.remember)
-                .label("Remember credentials")
+                .label(tr("Remember credentials"))
                 .font(UI_FONT)
-                .text_size(TERMINAL_FONT_SIZE)
+                .text_size(interface_font_size())
                 .size(14)
                 .on_toggle(Message::ChangeRemember),
         );
     }
-    form = form.push(labeled("Group", group));
+    form = form.push(labeled(tr("Group"), group));
     if draft.changes_tunnel_account() {
         form = form.push(
-            interface_text("Changing the SSH server or username stops this connection's tunnels and turns off their automatic start.")
+            interface_text(tr("Changing the SSH server or username stops this connection's tunnels and turns off their automatic start."))
                 .color(colors.validation),
         );
     }
     if draft.port_number().is_none() {
-        form = form.push(interface_text("Enter a port from 1 to 65535").color(colors.validation));
+        form =
+            form.push(interface_text(tr("Enter a port from 1 to 65535")).color(colors.validation));
     }
     if let Some(result) = &draft.test_result {
         form = form.push(match result {
-            Ok(()) => {
-                interface_text("SSH test passed. The server opened a shell.").color(colors.online)
-            }
+            Ok(()) => interface_text(tr("SSH test passed. The server opened a shell."))
+                .color(colors.online),
             Err(error) => interface_text(error).color(colors.error),
         });
     }
@@ -603,14 +631,14 @@ pub(super) fn connection_editor<'a>(
         form = form.push(interface_text(error).color(colors.validation));
     }
     let title = if is_new {
-        "New SSH connection"
+        tr("New SSH connection")
     } else {
-        "Edit connection"
+        tr("Edit connection")
     };
     let action = if is_new {
-        "Save connection"
+        tr("Save connection")
     } else {
-        "Save changes"
+        tr("Save changes")
     };
     dialog(
         title,
@@ -637,25 +665,33 @@ pub(super) fn update_dialog<'a>(
     use crate::update::{CURRENT_VERSION, State};
 
     let detail = match state {
-        State::Checking => "Checking GitHub for updates…".into(),
-        State::Available(installer) => format!(
+        State::Checking => tr("Checking GitHub for updates…").into(),
+        State::Available(installer) => tr_format!(
             "RsTerminal {} is available. Opening setup will close this window and end any active sessions.",
+            "发现新版本 RsTerminal {}。启动安装程序将关闭此窗口并结束所有活动会话。",
             installer.version()
         ),
-        State::UpToDate => "No newer installer is available.".into(),
-        State::Installing => "Downloading and verifying the installer…".into(),
-        State::Failed(error) => format!("The update could not continue. {error}"),
+        State::UpToDate => tr("No newer installer is available.").into(),
+        State::Installing => tr("Downloading and verifying the installer…").into(),
+        State::Failed(error) => tr_format!(
+            "The update could not continue. {error}",
+            "无法继续更新。{error}"
+        ),
     };
     let close = (!state.busy()).then_some(Message::CloseUpdate);
     let mut content = column![
-        interface_text(format!("Installed version {CURRENT_VERSION}")).color(colors.secondary),
+        interface_text(tr_format!(
+            "Installed version {CURRENT_VERSION}",
+            "当前版本 {CURRENT_VERSION}"
+        ))
+        .color(colors.secondary),
         interface_text(detail).color(colors.ink),
     ]
     .spacing(12);
     match state {
         State::Available(_) => {
             content = content.push(dialog_actions(
-                "Download and install",
+                tr("Download and install"),
                 Some(Message::InstallUpdate),
                 close.clone(),
                 accent,
@@ -665,7 +701,7 @@ pub(super) fn update_dialog<'a>(
             content = content.push(
                 row![
                     space().width(Length::Fill),
-                    button(interface_text("Close"))
+                    button(interface_text(tr("Close")))
                         .padding([7, 10])
                         .style(quiet)
                         .on_press(Message::CloseUpdate),
@@ -675,7 +711,7 @@ pub(super) fn update_dialog<'a>(
         }
         State::Checking | State::Installing => {}
     }
-    dialog("RsTerminal update", content, 440, close, colors)
+    dialog(tr("RsTerminal update"), content, 440, close, colors)
 }
 
 pub(super) fn host_verification<'a>(
@@ -688,21 +724,21 @@ pub(super) fn host_verification<'a>(
     };
     let reject = decision(false);
     dialog(
-        "Verify SSH host",
+        tr("Verify SSH host"),
         column![
             interface_text(&prompt.address).color(colors.ink),
             interface_text(&prompt.fingerprint).color(colors.ink),
-            interface_text(
+            interface_text(tr(
                 "Compare this fingerprint with the one provided by the server administrator."
-            )
+            ))
             .color(colors.secondary),
             row![
                 space().width(Length::Fill),
-                button(interface_text("Reject"))
+                button(interface_text(tr("Reject")))
                     .padding([7, 10])
                     .style(quiet)
                     .on_press(reject.clone()),
-                button(interface_text("Trust and continue"))
+                button(interface_text(tr("Trust and continue")))
                     .padding([7, 10])
                     .style(accent)
                     .on_press(decision(true)),
@@ -759,30 +795,32 @@ pub(super) fn terminal_send_dialog<'a>(
     .spacing(12);
     if !bracketed_paste && text.contains(['\r', '\n']) {
         body = body.push(
-            interface_text("This shell may execute lines immediately when pasted as a block.")
-                .color(colors.secondary),
+            interface_text(tr(
+                "This shell may execute lines immediately when pasted as a block.",
+            ))
+            .color(colors.secondary),
         );
     }
     if let Some(error) = draft.error {
-        body = body.push(interface_text(error).color(colors.error));
+        body = body.push(interface_text(tr(error)).color(colors.error));
     }
     let cancel = Message::TerminalSend(TerminalSendAction::Cancel);
     dialog(
-        "Send Text",
+        tr("Send Text"),
         body.push(
             row![
                 space().width(Length::Fill),
-                button(interface_text("Cancel"))
+                button(interface_text(tr("Cancel")))
                     .padding([7, 10])
                     .style(quiet)
                     .on_press(cancel.clone()),
-                button(interface_text("Run line by line"))
+                button(interface_text(tr("Run line by line")))
                     .padding([7, 10])
                     .style(quiet)
                     .on_press_maybe(
                         can_run.then_some(Message::TerminalSend(TerminalSendAction::RunLines))
                     ),
-                button(interface_text("Paste as a block"))
+                button(interface_text(tr("Paste as a block")))
                     .padding([7, 10])
                     .style(accent)
                     .on_press_maybe(
@@ -872,7 +910,7 @@ pub(super) fn dialog_actions<'a>(
 ) -> Row<'a, Message> {
     row![
         space().width(Length::Fill),
-        button(interface_text("Cancel"))
+        button(interface_text(tr("Cancel")))
             .padding([7, 10])
             .style(quiet)
             .on_press_maybe(cancel.into()),
@@ -889,7 +927,7 @@ pub(super) fn labeled<'a>(
     control: impl Into<Element<'a, Message>>,
 ) -> Column<'a, Message> {
     column![interface_text(label).style(|theme| text::Style {
-        color: Some(colors(theme).secondary)
+        color: Some(interface_ink(colors(theme).secondary))
     })]
     .push(control)
     .spacing(4)

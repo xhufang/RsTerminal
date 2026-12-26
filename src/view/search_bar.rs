@@ -2,10 +2,12 @@ use iced::widget::{Container, button, column, container, mouse_area, row, text_i
 use iced::{Alignment, Element, Length, mouse};
 
 use crate::Message;
+use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::model::{SearchAction, SearchChange, SearchInput, SearchNavigation};
 use crate::style::{
-    Colors, TERMINAL_FONT_SIZE, UI_FONT, connection_input, interface_text, quiet, selected,
+    Colors, TERMINAL_FONT_SIZE, UI_FONT, connection_input, interface_font_size, interface_text,
+    quiet, selected,
 };
 use crate::terminal::CELL_WIDTH;
 
@@ -46,7 +48,7 @@ impl<'a> SearchBar<'a> {
         let query = text_input(self.placeholder, &self.input.query)
             .id(self.query_id)
             .font(UI_FONT)
-            .size(TERMINAL_FONT_SIZE)
+            .size(interface_font_size())
             .padding([5, 8])
             .style(connection_input)
             .on_input(move |query| message(SearchAction::Change(SearchChange::Query(query))))
@@ -58,7 +60,7 @@ impl<'a> SearchBar<'a> {
                 .on_press(message(SearchAction::Change(
                     SearchChange::ToggleCaseSensitivity,
                 ))),
-            interface_text("Match case"),
+            interface_text(tr("Match case")),
             tooltip::Position::Bottom,
         );
         let icon_button = |icon: Icon, label, action| {
@@ -80,20 +82,20 @@ impl<'a> SearchBar<'a> {
         };
         let count = self.count(colors, message);
         let controls = row![
-            navigation(Icon::FirstMatch, "First match", SearchNavigation::First),
+            navigation(Icon::FirstMatch, tr("First match"), SearchNavigation::First),
             navigation(
                 Icon::Up,
-                "Previous match (Shift+Enter)",
+                tr("Previous match (Shift+Enter)"),
                 SearchNavigation::Previous
             ),
-            navigation(Icon::Down, "Next match (Enter)", SearchNavigation::Next),
-            navigation(Icon::LastMatch, "Last match", SearchNavigation::Last),
+            navigation(Icon::Down, tr("Next match (Enter)"), SearchNavigation::Next),
+            navigation(Icon::LastMatch, tr("Last match"), SearchNavigation::Last),
         ]
         .align_y(Alignment::Center)
         .spacing(if compact { 2 } else { 6 });
         let close = icon_button(
             Icon::Close,
-            "Close (Esc)",
+            tr("Close (Esc)"),
             Some(message(SearchAction::Close)),
         );
         let content: Element<'a, Message> = if compact {
@@ -161,17 +163,17 @@ impl<'a> SearchBar<'a> {
                 mouse_area(interface_text(current).color(colors.secondary))
                     .interaction(mouse::Interaction::Text)
                     .on_double_click(message(SearchAction::EditPosition)),
-                interface_text("Double-click to jump to a match"),
+                interface_text(tr("Double-click to jump to a match")),
                 tooltip::Position::Bottom,
             )
             .into()
         } else {
             let status = if self.failed {
-                "Search failed"
+                tr("Search failed")
             } else if self.input.query.is_empty() || self.searching {
                 ""
             } else {
-                "No matches"
+                tr("No matches")
             };
             return interface_text(status).color(colors.secondary).into();
         };

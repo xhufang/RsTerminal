@@ -7,6 +7,7 @@ use iced::{Alignment, Element, Length, border};
 use super::{clipped_text, editor, files::size_label, horizontal_rule};
 use crate::Message;
 use crate::files::{ConflictChoice, TransferTotal};
+use crate::i18n::{tr, tr_format, tr_write};
 use crate::icons::Icon;
 use crate::model::Workspace;
 use crate::model::transfers::{
@@ -34,7 +35,7 @@ impl std::fmt::Display for TransferTitle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Item(name) => f.write_str(name),
-            Self::Count(count) => write!(f, "{count} items"),
+            Self::Count(count) => tr_write!(f, "{count} items", "{count} 项"),
         }
     }
 }
@@ -61,8 +62,14 @@ fn progress_label(task: &Transfer) -> (String, Option<f32>) {
             format!("{sent} / {} · {}%", size_label(total), percent as u32),
             Some(percent),
         ),
-        (TransferTotal::Scanning(count), _) => (format!("Scanning · {count} files · {sent}"), None),
-        (TransferTotal::Calculating, _) => ("Preparing…".into(), None),
+        (TransferTotal::Scanning(count), _) => (
+            tr_format!(
+                "Scanning · {count} files · {sent}",
+                "正在扫描 · {count} 个文件 · {sent}"
+            ),
+            None,
+        ),
+        (TransferTotal::Calculating, _) => (tr("Preparing…").into(), None),
         _ => (sent, None),
     }
 }
@@ -73,10 +80,17 @@ pub(super) fn compact_status(
 ) -> Element<'static, Message> {
     let pending = manager.active.len();
     let (label, color) = if manager.active.iter().any(|task| task.conflict().is_some()) {
-        ("Transfers · Review conflict".to_owned(), colors.validation)
+        (
+            tr("Transfers · Review conflict").to_owned(),
+            colors.validation,
+        )
     } else if manager.new_failures > 0 {
         (
-            format!("Transfers · {} failed", manager.new_failures),
+            tr_format!(
+                "Transfers · {} failed",
+                "文件传输 · {} 项失败",
+                manager.new_failures
+            ),
             colors.error,
         )
     } else if let Some(task) = manager
@@ -85,22 +99,38 @@ pub(super) fn compact_status(
         .find(|task| matches!(task.state, TransferState::Running { .. }))
     {
         let progress = if matches!(task.state, TransferState::Running { cancel: None, .. }) {
-            "Canceling…".to_owned()
+            tr("Canceling…").to_owned()
         } else if let Some(percent) = progress_percent(task) {
             format!("{}%", percent as u32)
         } else {
             size_label(task.progress.bytes)
         };
-        (format!("Transfers ({pending}) · {progress}"), colors.accent)
+        (
+            tr_format!(
+                "Transfers ({pending}) · {progress}",
+                "文件传输（{pending}）· {progress}"
+            ),
+            colors.accent,
+        )
     } else if pending > 0 {
-        (format!("Transfers · {pending} queued"), colors.accent)
+        (
+            tr_format!(
+                "Transfers · {pending} queued",
+                "文件传输 · {pending} 项排队中"
+            ),
+            colors.accent,
+        )
     } else if manager.new_completions > 0 {
         (
-            format!("Transfers · {} completed", manager.new_completions),
+            tr_format!(
+                "Transfers · {} completed",
+                "文件传输 · 已完成 {} 项",
+                manager.new_completions
+            ),
             colors.accent,
         )
     } else {
-        ("Transfers".to_owned(), colors.accent)
+        (tr("Transfers").to_owned(), colors.accent)
     };
     button(interface_text(label).color(color))
         .padding([3, 8])
@@ -126,7 +156,10 @@ pub(super) fn status(
     let running = manager.active.len() - queued - waiting;
     let (title, color) = if waiting > 0 {
         (
-            format!("{waiting} awaiting a conflict decision · {running} running · {queued} queued"),
+            tr_format!(
+                "{waiting} awaiting a conflict decision · {running} running · {queued} queued",
+                "{waiting} 项等待处理冲突 · {running} 项进行中 · {queued} 项排队中"
+            ),
             colors.validation,
         )
     } else if let Some(task) = manager
@@ -135,24 +168,29 @@ pub(super) fn status(
         .find(|task| matches!(task.state, TransferState::Running { .. }))
     {
         let status = if matches!(task.state, TransferState::Running { cancel: None, .. }) {
-            "Canceling…".into()
+            tr("Canceling…").into()
         } else {
             progress_label(task).0
         };
         (
-            format!(
+            tr_format!(
                 "{running} running · {queued} queued   ·   {status}   ·   {} / {}",
-                task.host, task.title
+                "{running} 项进行中 · {queued} 项排队中   ·   {status}   ·   {} / {}",
+                task.host,
+                task.title
             ),
             colors.ink,
         )
     } else if queued > 0 {
-        (format!("{queued} queued"), colors.secondary)
+        (
+            tr_format!("{queued} queued", "{queued} 项排队中"),
+            colors.secondary,
+        )
     } else if let Some(task) = manager.history.back() {
         let (label, color) = match &task.state {
-            TransferState::Completed(_) => ("Completed", colors.ink),
-            TransferState::Failed(_) => ("Failed", colors.error),
-            _ => ("Canceled", colors.secondary),
+            TransferState::Completed(_) => (tr("Completed"), colors.ink),
+            TransferState::Failed(_) => (tr("Failed"), colors.error),
+            _ => (tr("Canceled"), colors.secondary),
         };
         (
             format!("{label}   ·   {} / {}", task.host, task.title),
@@ -162,24 +200,35 @@ pub(super) fn status(
         (String::new(), colors.secondary)
     };
     let mut bar = row![
-        interface_text("Transfers").color(colors.accent),
+        interface_text(tr("Transfers")).color(colors.accent),
         clipped_text(interface_text(title).color(color)),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
     if manager.new_completions > 0 && (!manager.active.is_empty() || manager.new_completions > 1) {
         bar = bar.push(
-            interface_text(format!("{} completed", manager.new_completions))
-                .color(colors.secondary),
+            interface_text(tr_format!(
+                "{} completed",
+                "已完成 {} 项",
+                manager.new_completions
+            ))
+            .color(colors.secondary),
         );
     }
     if manager.new_failures > 0 {
-        bar = bar
-            .push(interface_text(format!("{} failed", manager.new_failures)).color(colors.error));
+        bar = bar.push(
+            interface_text(tr_format!("{} failed", "{} 项失败", manager.new_failures))
+                .color(colors.error),
+        );
     }
     button(
         bar.push(
-            interface_text(if waiting > 0 { "Review" } else { "Details" }).color(colors.accent),
+            interface_text(if waiting > 0 {
+                tr("Review")
+            } else {
+                tr("Details")
+            })
+            .color(colors.accent),
         ),
     )
     .width(Length::Fill)
@@ -195,10 +244,10 @@ pub(super) fn center<'a>(state: &'a Workspace, colors: &'static Colors) -> Eleme
     let manager = &state.transfers;
     let mut toolbar = row![].align_y(Alignment::Center).spacing(6);
     for (filter, label) in [
-        (All, "All"),
-        (Active, "Active"),
-        (Completed, "Completed"),
-        (Failed, "Failed"),
+        (All, tr("All")),
+        (Active, tr("Active")),
+        (Completed, tr("Completed")),
+        (Failed, tr("Failed")),
     ] {
         toolbar = toolbar.push(
             button(interface_text(label))
@@ -213,7 +262,7 @@ pub(super) fn center<'a>(state: &'a Workspace, colors: &'static Colors) -> Eleme
     }
     let mut content = column![
         toolbar.push(space().width(Length::Fill)).push(
-            button(interface_text("Clear completed"))
+            button(interface_text(tr("Clear completed")))
                 .padding([5, 9])
                 .style(quiet)
                 .on_press_maybe(
@@ -234,10 +283,13 @@ pub(super) fn center<'a>(state: &'a Workspace, colors: &'static Colors) -> Eleme
     if waiting != 0 {
         content = content.push(
             row![
-                interface_text(format!("{waiting} awaiting a conflict decision"))
-                    .color(colors.validation)
-                    .width(Length::Fill),
-                button(interface_text("Review"))
+                interface_text(tr_format!(
+                    "{waiting} awaiting a conflict decision",
+                    "{waiting} 项等待处理冲突"
+                ))
+                .color(colors.validation)
+                .width(Length::Fill),
+                button(interface_text(tr("Review")))
                     .padding([4, 8])
                     .style(accent)
                     .on_press(message(Action::Filter(Active))),
@@ -274,7 +326,7 @@ pub(super) fn center<'a>(state: &'a Workspace, colors: &'static Colors) -> Eleme
     }
     if count == 0 {
         content =
-            content.push(interface_text("No transfers in this view.").color(colors.secondary));
+            content.push(interface_text(tr("No transfers in this view.")).color(colors.secondary));
     } else {
         content = content.push(
             scrollable(list)
@@ -285,7 +337,13 @@ pub(super) fn center<'a>(state: &'a Workspace, colors: &'static Colors) -> Eleme
                 .style(scroll_thumb),
         );
     }
-    editor::dialog_panel("Transfers", content, 800, message(Action::Close), colors)
+    editor::dialog_panel(
+        tr("Transfers"),
+        content,
+        800,
+        message(Action::Close),
+        colors,
+    )
 }
 
 fn wrapped_text<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
@@ -318,20 +376,20 @@ fn transfer_row<'a>(
     let id = task.id;
     let expanded = state.transfers.details == Some(id);
     let (icon, direction) = if task.uploading() {
-        (Icon::Upload, "Upload to")
+        (Icon::Upload, tr("Upload to"))
     } else {
-        (Icon::Download, "Download from")
+        (Icon::Download, tr("Download from"))
     };
     let (label, color) = match &task.state {
-        TransferState::Queued(_) => ("Queued", colors.secondary),
-        TransferState::Running { cancel: None, .. } => ("Canceling…", colors.secondary),
+        TransferState::Queued(_) => (tr("Queued"), colors.secondary),
+        TransferState::Running { cancel: None, .. } => (tr("Canceling…"), colors.secondary),
         TransferState::Running {
             conflict: Some(_), ..
-        } => ("Conflict", colors.validation),
-        TransferState::Running { .. } => ("Running", colors.accent),
-        TransferState::Completed(_) => ("Completed", colors.online),
-        TransferState::Failed(_) => ("Failed", colors.error),
-        TransferState::Canceled => ("Canceled", colors.secondary),
+        } => (tr("Conflict"), colors.validation),
+        TransferState::Running { .. } => (tr("Running"), colors.accent),
+        TransferState::Completed(_) => (tr("Completed"), colors.online),
+        TransferState::Failed(_) => (tr("Failed"), colors.error),
+        TransferState::Canceled => (tr("Canceled"), colors.secondary),
     };
     let header = row![
         wrapped_text(task.title.to_string())
@@ -347,7 +405,7 @@ fn transfer_row<'a>(
             .size(12)
             .color(colors.secondary),
         button(
-            row![chevron.draw(colors.tool), interface_text("Paths")]
+            row![chevron.draw(colors.tool), interface_text(tr("Paths"))]
                 .align_y(Alignment::Center)
                 .spacing(4)
         )
@@ -363,7 +421,7 @@ fn transfer_row<'a>(
     );
     if retryable {
         controls = controls.push(
-            button(interface_text("Dismiss"))
+            button(interface_text(tr("Dismiss")))
                 .padding([4, 8])
                 .style(quiet)
                 .on_press(message(Action::Dismiss(id))),
@@ -373,18 +431,18 @@ fn transfer_row<'a>(
         TransferState::Queued(_)
         | TransferState::Running {
             cancel: Some(_), ..
-        } => Some(("Cancel", Action::Cancel(id))),
+        } => Some((tr("Cancel"), Action::Cancel(id))),
         _ if retryable && task.remaining() != 0 => Some((
             if task.partial() {
-                "Retry remaining"
+                tr("Retry remaining")
             } else {
-                "Retry"
+                tr("Retry")
             },
             Action::Retry(id, None),
         )),
         #[cfg(windows)]
         TransferState::Completed(_) if !task.uploading() => {
-            Some(("Open folder", Action::ShowFolder(id)))
+            Some((tr("Open folder"), Action::ShowFolder(id)))
         }
         _ => None,
     };
@@ -402,12 +460,13 @@ fn transfer_row<'a>(
     ]
     .spacing(8);
     if let TransferState::Queued(reason) = &task.state {
-        content = content.push(wrapped_text(*reason).size(12).color(colors.secondary));
+        content = content.push(wrapped_text(tr(reason)).size(12).color(colors.secondary));
     }
     if retryable && task.partial() {
         content = content.push(
-            wrapped_text(format!(
+            wrapped_text(tr_format!(
                 "Remaining: {} · Completed and skipped items are excluded.",
+                "剩余 {} 项，不含已完成和已跳过的项目。",
                 task.remaining()
             ))
             .size(12)
@@ -425,13 +484,13 @@ fn transfer_row<'a>(
         choices.sort_unstable_by_key(|&(session_id, _)| session_id);
         if choices.is_empty() {
             content = content.push(
-                wrapped_text(
+                wrapped_text(tr(
                     "Reconnect or open a tab for the same server, port and account to retry.",
-                )
+                ))
                 .color(colors.validation),
             );
         } else {
-            content = content.push(interface_text("Choose a connected tab to retry"));
+            content = content.push(interface_text(tr("Choose a connected tab to retry")));
             for (session_id, tab) in choices {
                 content = content.push(
                     button(interface_text(state.pane_label(session_id)))
@@ -444,10 +503,9 @@ fn transfer_row<'a>(
     }
     if expanded {
         let (source, destination) = task.paths();
-        content =
-            content
-                .push(detail("From", source, colors))
-                .push(detail("To", destination, colors));
+        content = content
+            .push(detail(tr("From"), source, colors))
+            .push(detail(tr("To"), destination, colors));
     }
     if let Some(prompt) = task.conflict() {
         let apply = matches!(
@@ -471,14 +529,21 @@ fn transfer_row<'a>(
             format!("{size}  ·  {time}")
         };
         content = content
-            .push(wrapped_text(format!("Already exists: {}", prompt.path)).color(colors.ink))
+            .push(
+                wrapped_text(tr_format!(
+                    "Already exists: {}",
+                    "已存在同名项目 {}",
+                    prompt.path
+                ))
+                .color(colors.ink),
+            )
             .push(detail(
-                "Source",
+                tr("Source"),
                 info(prompt.source.size, prompt.source.modified),
                 colors,
             ))
             .push(detail(
-                "Existing",
+                tr("Existing"),
                 info(prompt.existing.size, prompt.existing.modified),
                 colors,
             ));
@@ -489,13 +554,13 @@ fn transfer_row<'a>(
         content = content.push(
             row![
                 checkbox(apply)
-                    .label("Apply to remaining conflicts")
+                    .label(tr("Apply to remaining conflicts"))
                     .font(UI_FONT)
                     .size(14)
                     .text_size(13)
                     .on_toggle(move |value| message(Action::ApplyAll(prompt_id, value))),
                 space().width(Length::Fill),
-                button(interface_text("Replace"))
+                button(interface_text(tr("Replace")))
                     .padding([5, 9])
                     .style(danger)
                     .on_press_maybe(
@@ -504,11 +569,11 @@ fn transfer_row<'a>(
                             .is_none()
                             .then_some(choose(ConflictChoice::Replace))
                     ),
-                button(interface_text("Skip"))
+                button(interface_text(tr("Skip")))
                     .padding([5, 9])
                     .style(quiet)
                     .on_press(choose(ConflictChoice::Skip)),
-                button(interface_text("Keep both"))
+                button(interface_text(tr("Keep both")))
                     .padding([5, 9])
                     .style(accent)
                     .on_press(choose(ConflictChoice::KeepBoth)),

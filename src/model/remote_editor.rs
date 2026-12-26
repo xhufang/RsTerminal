@@ -14,6 +14,8 @@ use super::{
 };
 use crate::editor_caret::{EditorContent, EditorHighlight, EditorScroll, perform_editor_action};
 use crate::files::{self, MAX_EDIT_BYTES, RemoteFile, RemoteFileOperation, RemoteFileResult};
+use crate::i18n::{tr, tr_format};
+use crate::storage::RemoteEditorSettings;
 use crate::terminal::{SourceLocation, literal_regex};
 use crate::{
     Message, REMOTE_EDITOR_SEARCH, REMOTE_EDITOR_SEARCH_POSITION, REMOTE_EDITOR_TEXT,
@@ -57,6 +59,7 @@ pub(crate) enum EditorConfirmation {
 
 pub(crate) struct RemoteEditor {
     pub(super) session: usize,
+    pub settings: RemoteEditorSettings,
     target: FileTarget,
     path: Vec<u8>,
     pub file_name: String,
@@ -148,12 +151,13 @@ struct SaveAttempt {
 }
 
 impl RemoteEditor {
-    pub(super) fn unsaved(&self) -> bool {
+    pub(super) fn confirm_close(&self, warn_unsaved: bool) -> bool {
         self.has_unconfirmed_save()
-            || self
-                .document
-                .as_ref()
-                .is_some_and(RemoteDocument::has_changes)
+            || (warn_unsaved
+                && self
+                    .document
+                    .as_ref()
+                    .is_some_and(RemoteDocument::has_changes))
     }
 
     pub fn loading(&self) -> bool {
@@ -349,8 +353,12 @@ impl RemoteDocument {
             .bytes
             .strip_prefix(UTF8_BOM)
             .unwrap_or(&original.bytes);
-        let text = files::validate_editor_text(text)
-            .map_err(|error| format!("{error} Use Download to save a copy."))?;
+        let text = files::validate_editor_text(text).map_err(|error| {
+            tr_format!(
+                "{error} Use Download to save a copy.",
+                "{error} 请使用“下载”保存副本。"
+            )
+        })?;
         let content = EditorContent::with_text(text);
         let line_ending = {
             let mut endings = content
@@ -405,14 +413,17 @@ impl RemoteDocument {
             column,
         });
         if requested.line > line_count {
-            Some(format!(
+            Some(tr_format!(
                 "Line {} is outside this file. Showing the last line ({line_count}).",
+                "第 {} 行超出文件范围，已显示最后一行（第 {line_count} 行）。",
                 requested.line
             ))
         } else if requested.column > column {
-            Some(format!(
+            Some(tr_format!(
                 "Column {} is beyond the end of line {}. Showing column {column}.",
-                requested.column, requested.line
+                "第 {1} 行没有第 {0} 列，已显示第 {column} 列。",
+                requested.column,
+                requested.line
             ))
         } else {
             None
@@ -423,7 +434,7 @@ impl RemoteDocument {
         self.dirty && self.content.text() != self.initial_text
     }
 
-    fn apply(&mut self, action: text_editor::Action) -> Result<(), &'static str> {
+    fn apply(&mut self, action: text_editor::Action, tab_width: u8) -> Result<(), &'static str> {
         use text_editor::{Action, Edit};
         if !matches!(action, Action::Scroll { .. }) {
             self.location = None;
@@ -437,7 +448,7 @@ impl RemoteDocument {
         match &edit {
             Edit::Paste(text) => {
                 if text.len() > MAX_EDIT_BYTES {
-                    return Err(TOO_LARGE);
+                    return Err(tr(TOO_LARGE));
                 }
                 files::validate_editor_text(text.as_bytes())?;
             }
@@ -468,13 +479,18 @@ impl RemoteDocument {
             self.dirty = true;
         } else {
             let before = self.content.text();
-            self.content.perform(text_editor::Action::Edit(edit));
+            match edit {
+                Edit::Indent | Edit::Unindent => {
+                    self.indent(cursor, usize::from(tab_width), edit == Edit::Unindent)?;
+                }
+                _ => self.content.perform(text_editor::Action::Edit(edit)),
+            }
             let after = self.content.text();
             if after.len() > MAX_EDIT_BYTES {
                 // Undo just this edit without disturbing the existing history.
                 self.content = EditorContent::with_text(&before);
                 self.content.move_to(cursor);
-                return Err(TOO_LARGE);
+                return Err(tr(TOO_LARGE));
             }
             self.size_bound = after.len();
             if before == after {
@@ -494,6 +510,82 @@ impl RemoteDocument {
             cursor: self.content.cursor(),
             at: now,
         });
+        Ok(())
+    }
+
+    // Use one paste so a whole block is a single undo step. Keep existing
+    // tabs and line endings intact outside the indentation being changed.
+    fn indent(
+        &mut self,
+        mut cursor: text_editor::Cursor,
+        width: usize,
+        outdent: bool,
+    ) -> Result<(), &'static str> {
+        use text_editor::{Action, Cursor, Edit, Position};
+        let spaces = " ".repeat(width);
+        if !outdent && cursor.selection.is_none() {
+            self.content
+                .perform(Action::Edit(Edit::Paste(Arc::new(spaces))));
+            return Ok(());
+        }
+        let anchor = cursor.selection.unwrap_or(cursor.position);
+        let (start, end) = if cursor.position.line <= anchor.line {
+            (cursor.position, anchor)
+        } else {
+            (anchor, cursor.position)
+        };
+        let first = start.line;
+        let last = end.line - usize::from(end.line > first && end.column == 0);
+        let mut replacement = String::new();
+        let mut last_column = 0;
+        let mut changed = false;
+        for index in first..=last {
+            let line = self.content.line(index).unwrap();
+            let text = line.text.as_ref();
+            last_column = text.len();
+            let removed = if outdent {
+                if text.starts_with('\t') {
+                    1
+                } else {
+                    text.bytes().take(width).take_while(|&b| b == b' ').count()
+                }
+            } else {
+                replacement.push_str(&spaces);
+                0
+            };
+            changed |= !outdent || removed > 0;
+            replacement.push_str(&text[removed..]);
+            if index != last {
+                replacement.push_str(line.ending.as_str());
+            }
+            if replacement.len() > MAX_EDIT_BYTES {
+                return Err(tr("The editor supports files up to 2 MiB."));
+            }
+            for pos in std::iter::once(&mut cursor.position).chain(cursor.selection.iter_mut()) {
+                if pos.line == index {
+                    pos.column = if outdent {
+                        pos.column.saturating_sub(removed)
+                    } else {
+                        pos.column + width
+                    };
+                }
+            }
+        }
+        if changed {
+            self.content.move_to(Cursor {
+                position: Position {
+                    line: last,
+                    column: last_column,
+                },
+                selection: Some(Position {
+                    line: first,
+                    column: 0,
+                }),
+            });
+            self.content
+                .perform(Action::Edit(Edit::Paste(Arc::new(replacement))));
+            self.content.move_to(cursor);
+        }
         Ok(())
     }
 
@@ -577,6 +669,7 @@ impl Workspace {
         let file_name = files::path_label(&target.items[0].name);
         let mut editor = RemoteEditor {
             session,
+            settings: self.editor_settings,
             target,
             path,
             file_name,
@@ -585,7 +678,7 @@ impl Workspace {
             document: None,
             search: None,
             search_case_sensitive: false,
-            editable: false,
+            editable: !self.editor_settings.read_only,
             confirmation: None,
             error: None,
             reconnecting: false,
@@ -681,9 +774,9 @@ impl Workspace {
                 let can_edit = editor.editable && !editor.saving();
                 if let Some(document) = &mut editor.document {
                     if !action.is_edit() {
-                        let _ = document.apply(action);
+                        let _ = document.apply(action, editor.settings.tab_width);
                     } else if can_edit {
-                        let result = document.apply(action);
+                        let result = document.apply(action, editor.settings.tab_width);
                         if result.is_ok()
                             && let Some(search) = &mut editor.search
                         {
@@ -723,9 +816,11 @@ impl Workspace {
                     return Task::none();
                 }
                 if Self::directory_tab(&self.sessions, editor.target.tab).is_some() {
-                    editor.confirmation = Some(EditorConfirmation::Save { backup: false });
+                    editor.confirmation = Some(EditorConfirmation::Save {
+                        backup: editor.settings.backup,
+                    });
                 } else {
-                    editor.error = Some("SSH session closed. Your edits were kept.".into());
+                    editor.error = Some(tr("SSH session closed. Your edits were kept.").into());
                 }
             }
             RemoteEditorAction::Download if !editor.saving() => {
@@ -748,14 +843,12 @@ impl Workspace {
                 }
             }
             RemoteEditorAction::Close if !editor.saving() => {
-                if !editor
-                    .document
-                    .as_ref()
-                    .is_some_and(RemoteDocument::has_changes)
-                {
+                if !editor.confirm_close(self.confirmations.unsaved_file) {
                     return self.close_remote_editor();
                 }
-                editor.confirmation = Some(EditorConfirmation::Close { backup: false });
+                editor.confirmation = Some(EditorConfirmation::Close {
+                    backup: editor.settings.backup,
+                });
             }
             _ => {}
         }
@@ -782,7 +875,7 @@ impl Workspace {
             return Task::none();
         };
         let Some(tab) = Self::directory_tab(&self.sessions, editor.target.tab) else {
-            editor.error = Some("SSH session closed. Your edits were kept.".into());
+            editor.error = Some(tr("SSH session closed. Your edits were kept.").into());
             return operation::focus(REMOTE_EDITOR_TEXT);
         };
         // A delayed save click during revalidation must leave the dialog intact.
@@ -796,12 +889,12 @@ impl Workspace {
             .busy(&self.sessions, tab, std::slice::from_ref(&editor.path))
         {
             editor.error =
-                Some("Another operation is using this file. Your edits were kept.".into());
+                Some(tr("Another operation is using this file. Your edits were kept.").into());
             return operation::focus(REMOTE_EDITOR_TEXT);
         }
         let bytes = document.bytes_to_save();
         if bytes.len() > MAX_EDIT_BYTES {
-            editor.error = Some("The editor supports files up to 2 MiB.".into());
+            editor.error = Some(tr("The editor supports files up to 2 MiB.").into());
             return operation::focus(REMOTE_EDITOR_TEXT);
         }
         let id = Uuid::new_v4();
@@ -852,7 +945,7 @@ impl Workspace {
                     editor.read(tab);
                 } else {
                     editor.error =
-                        Some("Could not confirm the save. Reconnect to check it.".into());
+                        Some(tr("Could not confirm the save. Reconnect to check it.").into());
                 }
             }
             Ok(RemoteFileResult::Opened(file)) if editor.has_unconfirmed_save() => {
@@ -867,13 +960,16 @@ impl Workspace {
                 };
                 if document.original != file {
                     editor.error = Some(
-                        "The remote file changed while disconnected. Your local copy was kept."
+                        tr("The remote file changed while disconnected. Your local copy was kept.")
                             .into(),
                     );
                 }
             }
             Err(error) if editor.has_unconfirmed_save() => {
-                editor.error = Some(format!("Could not confirm the previous save. {error}"));
+                editor.error = Some(tr_format!(
+                    "Could not confirm the previous save. {error}",
+                    "无法确认上次保存的结果。{error}"
+                ));
             }
             Err(error) => {
                 editor.save_attempt = None;
@@ -893,9 +989,9 @@ impl Workspace {
         if file.bytes != save.bytes {
             editor.error = Some(
                 if file == document.original {
-                    "The remote file still matches the original. Your edits were kept."
+                    tr("The remote file still matches the original. Your edits were kept.")
                 } else {
-                    "Save conflict. The remote file changed. Your edits were kept."
+                    tr("Save conflict. The remote file changed. Your edits were kept.")
                 }
                 .into(),
             );
@@ -952,13 +1048,21 @@ impl Workspace {
             save.unconfirmed = true;
         }
         let reason = match status {
-            Some(SessionStatus::Failed(reason) | SessionStatus::Offline(reason)) => reason.as_str(),
-            _ => "SSH session closed",
+            Some(status @ (SessionStatus::Failed(_) | SessionStatus::Offline(_))) => {
+                status.message()
+            }
+            _ => tr("SSH session closed"),
         };
         editor.error = Some(if editor.has_unconfirmed_save() {
-            format!("{reason}. Reconnect to confirm the previous save.")
+            tr_format!(
+                "{reason}. Reconnect to confirm the previous save.",
+                "{reason}。请重新连接以确认上次保存的结果。"
+            )
         } else if editor.dirty() {
-            format!("{reason}. Your edits were kept.")
+            tr_format!(
+                "{reason}. Your edits were kept.",
+                "{reason}。已保留你的修改。"
+            )
         } else {
             reason.to_owned()
         });

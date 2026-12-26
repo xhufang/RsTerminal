@@ -20,6 +20,7 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::Shell::IsUserAnAdmin;
 
+use crate::i18n::tr;
 use crate::ssh::{Event, Events, MAX_INPUT_BYTES};
 use crate::terminal::{
     CELL_HEIGHT, CELL_WIDTH, CommandHistory, Input, Size, Terminal, WindowsShell,
@@ -28,7 +29,8 @@ use elevated::OutputFrame;
 
 pub(crate) use elevated::run_helper as run_elevated_helper;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Shell {
     Cmd,
     AdminCmd,
@@ -51,6 +53,10 @@ impl Shell {
             Self::PowerShell => "powershell",
             Self::AdminPowerShell => "admin:powershell",
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        tr(self.name())
     }
 
     pub fn is_admin(self) -> bool {
@@ -76,7 +82,7 @@ impl Shell {
         let program = program
             .into_os_string()
             .into_string()
-            .map_err(|_| io::Error::other("Invalid Windows system directory"))?;
+            .map_err(|_| io::Error::other(tr("Invalid Windows system directory")))?;
         let working_directory = env::var_os("USERPROFILE")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute() && path.is_dir())
@@ -103,9 +109,9 @@ fn system_directory() -> io::Result<PathBuf> {
         return Err(io::Error::last_os_error());
     }
     if length >= path.len() {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr(
             "The Windows system directory path is too long",
-        ));
+        )));
     }
     Ok(std::ffi::OsString::from_wide(&path[..length]).into())
 }
@@ -266,9 +272,11 @@ impl Tab {
                 } else {
                     elevated::run_in_tab(shell, requests, &view)
                 };
-                let _ = view
-                    .events
-                    .unbounded_send(Event::Closed(id, result.map_err(|error| error.to_string())));
+                let result = result.map_err(|error| crate::ssh::TransportError {
+                    message: error.to_string(),
+                    retryable: false,
+                });
+                let _ = view.events.unbounded_send(Event::Closed(id, result));
             })?;
         Ok(Self {
             id,

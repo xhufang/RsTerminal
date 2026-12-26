@@ -75,6 +75,13 @@ const DARK_ANSI: [Color; 16] = {
     colors
 };
 
+pub(crate) fn ansi_colors(appearance: Appearance) -> (&'static [Color; 16], &'static [Color; 16]) {
+    match appearance {
+        Appearance::Light => (&LIGHT_ANSI, &IDEA_LIGHT_ANSI),
+        Appearance::Dark => (&DARK_ANSI, &IDEA_DARK_ANSI),
+    }
+}
+
 pub(super) struct Palette<'a> {
     colors: &'a Colors,
     ansi: &'static [Color; 16],
@@ -90,10 +97,7 @@ pub(super) struct Palette<'a> {
 impl<'a> Palette<'a> {
     pub fn new(colors: &'a Colors, appearance: Appearance) -> Self {
         let theme = appearance.colors();
-        let (ansi, log_ansi) = match appearance {
-            Appearance::Light => (&LIGHT_ANSI, &IDEA_LIGHT_ANSI),
-            Appearance::Dark => (&DARK_ANSI, &IDEA_DARK_ANSI),
-        };
+        let (ansi, log_ansi) = ansi_colors(appearance);
         Self {
             colors,
             ansi,

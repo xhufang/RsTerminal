@@ -1,3 +1,5 @@
+use crate::i18n::{tr, tr_format};
+
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
@@ -31,7 +33,7 @@ const WRITE_BUFFER_SIZE: usize = 1024 * 1024;
 const DOWNLOAD_WRITE_QUEUE: usize = 4;
 
 fn download_cancelled() -> io::Error {
-    io::Error::new(ErrorKind::Interrupted, "Download canceled")
+    io::Error::new(ErrorKind::Interrupted, tr("Download canceled"))
 }
 
 struct DownloadControl(Option<oneshot::Receiver<()>>);
@@ -148,10 +150,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             DownloadDestination::IntoDirectory(directory) => (directory.as_path(), None),
             DownloadDestination::SaveAs(file) => {
                 if items.len() != 1 {
-                    return Err(invalid("Choose a local folder for the selected items"));
+                    return Err(invalid(tr("Choose a local folder for the selected items")));
                 }
                 let (Some(directory), Some(name)) = (file.parent(), file.file_name()) else {
-                    return Err(invalid("Choose a name for the local file"));
+                    return Err(invalid(tr("Choose a name for the local file")));
                 };
                 (directory, Some(name))
             }
@@ -172,7 +174,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 None => local_name(&item.name)?,
             };
             if !reserved.insert(name_key(&name)) {
-                return Err(invalid("Multiple remote items map to the same local name"));
+                return Err(invalid(tr(
+                    "Multiple remote items map to the same local name",
+                )));
             }
         }
         // Validate every selected destination before creating any local output.
@@ -211,21 +215,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 let metadata = reply.expect(ATTRS)?.attributes(b"")?;
                 let kind = Kind::from_mode(metadata.mode);
                 if !matches!(kind, Kind::Directory | Kind::File | Kind::Link) {
-                    return Err(invalid(
+                    return Err(invalid(tr(
                         "Only regular files and directories can be downloaded",
-                    ));
+                    )));
                 }
                 if kind == Kind::Directory && save_as.is_some() {
-                    return Err(invalid("The remote item is now a directory"));
+                    return Err(invalid(tr("The remote item is now a directory")));
                 }
                 let mut replace = None;
                 if let Some(existing) = existing {
                     had_conflict = true;
                     let version = LocalVersion::read(&existing);
                     let blocked = if kind != Kind::File || version.is_none() {
-                        Some(
+                        Some(tr(
                             "Only writable regular files with known modification times can be replaced.",
-                        )
+                        ))
                     } else {
                         None
                     };
@@ -469,9 +473,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             for (link, reply) in links.into_iter().zip(replies) {
                 let metadata = reply.expect(ATTRS)?.attributes(b"")?;
                 if Kind::from_mode(metadata.mode) != Kind::File {
-                    return Err(invalid(
+                    return Err(invalid(tr(
                         "Only regular files and directories can be downloaded",
-                    ));
+                    )));
                 }
                 progress
                     .lock()
@@ -675,7 +679,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         sink.blocks
             .send(DownloadBlock::Commit)
             .await
-            .map_err(|_| io::Error::other("The local download writer stopped"))?;
+            .map_err(|_| io::Error::other(tr("The local download writer stopped")))?;
         Ok(written)
     }
 }
@@ -683,9 +687,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
 fn check_kind(response: &Response, expected: Kind) -> io::Result<Option<u64>> {
     let metadata = response.expect(ATTRS)?.attributes(b"")?;
     if Kind::from_mode(metadata.mode) != expected {
-        return Err(invalid(
+        return Err(invalid(tr(
             "A remote item changed type while preparing the download",
-        ));
+        )));
     }
     Ok(metadata.size)
 }
@@ -723,7 +727,7 @@ impl DownloadWriter {
                 }
                 let parent = output
                     .parent()
-                    .ok_or_else(|| invalid("Invalid local destination"))?;
+                    .ok_or_else(|| invalid(tr("Invalid local destination")))?;
                 temporary.push(tempfile::NamedTempFile::new_in(parent)?);
             }
             loop {
@@ -745,8 +749,9 @@ impl DownloadWriter {
                 if let Some(version) = replace {
                     let current = std::fs::symlink_metadata(&output)?;
                     if LocalVersion::read(&current) != Some(version) {
-                        return Err(io::Error::other(format!(
+                        return Err(io::Error::other(tr_format!(
                             "Local file changed before replacement: {}",
+                            "替换前本地文件已发生变化：{}",
                             local_path_label(&output)
                         )));
                     }
@@ -813,7 +818,10 @@ impl DownloadWriter {
                 ))
                 .await
                 .map_err(|_| {
-                    io::Error::new(ErrorKind::BrokenPipe, "The local download writer stopped")
+                    io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        tr("The local download writer stopped"),
+                    )
                 })?;
         }
         Ok(())
@@ -823,7 +831,7 @@ impl DownloadWriter {
 async fn download_location(path: &Path) -> io::Result<PathBuf> {
     let directory = fs::canonicalize(path).await?;
     if !fs::metadata(&directory).await?.is_dir() {
-        return Err(invalid("The local destination must be a directory"));
+        return Err(invalid(tr("The local destination must be a directory")));
     }
     Ok(directory)
 }
@@ -896,7 +904,7 @@ async fn unused_path(
     } else {
         path.file_stem()
     }
-    .ok_or_else(|| invalid("Invalid local file name"))?;
+    .ok_or_else(|| invalid(tr("Invalid local file name")))?;
     for number in 1..=10_000 {
         let mut name = stem.to_owned();
         name.push(format!(" ({number})"));
@@ -924,12 +932,12 @@ async fn unused_path(
             return Ok(candidate);
         }
     }
-    Err(invalid("Could not find an available local file name"))
+    Err(invalid(tr("Could not find an available local file name")))
 }
 
 fn local_name(name: &[u8]) -> io::Result<OsString> {
     if !valid_entry_name(name) {
-        return Err(invalid("Invalid remote file name"));
+        return Err(invalid(tr("Invalid remote file name")));
     }
     #[cfg(unix)]
     let name = {
@@ -939,10 +947,11 @@ fn local_name(name: &[u8]) -> io::Result<OsString> {
     #[cfg(not(unix))]
     let name = {
         let name = std::str::from_utf8(name)
-            .map_err(|_| invalid("The local filesystem requires a Unicode name"))?;
+            .map_err(|_| invalid(tr("The local filesystem requires a Unicode name")))?;
         if cfg!(windows) && !valid_windows_name(name) {
-            return Err(io::Error::other(format!(
+            return Err(io::Error::other(tr_format!(
                 "Invalid Windows file name: {}",
+                "Windows 文件名无效：{}",
                 path_label(name.as_bytes())
             )));
         }
@@ -952,7 +961,9 @@ fn local_name(name: &[u8]) -> io::Result<OsString> {
     if !matches!(components.next(), Some(Component::Normal(component)) if component == name.as_os_str())
         || components.next().is_some()
     {
-        return Err(invalid("A remote name cannot be used as a local file name"));
+        return Err(invalid(tr(
+            "A remote name cannot be used as a local file name",
+        )));
     }
     Ok(name)
 }

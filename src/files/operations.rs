@@ -1,3 +1,5 @@
+use crate::i18n::{tr, tr_format};
+
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -8,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-use super::conflict::Conflicts;
+use super::conflict::{ConflictChoice, Conflicts};
 use super::{Kind, Metadata, Sftp, TransferRequest, invalid, join, valid_entry_name};
 
 pub(super) const OPEN: u8 = 3;
@@ -32,8 +34,8 @@ pub(crate) enum FileOperation {
     Delete,
     Rename(Vec<u8>),
     Move(Vec<u8>),
-    Download(DownloadDestination),
-    Upload(Vec<PathBuf>),
+    Download(DownloadDestination, Option<ConflictChoice>),
+    Upload(Vec<PathBuf>, Option<ConflictChoice>),
 }
 
 #[derive(Clone, Debug)]
@@ -108,24 +110,24 @@ pub(crate) async fn perform(
 ) -> io::Result<FileNotice> {
     if !parent.starts_with(b"/")
         || parent.contains(&0)
-        || (items.is_empty() && !matches!(operation, FileOperation::Upload(_)))
+        || (items.is_empty() && !matches!(operation, FileOperation::Upload(..)))
         || items.iter().any(|item| !valid_entry_name(&item.name))
     {
-        return Err(invalid("Invalid remote item path"));
+        return Err(invalid(tr("Invalid remote item path")));
     }
     match operation {
         FileOperation::Rename(name) if items.len() != 1 || !valid_entry_name(name) => {
-            return Err(invalid("Choose a single item to rename"));
+            return Err(invalid(tr("Choose a single item to rename")));
         }
         FileOperation::Move(directory)
             if !directory.starts_with(b"/") || directory.contains(&0) =>
         {
-            return Err(invalid("Invalid remote destination directory"));
+            return Err(invalid(tr("Invalid remote destination directory")));
         }
-        FileOperation::Upload(_)
+        FileOperation::Upload(..)
             if !items.is_empty() && !matches!(items, [item] if item.kind == Kind::Directory) =>
         {
-            return Err(invalid("Choose a single remote folder for the upload"));
+            return Err(invalid(tr("Choose a single remote folder for the upload")));
         }
         _ => {}
     }
@@ -134,7 +136,7 @@ pub(crate) async fn perform(
     let mut sftp = if let Some(signal) = &mut cancelled {
         tokio::select! {
             biased;
-            _ = signal => return Err(io::Error::new(io::ErrorKind::Interrupted, "Transfer canceled")),
+            _ = signal => return Err(io::Error::new(io::ErrorKind::Interrupted, tr("Transfer canceled"))),
             result = connect => result?,
         }
     } else {
@@ -142,10 +144,10 @@ pub(crate) async fn perform(
     };
     let progress = Mutex::new(TransferProgress::default());
     match operation {
-        FileOperation::Download(destination) => {
-            let mut conflicts = Conflicts::new(&notify, items.len());
+        FileOperation::Download(destination, policy) => {
+            let mut conflicts = Conflicts::new(&notify, items.len(), *policy);
             let cancelled =
-                cancelled.ok_or_else(|| invalid("Missing download cancellation receiver"))?;
+                cancelled.ok_or_else(|| invalid(tr("Missing download cancellation receiver")))?;
             let result = report_transfer(
                 sftp.download_items(
                     parent,
@@ -164,12 +166,12 @@ pub(crate) async fn perform(
             }
             return result;
         }
-        FileOperation::Upload(sources) => {
-            let mut conflicts = Conflicts::new(&notify, sources.len());
+        FileOperation::Upload(sources, policy) => {
+            let mut conflicts = Conflicts::new(&notify, sources.len(), *policy);
             let selected_folder = items.first().map(|item| join(parent, &item.name));
             let target = selected_folder.as_deref().unwrap_or(parent);
             let cancelled =
-                cancelled.ok_or_else(|| invalid("Missing upload cancellation receiver"))?;
+                cancelled.ok_or_else(|| invalid(tr("Missing upload cancellation receiver")))?;
             let result = report_transfer(
                 sftp.upload(
                     target,
@@ -198,14 +200,15 @@ pub(crate) async fn perform(
             FileOperation::Move(directory) => {
                 sftp.rename(&path, &join(directory, &item.name)).await
             }
-            FileOperation::Download(_) | FileOperation::Upload(_) => unreachable!(),
+            FileOperation::Download(..) | FileOperation::Upload(..) => unreachable!(),
         };
         if let Err(error) = result {
             return if items.len() == 1 {
                 Err(error)
             } else {
-                Err(io::Error::other(format!(
+                Err(io::Error::other(tr_format!(
                     "{completed} of {} items completed · {}: {error}",
+                    "已完成 {completed}/{} 项 · {}：{error}",
                     items.len(),
                     super::path_label(&path),
                 )))
@@ -282,9 +285,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 && kind != expected
                 && (expected != Kind::Unknown || kind == Kind::Directory)
             {
-                return Err(invalid(
+                return Err(invalid(tr(
                     "The remote item type changed. Refresh the list before deleting it",
-                ));
+                )));
             }
             match kind {
                 Kind::Directory => {
@@ -293,9 +296,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                         .iter()
                         .map(|entry| {
                             if entry.name.contains(&b'\\') {
-                                return Err(invalid(
+                                return Err(invalid(tr(
                                     "Cannot safely recurse into a name containing a backslash",
-                                ));
+                                )));
                             }
                             Ok((join(&path, &entry.name), false))
                         })

@@ -1,3 +1,5 @@
+use crate::i18n::{tr, tr_format};
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -63,7 +65,7 @@ struct UploadPlan {
 impl UploadPlan {
     fn scan(sources: Vec<PathBuf>, stop: &AtomicBool) -> io::Result<Self> {
         if sources.is_empty() {
-            return Err(invalid("Choose files or folders to upload"));
+            return Err(invalid(tr("Choose files or folders to upload")));
         }
         let mut plan = Self {
             roots: Vec::with_capacity(sources.len()),
@@ -79,7 +81,7 @@ impl UploadPlan {
             }
             let name = upload_name(&path)?;
             if !path.is_absolute() || !roots.insert(name.clone()) {
-                return Err(invalid("Invalid or duplicate upload source"));
+                return Err(invalid(tr("Invalid or duplicate upload source")));
             }
             let metadata =
                 fs::symlink_metadata(&path).map_err(|error| local_error(&path, error))?;
@@ -110,9 +112,9 @@ impl UploadPlan {
             }
             let scan = || -> io::Result<()> {
                 if !metadata.is_dir() {
-                    return Err(invalid(
+                    return Err(invalid(tr(
                         "Only regular files and directories can be uploaded",
-                    ));
+                    )));
                 }
                 for entry in fs::read_dir(&path)? {
                     if stop.load(Ordering::Relaxed) {
@@ -143,7 +145,7 @@ fn upload_name(path: &Path) -> io::Result<Vec<u8>> {
         .and_then(|name| name.to_str())
         .filter(|name| valid_entry_name(name.as_bytes()) && !name.contains('\\'))
         .map(|name| name.as_bytes().to_vec())
-        .ok_or_else(|| invalid("The local item has no valid SFTP file name"))
+        .ok_or_else(|| invalid(tr("The local item has no valid SFTP file name")))
 }
 
 struct UploadLimits {
@@ -159,7 +161,7 @@ impl UploadLimits {
             .write
             .min(self.packet.saturating_sub(25 + handle.len()));
         if size == 0 {
-            return Err(invalid("Invalid SFTP write limit"));
+            return Err(invalid(tr("Invalid SFTP write limit")));
         }
         Ok(size)
     }
@@ -245,15 +247,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         };
         if let Err(error) = result {
             if !self.is_synchronized() {
-                return Err(io::Error::other(format!(
+                return Err(io::Error::other(tr_format!(
                     "{error}. Lost SFTP synchronization. Check {} for staged files",
+                    "{error}。SFTP 已失去同步。请检查 {} 中是否有暂存文件",
                     path_label(&staging)
                 )));
             }
             return match self.cleanup_upload(&staging).await {
                 Ok(()) => Err(error),
-                Err(cleanup) => Err(io::Error::other(format!(
+                Err(cleanup) => Err(io::Error::other(tr_format!(
                     "{error}. Could not remove {}: {cleanup}",
+                    "{error}。无法移除 {}：{cleanup}",
                     path_label(&staging)
                 ))),
             };
@@ -295,19 +299,23 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                         continue;
                     }
                     reply.check_status()?;
-                    return Err(invalid("Unexpected SFTP status for destination lookup"));
+                    return Err(invalid(tr("Unexpected SFTP status for destination lookup")));
                 }
                 let existing = reply.expect(ATTRS)?.attributes(b"")?;
                 let blocked = if root.directory || Kind::from_mode(existing.mode) != Kind::File {
-                    Some("Only regular files can be replaced. Folders are never merged.")
+                    Some(tr(
+                        "Only regular files can be replaced. Folders are never merged.",
+                    ))
                 } else if !self.posix_rename {
-                    Some("This server does not support atomic replacement.")
+                    Some(tr("This server does not support atomic replacement."))
                 } else if existing.has_extended_attributes
                     || existing.mode.is_some_and(|mode| mode & 0o7000 != 0)
                     || existing.modified.is_none()
                     || existing.size.is_none()
                 {
-                    Some("The original file cannot be checked or preserved safely.")
+                    Some(tr(
+                        "The original file cannot be checked or preserved safely.",
+                    ))
                 } else {
                     None
                 };
@@ -371,7 +379,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                         return Ok(true);
                     }
                     reply.check_status()?;
-                    return Err(invalid("Unexpected SFTP status for destination lookup"));
+                    return Err(invalid(tr("Unexpected SFTP status for destination lookup")));
                 }
                 reply.expect(ATTRS)?;
                 Ok(false)
@@ -384,7 +392,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 return Ok(name);
             }
         }
-        Err(invalid("Could not find an available remote file name"))
+        Err(invalid(tr("Could not find an available remote file name")))
     }
 
     async fn cleanup_upload(&mut self, staging: &[u8]) -> io::Result<()> {
@@ -396,7 +404,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             for directory in &level {
                 // Recheck before descending. Never follow a replacement symlink.
                 if Kind::from_mode(self.metadata(directory, false).await?.mode) != Kind::Directory {
-                    return Err(invalid("Upload staging directory changed type"));
+                    return Err(invalid(tr("Upload staging directory changed type")));
                 }
                 let entries = self
                     .read_directory_until(directory, MAX_LISTING_READS, || false)
@@ -405,9 +413,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 let mut unknown = Vec::new();
                 for entry in entries {
                     if entry.name.contains(&b'\\') {
-                        return Err(invalid(
+                        return Err(invalid(tr(
                             "Cannot safely remove an upload name containing a backslash",
-                        ));
+                        )));
                     }
                     let path = join(directory, &entry.name);
                     match entry.kind {
@@ -464,7 +472,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 if let Some(original) = &root.replace {
                     let mode = original
                         .mode
-                        .ok_or_else(|| invalid("Missing original file mode"))?;
+                        .ok_or_else(|| invalid(tr("Missing original file mode")))?;
                     self.check_write_access(&to).await?;
                     self.preserve_file_attributes(&from, mode, original.ownership)
                         .await?;
@@ -488,8 +496,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 let replies = self.upload_requests(LSTAT, &paths, &[]).await?;
                 for ((name, original), reply) in replacements.into_iter().zip(replies) {
                     if reply.expect(ATTRS)?.attributes(b"")? != *original {
-                        return Err(io::Error::other(format!(
+                        return Err(io::Error::other(tr_format!(
                             "Remote file changed before replacement: {}",
+                            "替换前远程文件已发生变化：{}",
                             path_label(name)
                         )));
                     }
@@ -516,8 +525,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 }
             }
             if let Some((name, error)) = failure {
-                return Err(io::Error::other(format!(
+                return Err(io::Error::other(tr_format!(
                     "Published {completed} of {} items. {}: {error}",
+                    "已上传 {completed}/{} 项。{}：{error}",
                     roots.len(),
                     path_label(name)
                 )));
@@ -564,9 +574,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             let target = replies.next().unwrap();
             let mode = target.expect(ATTRS)?.attributes(b"")?.mode;
             if Kind::from_mode(mode) != Kind::Directory {
-                return Err(invalid(
+                return Err(invalid(tr(
                     "The remote upload destination is no longer a directory",
-                ));
+                )));
             }
         }
         let mut limits = UploadLimits::default();
@@ -654,5 +664,5 @@ fn check_cancelled(cancelled: &mut oneshot::Receiver<()>) -> io::Result<()> {
 }
 
 fn upload_cancelled() -> io::Error {
-    io::Error::new(ErrorKind::Interrupted, "Upload canceled")
+    io::Error::new(ErrorKind::Interrupted, tr("Upload canceled"))
 }

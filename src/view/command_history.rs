@@ -1,21 +1,21 @@
-#[cfg(windows)]
 use std::time::Duration;
 
-#[cfg(windows)]
 use iced::border;
-use iced::widget::{Column, button, column, container, row, scrollable, text, text_input};
-#[cfg(windows)]
-use iced::widget::{progress_bar, tooltip};
-use iced::{Alignment, Element, Length, Size};
+use iced::widget::{
+    button, column, container, keyed_column, progress_bar, row, sensor, space, text, text_input,
+    tooltip,
+};
+use iced::{Alignment, Element, Length};
 
 use super::{
-    ConnectionTree, ConnectionTreeView, connection_tree, control, editor, horizontal_rule, resize,
-    vertical_rule,
+    ConnectionTree, ConnectionTreeView, connection_tree, control, editor, horizontal_rule,
+    pane_scroll, vertical_rule,
 };
+use crate::i18n::tr;
 use crate::icons::Icon;
 #[cfg(windows)]
 use crate::model::CommandHistoryLocation;
-use crate::model::{CommandHistoryAction, CommandHistoryDialog, Workspace};
+use crate::model::{CommandHistoryAction, HistoryBrowser, Workspace};
 use crate::storage::HistoryOrder;
 use crate::style::*;
 #[cfg(windows)]
@@ -24,54 +24,40 @@ use crate::{
     COMMAND_HISTORY_CONNECTION_SEARCH, COMMAND_HISTORY_LIST, COMMAND_HISTORY_SEARCH, Message,
 };
 
-pub(super) fn dialog<'a>(
+pub(super) fn browser<'a>(
     state: &'a Workspace,
-    draft: &'a CommandHistoryDialog,
+    draft: &'a HistoryBrowser,
+    history_order: HistoryOrder,
+    width: f32,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
-    resize::dialog(
-        draft.bounds,
-        Size::new(900.0, 540.0),
-        Size::new(560.0, 300.0),
-        false,
-        colors,
-        |bounds| Message::CommandHistory(CommandHistoryAction::Resize(bounds)),
-        move |size| {
-            let view = ConnectionTreeView::History(draft);
-            let connections = ConnectionTree::new(state, view);
-            panel(
-                draft,
-                connection_tree(state, &connections, view),
-                state
-                    .active
-                    .filter(|id| state.sessions[id].can_insert_history())
-                    .map(|id| state.session_name(id)),
-                size,
-                colors,
-            )
-        },
-    )
-}
-
-fn panel<'a>(
-    draft: &'a CommandHistoryDialog,
-    connections: Element<'a, Message>,
-    destination: Option<&'a str>,
-    size: Size,
-    colors: &'static Colors,
-) -> Element<'a, Message> {
-    let connection_search = text_input("Search connections", &draft.connection_query)
+    if let Some(error) = &state.storage_error {
+        return interface_text(error).color(colors.error).into();
+    }
+    let compact = width < 520.0;
+    let connections = || {
+        let view = ConnectionTreeView::History(draft);
+        let tree = ConnectionTree::new(state, view);
+        connection_tree(state, &tree, view)
+    };
+    let connection_search = text_input(tr("Search connections"), &draft.connection_query)
         .id(COMMAND_HISTORY_CONNECTION_SEARCH)
         .font(UI_FONT)
-        .size(TERMINAL_FONT_SIZE)
+        .size(interface_font_size())
         .padding([6, 8])
         .style(connection_input)
         .on_input(|query| Message::CommandHistory(CommandHistoryAction::SearchConnections(query)));
+    if compact && draft.selected.is_none() {
+        return column![connection_search, connections()]
+            .spacing(8)
+            .height(Length::Fill)
+            .into();
+    }
     let search_action = |value| Message::CommandHistory(CommandHistoryAction::Search(value));
-    let search = text_input("Search commands", &draft.search)
+    let search = text_input(tr("Search commands"), &draft.search)
         .id(COMMAND_HISTORY_SEARCH)
         .font(UI_FONT)
-        .size(TERMINAL_FONT_SIZE)
+        .size(interface_font_size())
         .padding([6, 8])
         .style(connection_input)
         .on_input_maybe(draft.selected.is_some().then_some(search_action));
@@ -79,7 +65,7 @@ fn panel<'a>(
     let order_button = |label: &'static str, order| {
         button(interface_text(label).size(12))
             .padding([5, 7])
-            .style(if draft.order == order {
+            .style(if history_order == order {
                 selected
             } else {
                 quiet
@@ -87,170 +73,201 @@ fn panel<'a>(
             .on_press(Message::CommandHistory(CommandHistoryAction::Sort(order)))
     };
     let sorting = row![
-        order_button("Most used", HistoryOrder::Frequent),
-        order_button("Most recent", HistoryOrder::Recent),
+        order_button(tr("Most used"), HistoryOrder::Frequent),
+        order_button(tr("Most recent"), HistoryOrder::Recent),
     ]
     .spacing(4);
-    let query = draft.search.trim().to_lowercase();
-    let marked_count = draft.marked_count();
-    let can_insert = destination.is_some() && marked_count == 0;
-    let mut results = Column::new().width(Length::Fill);
-    let mut found = false;
-    if let Some(source) = draft.selected {
-        for entry in &draft.entries {
-            if !query.is_empty() && !entry.command.to_lowercase().contains(&query) {
-                continue;
-            }
-            found = true;
-            let marked = draft.is_marked(&entry.key);
-            let color = if marked { colors.secondary } else { colors.ink };
-            let description = text(entry.command.as_ref())
-                .font(TERMINAL_FONT)
-                .size(TERMINAL_FONT_SIZE)
-                .color(color)
-                .width(Length::Fill);
-            results = results
-                .push(
-                    container(
-                        row![
-                            description,
-                            control(
-                                Icon::Copy,
-                                colors.tool,
-                                26,
-                                26,
-                                Message::CommandHistory(CommandHistoryAction::Copy(
-                                    entry.key.clone()
-                                )),
-                                "Copy command",
-                                quiet,
-                            ),
-                            control(
-                                Icon::Terminal,
-                                if can_insert {
-                                    colors.tool
-                                } else {
-                                    colors.offline
-                                },
-                                26,
-                                26,
-                                can_insert.then(|| Message::CommandHistory(
-                                    CommandHistoryAction::Insert(entry.key.clone()),
-                                )),
-                                if marked_count != 0 {
-                                    "Finish or undo pending deletions first"
-                                } else if destination.is_some() {
-                                    "Insert at the active terminal cursor without running"
-                                } else {
-                                    "No active terminal ready for input"
-                                },
-                                quiet,
-                            ),
-                            control(
-                                Icon::Close,
-                                if marked {
-                                    colors.secondary
-                                } else {
-                                    colors.tool
-                                },
-                                30,
-                                26,
-                                Message::CommandHistory(CommandHistoryAction::Toggle {
-                                    source,
-                                    key: entry.key.clone(),
-                                }),
-                                if marked {
-                                    "Undo deletion mark"
-                                } else {
-                                    "Mark for deletion"
-                                },
-                                quiet,
-                            ),
-                        ]
-                        .align_y(Alignment::Center)
-                        .spacing(8),
-                    )
-                    .padding([5, 6]),
-                )
-                .push(horizontal_rule(colors.rule));
-        }
-    }
-    if !found && draft.error.is_none() {
-        let empty = if draft.selected.is_none() {
-            "Select a connection to view its command history"
-        } else if draft.entries.is_empty() {
-            "No saved commands"
-        } else {
-            "No matching commands"
+    let list = command_list(draft, colors);
+    let mut commands = column![].spacing(8).height(Length::Fill);
+    if compact {
+        let back = button(interface_text(tr("‹ Connections")))
+            .padding([4, 6])
+            .style(quiet)
+            .on_press(Message::CommandHistory(CommandHistoryAction::Connections));
+        let name = match draft.selected {
+            Some(crate::terminal::HistorySource::Ssh(id)) => state
+                .profiles
+                .iter()
+                .find(|profile| profile.connection.id == id)
+                .map_or("", |profile| profile.connection.name.as_str()),
+            #[cfg(windows)]
+            Some(crate::terminal::HistorySource::Local(shell)) => shell.label(),
+            None => "",
         };
-        results = results.push(container(interface_text(empty).color(colors.secondary)).padding(8));
-    }
-    let list = scrollable(results)
-        .id(COMMAND_HISTORY_LIST)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(scroll_thumb);
-    #[cfg(windows)]
-    let controls_enabled = !draft.location_busy();
-    #[cfg(not(windows))]
-    let controls_enabled = true;
-    let cancel = controls_enabled.then_some(Message::CommandHistory(CommandHistoryAction::Cancel));
-    let mut footer = row![];
-    if marked_count != 0 {
-        footer = footer.push(
-            interface_text(format!("{marked_count} marked for deletion")).color(colors.secondary),
+        commands = commands.push(
+            row![back, super::clipped_text(interface_text(name))]
+                .spacing(8)
+                .align_y(Alignment::Center),
         );
-    } else if let Some(name) = destination {
-        footer = footer.push(super::clipped_text(
-            interface_text(format!("Insert into {name}")).color(colors.secondary),
-        ));
     }
-    let footer = footer
-        .push(editor::dialog_actions(
-            "OK",
-            controls_enabled.then_some(Message::CommandHistory(CommandHistoryAction::Confirm)),
-            cancel.clone(),
-            if marked_count == 0 { accent } else { danger },
-        ))
-        .align_y(Alignment::Center)
-        .spacing(8);
-    let mut commands = column![search, sorting].spacing(8).height(Length::Fill);
+    commands = commands.push(search).push(sorting);
     if let Some(error) = &draft.error {
         commands = commands.push(interface_text(error).color(colors.error));
     }
-    let panes = row![
-        column![connection_search, connections]
+    let commands = commands.push(list).width(Length::Fill);
+    if compact {
+        return commands.into();
+    }
+    row![
+        column![connection_search, connections()]
             .spacing(8)
-            .width(Length::FillPortion(1))
+            .width((width * 0.35).clamp(200.0, 320.0))
             .height(Length::Fill),
         vertical_rule(colors.rule, Length::Fill),
-        container(commands.push(list))
-            .width(Length::FillPortion(2))
-            .height(Length::Fill),
+        commands,
     ]
-    .spacing(8)
-    .height(Length::Fill);
-    let content = Column::new().spacing(8).height(Length::Fill);
-    #[cfg(windows)]
-    let content = content.push(storage_row(&draft.location, colors));
-    editor::dialog_card(
-        "Command History",
-        content.push(panes).push(footer),
-        cancel,
-        colors,
-    )
-    .width(size.width)
-    .height(size.height)
+    .spacing(10)
+    .height(Length::Fill)
     .into()
 }
 
+fn command_list<'a>(draft: &'a HistoryBrowser, colors: &'static Colors) -> Element<'a, Message> {
+    let count = draft.matches.len();
+    if count == 0 {
+        let label = if draft.loading() {
+            tr("Loading command history…")
+        } else if draft.error.is_some() {
+            ""
+        } else if draft.selected.is_none() {
+            tr("Select a connection to view its command history")
+        } else if draft.commands.entries.is_empty() {
+            tr("No saved commands")
+        } else {
+            tr("No matching commands")
+        };
+        return container(interface_text(label).color(colors.secondary))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(8)
+            .into();
+    }
+
+    // Keep the scroll extent exact, including each row's one-pixel separator.
+    const ROW: f32 = 37.0;
+    const BUFFER: usize = 3;
+    let list = draft.list_id;
+    let height = if draft.height > 0.0 {
+        draft.height
+    } else {
+        680.0
+    };
+    let visible = (height / ROW).ceil() as usize;
+    let first = draft.first_row.min(count.saturating_sub(visible));
+    let start = first.saturating_sub(BUFFER);
+    let end = (first + visible + BUFFER + 1).min(count);
+    let mut rows = keyed_column![].width(Length::Fill);
+    for &index in &draft.matches[start..end] {
+        let entry = &draft.commands.entries[index];
+        let marked = draft.is_marked(&entry.key);
+        let color = if marked { colors.secondary } else { colors.ink };
+        let command = || {
+            text(entry.command.as_ref())
+                .font(TERMINAL_FONT)
+                .size(TERMINAL_FONT_SIZE)
+        };
+        let description = tooltip(
+            super::clipped_text(command().color(color)),
+            container(command().wrapping(text::Wrapping::WordOrGlyph)).max_width(480),
+            tooltip::Position::Top,
+        )
+        .padding(8)
+        .delay(Duration::from_millis(400))
+        .style(move |_| container::Style {
+            border: border::rounded(4).width(1).color(colors.rule),
+            ..surface(colors.tooltip)
+        });
+        let actions = row![
+            description,
+            control(
+                Icon::Copy,
+                colors.tool,
+                26,
+                26,
+                Message::CommandHistory(CommandHistoryAction::Copy { list, index }),
+                tr("Copy command"),
+                quiet,
+            ),
+            control(
+                if marked { Icon::Reset } else { Icon::Trash },
+                if marked { colors.error } else { colors.tool },
+                30,
+                26,
+                Message::CommandHistory(CommandHistoryAction::Toggle { list, index }),
+                if marked {
+                    tr("Undo deletion mark")
+                } else {
+                    tr("Mark for deletion")
+                },
+                quiet,
+            ),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(8);
+        rows = rows.push(
+            index,
+            column![
+                container(actions).height(ROW - 1.0).padding([5, 6]),
+                horizontal_rule(colors.rule),
+            ],
+        );
+    }
+    let viewport = move |first_row, height| {
+        Message::CommandHistory(CommandHistoryAction::Viewport {
+            list,
+            first_row,
+            height,
+        })
+    };
+    let scroll = pane_scroll(column![
+        space().height(start as f32 * ROW),
+        rows,
+        space().height((count - end) as f32 * ROW),
+    ])
+    .id(COMMAND_HISTORY_LIST)
+    .on_scroll(move |view| {
+        viewport(
+            Some((view.absolute_offset().y / ROW) as usize),
+            view.bounds().height,
+        )
+    });
+    sensor(scroll)
+        .key(list)
+        .on_show(move |size| viewport(Some(0), size.height))
+        .on_resize(move |size| viewport(None, size.height))
+        .into()
+}
+
+pub(super) fn history_progress(
+    title: &'static str,
+    processed: usize,
+    total: usize,
+    label: String,
+    colors: &'static Colors,
+) -> Element<'static, Message> {
+    editor::dialog_panel(
+        title,
+        column![
+            interface_text(label).color(colors.secondary),
+            progress_bar(0.0..=total as f32, processed as f32)
+                .length(Length::Fill)
+                .girth(7),
+        ]
+        .spacing(8),
+        360,
+        None,
+        colors,
+    )
+}
+
 #[cfg(windows)]
-fn storage_row<'a>(
+pub(super) fn storage_row<'a>(
     location: &'a CommandHistoryLocation,
+    pending: Option<&std::path::Path>,
+    choose: Message,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
-    let path = location.directory.as_ref().map_or_else(
-        || "Unavailable".to_owned(),
+    let path = pending.or(location.directory.as_deref()).map_or_else(
+        || tr("Unavailable").to_owned(),
         |directory| directory.to_string_lossy().into_owned(),
     );
     let value = container(super::clipped_text(
@@ -281,21 +298,15 @@ fn storage_row<'a>(
     });
     let change_location: Element<'a, Message> = control(
         Icon::Folder,
-        if location.busy() {
-            colors.secondary
-        } else {
-            colors.tool
-        },
+        colors.tool,
         30,
         24,
-        (!location.busy()).then_some(Message::CommandHistory(
-            CommandHistoryAction::ChooseLocation,
-        )),
-        "Change command history location",
+        choose,
+        tr("Change command history location"),
         quiet,
     );
     let mut summary = row![
-        interface_text("Storage location")
+        interface_text(tr("Storage location"))
             .size(12)
             .color(colors.secondary),
         value,
@@ -304,7 +315,11 @@ fn storage_row<'a>(
     .spacing(8)
     .align_y(Alignment::Center);
     if location.synced {
-        summary = summary.push(interface_text("Synced").size(12).color(colors.secondary));
+        summary = summary.push(
+            interface_text(tr("Synced"))
+                .size(12)
+                .color(colors.secondary),
+        );
     }
     let mut content = column![summary].spacing(4);
     if let Some(error) = &location.error {
@@ -324,15 +339,19 @@ pub(super) fn relocation_progress(
     colors: &'static Colors,
 ) -> Element<'static, Message> {
     let (label, fraction, copied) = match progress {
-        HistoryRelocationProgress::CheckingDirectory => ("Checking folder permissions…", 0.0, None),
-        HistoryRelocationProgress::PreparingHistory => ("Preparing command history…", 0.0, None),
+        HistoryRelocationProgress::CheckingDirectory => {
+            (tr("Checking folder permissions…"), 0.0, None)
+        }
+        HistoryRelocationProgress::PreparingHistory => {
+            (tr("Preparing command history…"), 0.0, None)
+        }
         HistoryRelocationProgress::Copying { completed, total } => (
-            "Syncing history files…",
+            tr("Syncing history files…"),
             (completed + 1) as f32 / (total + 2) as f32,
             Some((completed, total)),
         ),
         HistoryRelocationProgress::Switching { total } => (
-            "Saving the new location…",
+            tr("Saving the new location…"),
             (total + 1) as f32 / (total + 2) as f32,
             (total != 0).then_some((total, total)),
         ),
@@ -343,7 +362,7 @@ pub(super) fn relocation_progress(
             detail.push(interface_text(format!("{completed} / {total}")).color(colors.secondary));
     }
     editor::dialog_panel(
-        "Changing command history location",
+        tr("Changing command history location"),
         column![
             detail,
             progress_bar(0.0..=1.0, fraction)

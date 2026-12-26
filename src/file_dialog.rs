@@ -31,11 +31,30 @@ use windows::core::{BOOL, HRESULT, HSTRING, Interface, Owned, PCWSTR, Ref, imple
 
 use crate::Message;
 use crate::files::{DownloadDestination, valid_windows_name};
+use crate::i18n::{tr, tr_format};
 
-pub(crate) fn pick_download(request: Uuid, file_name: Option<Vec<u8>>) -> Task<Message> {
+pub(crate) fn pick_download(
+    request: Uuid,
+    file_name: Option<Vec<u8>>,
+    preferred: Option<PathBuf>,
+) -> Task<Message> {
     pick_in_window(
         move |owner| {
-            show_path(owner, file_name.as_deref(), w!("Choose download folder")).map(|path| {
+            // Probe removable and network folders off the UI thread. Fall back
+            // to Save As when a single remote name cannot be used on Windows.
+            if let Some(folder) = &preferred
+                && file_name
+                    .as_deref()
+                    .is_none_or(|name| std::str::from_utf8(name).is_ok_and(valid_windows_name))
+                && folder.is_dir()
+            {
+                return Ok(Some(DownloadDestination::IntoDirectory(folder.clone())));
+            }
+            let choice = match file_name.as_deref() {
+                Some(name) => PathChoice::Download(name),
+                None => PathChoice::Folder(tr("Choose download folder")),
+            };
+            show_path(owner, choice).map(|path| {
                 path.map(|path| {
                     if file_name.is_some() {
                         DownloadDestination::SaveAs(path)
@@ -49,18 +68,41 @@ pub(crate) fn pick_download(request: Uuid, file_name: Option<Vec<u8>>) -> Task<M
     )
 }
 
-pub(crate) fn pick_history_folder() -> Task<Message> {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SettingsFolder {
+    CommandHistory,
+    Downloads,
+}
+
+pub(crate) fn pick_settings_folder(
+    folder: SettingsFolder,
+    complete: fn(Result<Option<PathBuf>, String>) -> Message,
+) -> Task<Message> {
     pick_in_window(
-        |owner| {
-            show_path(
-                owner,
-                None,
-                w!("Choose a parent folder for command history"),
-            )
+        move |owner| {
+            let title = match folder {
+                SettingsFolder::Downloads => tr("Choose the default download folder"),
+                SettingsFolder::CommandHistory => tr("Choose a parent folder for command history"),
+            };
+            show_path(owner, PathChoice::Folder(title))
         },
-        |result| {
-            Message::CommandHistory(crate::model::CommandHistoryAction::LocationChosen(result))
+        complete,
+    )
+}
+
+pub(crate) fn save_diagnostics(
+    report: String,
+    complete: fn(Result<Option<&'static str>, String>) -> Message,
+) -> Task<Message> {
+    pick_in_window(
+        move |owner| {
+            let Some(path) = show_path(owner, PathChoice::Diagnostics)? else {
+                return Ok(None);
+            };
+            crate::storage::replace(&path, report.as_bytes())?;
+            Ok(Some("Diagnostics exported."))
         },
+        complete,
     )
 }
 
@@ -87,9 +129,10 @@ fn pick_in_window<T: Send + 'static>(
         })
         .then(move |owner| {
             let Some(owner) = owner else {
-                return Task::done(complete(Err(
-                    "Could not open a file dialog for this window".into(),
-                )));
+                return Task::done(complete(Err(tr(
+                    "Could not open a file dialog for this window",
+                )
+                .into())));
             };
             let show = show.clone();
             Task::perform(on_shell_thread(move || show(owner)), complete)
@@ -115,16 +158,16 @@ async fn on_shell_thread<T: Send + 'static>(
         .map_err(|error| error.to_string())?;
     receive
         .await
-        .map_err(|_| "The Windows shell operation ended unexpectedly".to_owned())?
+        .map_err(|_| tr("The Windows shell operation ended unexpectedly").to_owned())?
 }
 
 pub(crate) async fn open_url(url: String) -> bool {
     on_shell_thread(move || browser::open(&url)).await.is_ok()
 }
 
-// Only the download picker can supply a network location. Paths printed by a
+// Only open a configured or user-selected directory here. Paths printed by a
 // terminal still go through the drive-only checks in reveal_path.
-pub(crate) async fn open_download_folder(folder: PathBuf) -> bool {
+pub(crate) async fn open_folder(folder: PathBuf) -> bool {
     on_shell_thread(move || {
         use std::path::{Component, Prefix};
         let Some(Component::Prefix(prefix)) = folder.components().next() else {
@@ -206,28 +249,39 @@ impl Drop for ComApartment {
     }
 }
 
-fn show_path(
-    owner: isize,
-    file_name: Option<&[u8]>,
-    folder_title: windows::core::PCWSTR,
-) -> windows::core::Result<Option<PathBuf>> {
+enum PathChoice<'a> {
+    Folder(&'a str),
+    Download(&'a [u8]),
+    Diagnostics,
+}
+
+fn show_path(owner: isize, choice: PathChoice<'_>) -> windows::core::Result<Option<PathBuf>> {
     // SAFETY: The picker owns this thread and keeps all COM interfaces on it.
     unsafe {
-        let class = if file_name.is_none() {
+        let class = if matches!(choice, PathChoice::Folder(_)) {
             &FileOpenDialog
         } else {
             &FileSaveDialog
         };
         let dialog: IFileDialog = CoCreateInstance(class, None, CLSCTX_INPROC_SERVER)?;
         let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
-        if let Some(name) = file_name {
-            // The transfer center handles conflicts, including Skip and Keep both.
-            options |= FOS_NODEREFERENCELINKS;
-            options &= !FOS_OVERWRITEPROMPT;
-            dialog.SetFileName(&HSTRING::from(suggested_name(name)))?;
-        } else {
-            options |= FOS_PICKFOLDERS;
-            dialog.SetTitle(folder_title)?;
+        match choice {
+            PathChoice::Folder(title) => {
+                options |= FOS_PICKFOLDERS;
+                dialog.SetTitle(&HSTRING::from(title))?;
+            }
+            PathChoice::Download(name) => {
+                // The transfer center handles conflicts, including Skip and Keep both.
+                options |= FOS_NODEREFERENCELINKS;
+                options &= !FOS_OVERWRITEPROMPT;
+                dialog.SetFileName(&HSTRING::from(suggested_name(name)))?;
+            }
+            PathChoice::Diagnostics => {
+                options |= FOS_NODEREFERENCELINKS | FOS_OVERWRITEPROMPT;
+                dialog.SetTitle(&HSTRING::from(tr("Export diagnostics")))?;
+                dialog.SetFileName(w!("RsTerminal-diagnostics.txt"))?;
+                dialog.SetDefaultExtension(w!("txt"))?;
+            }
         }
         dialog.SetOptions(options)?;
         match dialog.Show(Some(HWND(owner as _))) {
@@ -258,9 +312,9 @@ fn show_upload(owner: isize) -> windows::core::Result<Option<Vec<PathBuf>>> {
                 | FOS_ALLOWMULTISELECT
                 | FOS_NODEREFERENCELINKS,
         )?;
-        dialog.SetTitle(w!("Choose files and folders to upload"))?;
+        dialog.SetTitle(&HSTRING::from(tr("Choose files and folders to upload")))?;
         let controls: IFileDialogCustomize = dialog.cast()?;
-        controls.AddPushButton(UPLOAD_SELECTED, &HSTRING::from(UPLOAD_LABEL))?;
+        controls.AddPushButton(UPLOAD_SELECTED, &HSTRING::from(tr(UPLOAD_LABEL)))?;
         controls.MakeProminent(UPLOAD_SELECTED)?;
         let events: IFileDialogEvents = UploadSelection {
             selected: selected.clone(),
@@ -432,9 +486,9 @@ fn update_upload_label(dialog: &IFileDialog) -> windows::core::Result<()> {
             .and_then(|view| view.ItemCount(SVGIO_SELECTION))
             .unwrap_or_default();
         let label = match count {
-            1 => HSTRING::from("Upload 1 item"),
-            2.. => HSTRING::from(format!("Upload {count} items")),
-            _ => HSTRING::from(UPLOAD_LABEL),
+            1 => HSTRING::from(tr("Upload 1 item")),
+            2.. => HSTRING::from(tr_format!("Upload {count} items", "上传 {count} 项")),
+            _ => HSTRING::from(tr(UPLOAD_LABEL)),
         };
         controls.SetControlLabel(UPLOAD_SELECTED, &label)
     }

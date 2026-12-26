@@ -1,3 +1,5 @@
+use crate::i18n::{tr, tr_format};
+
 use std::io;
 use std::sync::Arc;
 
@@ -31,7 +33,7 @@ impl FileVersion {
         let mode = metadata
             .mode
             .filter(|&mode| Kind::from_mode(Some(mode)) == Kind::File)
-            .ok_or_else(|| invalid("Only regular remote files can be opened in the editor"))?;
+            .ok_or_else(|| invalid(tr("Only regular remote files can be opened in the editor")))?;
         Ok(Self {
             modified: metadata.modified,
             mode,
@@ -74,11 +76,12 @@ pub(crate) enum RemoteFileResult {
 }
 
 pub(crate) fn validate_editor_text(bytes: &[u8]) -> Result<&str, &'static str> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "The editor supports UTF-8 text only.")?;
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| tr("The editor supports UTF-8 text only."))?;
     if bytes.iter().any(|&byte| {
         byte.is_ascii_control() && !matches!(byte, b'\n' | b'\r' | b'\t' | 0x0c | 0x1b)
     }) {
-        return Err("The text contains unsupported control characters.");
+        return Err(tr("The text contains unsupported control characters."));
     }
     Ok(text)
 }
@@ -90,10 +93,10 @@ pub(crate) async fn edit_remote_file(
     operation: &RemoteFileOperation,
     cancelled: Option<oneshot::Receiver<()>>,
 ) -> io::Result<RemoteFileResult> {
-    let directory = parent(path).ok_or_else(|| invalid("Invalid remote file path"))?;
+    let directory = parent(path).ok_or_else(|| invalid(tr("Invalid remote file path")))?;
     let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
     if !path.starts_with(b"/") || path.contains(&0) || !valid_entry_name(name) {
-        return Err(invalid("Invalid remote file path"));
+        return Err(invalid(tr("Invalid remote file path")));
     }
     let mut sftp = Sftp::connect(reader, writer).await?;
     match operation {
@@ -106,8 +109,8 @@ pub(crate) async fn edit_remote_file(
             bytes,
             backup,
         } => {
-            let cancelled =
-                cancelled.ok_or_else(|| invalid("Missing editor save cancellation receiver"))?;
+            let cancelled = cancelled
+                .ok_or_else(|| invalid(tr("Missing editor save cancellation receiver")))?;
             sftp.save_from_editor(directory, path, original, bytes, *backup, cancelled)
                 .await
         }
@@ -117,7 +120,7 @@ pub(crate) async fn edit_remote_file(
 fn size_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::FileTooLarge,
-        "The editor supports files up to 2 MiB. Use Download for larger files.",
+        tr("The editor supports files up to 2 MiB. Use Download for larger files."),
     )
 }
 
@@ -143,9 +146,9 @@ fn non_text_extension(path: &[u8]) -> bool {
 }
 
 fn conflict() -> io::Error {
-    io::Error::other(
+    io::Error::other(tr(
         "Save conflict. The remote file changed or could not be verified. Your edits were kept.",
-    )
+    ))
 }
 
 fn check_save_cancelled(cancelled: &mut oneshot::Receiver<()>) -> io::Result<()> {
@@ -157,7 +160,7 @@ fn check_save_cancelled(cancelled: &mut oneshot::Receiver<()>) -> io::Result<()>
     } else {
         Err(io::Error::new(
             io::ErrorKind::Interrupted,
-            "Remote file save canceled",
+            tr("Remote file save canceled"),
         ))
     }
 }
@@ -217,7 +220,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             || metadata.size.is_some_and(|size| size != bytes.len() as u64)
             || current.size.is_some_and(|size| size != bytes.len() as u64)
         {
-            return Err(invalid("The remote file changed while it was being read"));
+            return Err(invalid(tr(
+                "The remote file changed while it was being read",
+            )));
         }
         Ok(RemoteFile {
             bytes: bytes.into(),
@@ -249,13 +254,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         if !self.posix_rename {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "This SFTP server does not advertise atomic file replacement. Your edits were kept.",
+                tr(
+                    "This SFTP server does not advertise atomic file replacement. Your edits were kept.",
+                ),
             ));
         }
         if original.version.has_extended_attributes {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "The remote file has extended attributes that SFTP cannot safely preserve. Your edits were kept.",
+                tr(
+                    "The remote file has extended attributes that SFTP cannot safely preserve. Your edits were kept.",
+                ),
             ));
         }
         let metadata = self.metadata(path, false).await.map_err(|_| conflict())?;
@@ -377,9 +386,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             .check_status()?;
         let version = FileVersion::from_metadata(&self.metadata(temporary, false).await?)?;
         if version.mode != mode || ownership.is_some_and(|owner| version.ownership != Some(owner)) {
-            return Err(invalid(
+            return Err(invalid(tr(
                 "Could not preserve the remote file permissions and ownership",
-            ));
+            )));
         }
         Ok(())
     }
@@ -452,8 +461,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             match self.rename(staged, &backup).await {
                 Ok(()) => return Ok(backup),
                 Err(error) if !self.is_synchronized() => {
-                    return Err(io::Error::other(format!(
+                    return Err(io::Error::other(tr_format!(
                         "Could not confirm the backup. Check {} on the server. {error}",
+                        "无法确认备份结果。请检查服务器上的 {}。{error}",
                         path_label(&backup),
                     )));
                 }
@@ -465,7 +475,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 }
             }
         }
-        Err(invalid("Could not find an unused backup name"))
+        Err(invalid(tr("Could not find an unused backup name")))
     }
 
     async fn backup_path_exists(&mut self, path: &[u8]) -> io::Result<bool> {

@@ -14,6 +14,7 @@ use uuid::Uuid;
 use super::transfers::TransferKind;
 use super::{FileAction, Session, Workspace};
 use crate::files::{self, DownloadDestination, FileItem, FileOperation};
+use crate::i18n::{tr, tr_format};
 use crate::terminal::Input;
 use crate::{DIRECTORY_NAME, FILE_FORM_VALUE, Message, TERMINAL_FOCUS};
 
@@ -101,8 +102,9 @@ impl FileTarget {
         match self.items.as_slice() {
             [] => files::path_label(&self.parent),
             [item] => files::path_label(&files::join(&self.parent, &item.name)),
-            items => format!(
+            items => tr_format!(
                 "{} items in {}",
+                "{1} 中的 {0} 项",
                 items.len(),
                 files::path_label(&self.parent)
             ),
@@ -163,7 +165,7 @@ impl FileForm {
             FileCommand::Delete | FileCommand::Upload => None,
             FileCommand::Rename => {
                 let [item] = self.target.items.as_slice() else {
-                    return Some("Choose a single item to rename");
+                    return Some(tr("Choose a single item to rename"));
                 };
                 if self.value.trim().is_empty()
                     || matches!(self.value.as_str(), "." | "..")
@@ -172,13 +174,14 @@ impl FileForm {
                         .chars()
                         .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
                 {
-                    return Some("Enter a single file or folder name");
+                    return Some(tr("Enter a single file or folder name"));
                 }
-                (self.value.as_bytes() == item.name.as_slice()).then_some("Enter a different name")
+                (self.value.as_bytes() == item.name.as_slice())
+                    .then_some(tr("Enter a different name"))
             }
             FileCommand::Move => {
                 if !self.value.starts_with('/') || self.value.chars().any(char::is_control) {
-                    return Some("Enter an absolute remote directory path");
+                    return Some(tr("Enter an absolute remote directory path"));
                 }
                 let directory = self.value.trim_end_matches('/');
                 let current = self
@@ -187,7 +190,7 @@ impl FileForm {
                     .as_slice()
                     .strip_suffix(b"/")
                     .unwrap_or(&self.target.parent);
-                (directory.as_bytes() == current).then_some("Choose a different directory")
+                (directory.as_bytes() == current).then_some(tr("Choose a different directory"))
             }
             FileCommand::Download => {
                 #[cfg(windows)]
@@ -197,7 +200,7 @@ impl FileForm {
                 #[cfg(not(windows))]
                 {
                     (!Path::new(&self.value).is_absolute())
-                        .then_some("Enter an absolute local directory path")
+                        .then_some(tr("Enter an absolute local directory path"))
                 }
             }
         }
@@ -229,14 +232,14 @@ impl Workspace {
             return false;
         };
         let items = if let Some(entry) = entry {
-            if entry >= directory.entries.len() {
+            if entry >= directory.len() {
                 return false;
             }
             session
                 .files
                 .select_for_menu(entry)
                 .map(|index| {
-                    let entry = &directory.entries[index];
+                    let entry = &directory[index];
                     FileItem {
                         name: entry.name.clone(),
                         kind: entry.kind,
@@ -387,9 +390,24 @@ impl Workspace {
             return Task::none();
         }
         self.file_form = Some(FileForm::new(target, command, value));
+        if command == FileCommand::Delete && !self.sftp_settings.confirm_delete {
+            self.submit_file_form();
+            if self.file_form.is_none() {
+                return self.focus_after_file_dialog();
+            }
+        }
         #[cfg(windows)]
         if command == FileCommand::Download {
-            return self.choose_download_destination();
+            return self.choose_download_destination(self.sftp_settings.download_folder.clone());
+        }
+        #[cfg(not(windows))]
+        if command == FileCommand::Download
+            && let Some(folder) = self.sftp_settings.download_folder.clone()
+            && self.accept_transfer(TransferKind::Download(DownloadDestination::IntoDirectory(
+                folder,
+            )))
+        {
+            return self.focus_after_file_dialog();
         }
         #[cfg(windows)]
         if command == FileCommand::Upload {
@@ -453,7 +471,7 @@ impl Workspace {
         }
         if self.transfers.busy(&self.sessions, tab, &paths) {
             if let Some(task) = &mut self.file_form {
-                task.error = Some("This path is in use by another file operation.".into());
+                task.error = Some(tr("This path is in use by another file operation.").into());
             }
             return;
         }
@@ -496,7 +514,7 @@ impl Workspace {
     }
 
     #[cfg(windows)]
-    pub fn choose_download_destination(&mut self) -> Task<Message> {
+    pub fn choose_download_destination(&mut self, preferred: Option<PathBuf>) -> Task<Message> {
         let Some(task) = self.file_form.as_ref().filter(|task| {
             task.command == FileCommand::Download && self.can_submit_file_form(task)
         }) else {
@@ -507,7 +525,7 @@ impl Workspace {
             [item] if item.kind != files::Kind::Directory => Some(item.name.clone()),
             _ => None,
         };
-        let picker = crate::file_dialog::pick_download(request, single_file);
+        let picker = crate::file_dialog::pick_download(request, single_file, preferred);
         if let Some(task) = &mut self.file_form {
             task.picker = Some(request);
             task.error = None;
@@ -683,7 +701,7 @@ impl Workspace {
         if let Some(task) = &mut self.file_form
             && Self::directory_tab(&self.sessions, task.target.tab).is_none()
         {
-            task.error = Some("SSH session closed".into());
+            task.error = Some(tr("SSH session closed").into());
         }
     }
 }

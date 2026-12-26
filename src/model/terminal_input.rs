@@ -11,6 +11,7 @@ use super::{Session, Workspace};
 use crate::editor_caret::{EditorContent, perform_editor_action};
 use crate::files::{LinkOperation, LinkResolution};
 use crate::ssh::MAX_INPUT_BYTES;
+use crate::storage::CommandSettings;
 use crate::style::TERMINAL_FONT_SIZE;
 use crate::terminal::keyboard::KeyInput;
 use crate::terminal::paste_setup::{self, Reply};
@@ -143,8 +144,14 @@ pub(crate) struct TerminalCompletion {
 }
 
 impl TerminalCompletion {
-    fn new(session: usize, tab: Uuid, screen: &Terminal, history_only: bool) -> Option<Self> {
-        let suggestions = screen.command_suggestions(history_only);
+    fn new(
+        session: usize,
+        tab: Uuid,
+        screen: &Terminal,
+        history_only: bool,
+        settings: CommandSettings,
+    ) -> Option<Self> {
+        let suggestions = screen.command_suggestions(history_only, settings);
         (!suggestions.is_empty()).then(|| Self {
             id: Uuid::new_v4(),
             session,
@@ -170,7 +177,14 @@ impl Workspace {
         if !self.terminal_available(id) {
             return Task::none();
         }
-        self.start_session(id);
+        if let Some(profile) = self.try_start_session(id) {
+            self.open_editor(Some(profile), None);
+            if let Some(draft) = &mut self.editor {
+                draft.remember = false;
+                draft.has_cached_secret = false;
+            }
+            return operation::focus(crate::CONNECTION_PASSWORD);
+        }
         self.focus_terminal()
     }
 
@@ -182,7 +196,7 @@ impl Workspace {
     }
 
     pub fn terminal_wheel(&mut self, id: usize, delta: ScrollDelta) {
-        if !self.pane_visible(id) {
+        if self.settings_dialog.is_some() || !self.pane_visible(id) {
             return;
         }
         if self.keyboard_modifiers.control() {
@@ -210,7 +224,8 @@ impl Workspace {
     }
 
     fn set_terminal_zoom(&mut self, id: usize, font_size: f32) {
-        self.terminal_metrics = TerminalMetrics::new(font_size);
+        self.terminal_metrics =
+            TerminalMetrics::new(font_size, self.appearance_settings.line_spacing);
         self.terminal_zoom_panel = Some(TerminalZoomPanel {
             session: id,
             deadline: Instant::now() + ZOOM_HIDE_DELAY,
@@ -264,7 +279,8 @@ impl Workspace {
 
     fn open_terminal_history(&mut self, id: usize) {
         if let Some((tab, screen)) = self.terminal_recommendations(id)
-            && let Some(completion) = TerminalCompletion::new(id, tab, screen, true)
+            && let Some(completion) =
+                TerminalCompletion::new(id, tab, screen, true, self.command_settings)
         {
             self.terminal_completion = Some(completion);
         }
@@ -285,7 +301,8 @@ impl Workspace {
         }) {
             return;
         }
-        self.terminal_completion = TerminalCompletion::new(id, tab, screen, false);
+        self.terminal_completion =
+            TerminalCompletion::new(id, tab, screen, false, self.command_settings);
     }
 
     pub fn dismiss_terminal_completion(&mut self) {
@@ -320,7 +337,8 @@ impl Workspace {
         if !screen.suggestion_is_current(&completion.suggestions[0]) {
             return;
         }
-        let suggestions = screen.command_suggestions(completion.history_only);
+        let suggestions =
+            screen.command_suggestions(completion.history_only, self.command_settings);
         if suggestions.is_empty() {
             self.terminal_completion = None;
             return;
@@ -350,7 +368,11 @@ impl Workspace {
         let Some(source) = self.command_history_source(id) else {
             return;
         };
-        if menu.history_only || !source.uses_builtins() || !suggestion.is_builtin() {
+        if menu.history_only
+            || !self.command_settings.suggest_builtins
+            || !source.uses_builtins()
+            || !suggestion.is_builtin()
+        {
             let Some(history) = &self.command_history else {
                 return;
             };
@@ -487,7 +509,9 @@ impl Workspace {
             can_show_history: can_paste
                 && session.search.is_none()
                 && session.continuation.is_none()
-                && !screen.command_suggestions(true).is_empty(),
+                && !screen
+                    .command_suggestions(true, self.command_settings)
+                    .is_empty(),
             can_find,
         });
         self.terminal_focused = true;
@@ -823,7 +847,7 @@ impl Workspace {
                 if session.input_error == Some(LOCAL_MULTILINE_REQUIRED)
                     && let Some(shell) = session.local_continuation_shell()
                 {
-                    if permanent && storage::enable_local_multiline(shell).is_err() {
+                    if permanent && self.preferences.enable_local_multiline(shell).is_err() {
                         session.input_error = Some("Could not save the local multiline setting.");
                     } else {
                         session.local_multiline.insert(shell);
@@ -842,7 +866,12 @@ impl Workspace {
                 return operation::focus(TERMINAL_FOCUS);
             }
             TerminalContinuationAction::Submit => {
-                session.input_error = session.submit_continuation().err();
+                session.input_error = session
+                    .submit_continuation(
+                        #[cfg(windows)]
+                        &mut self.preferences,
+                    )
+                    .err();
                 if session.input_error.is_some() {
                     return operation::focus(TERMINAL_FOCUS);
                 }
@@ -988,8 +1017,8 @@ impl Workspace {
             return false;
         }
         self.active == Some(id)
+            && self.settings_dialog.is_none()
             && self.tunnels.dialog.is_none()
-            && self.command_history_dialog.is_none()
             && self.terminal_send_dialog.is_none()
             && self.terminal_menu.is_none()
             && self.trust.is_empty()
@@ -1030,7 +1059,10 @@ impl Session {
         Some((error, tab))
     }
 
-    fn submit_continuation(&mut self) -> Result<bool, &'static str> {
+    fn submit_continuation(
+        &mut self,
+        #[cfg(windows)] preferences: &mut storage::Preferences,
+    ) -> Result<bool, &'static str> {
         let Some(draft) = &self.continuation else {
             return Ok(false);
         };
@@ -1047,7 +1079,8 @@ impl Session {
             && !self.supports_bracketed_paste()
             && let Some(shell) = self.local_continuation_shell()
         {
-            if !self.local_multiline.contains(&shell) && !storage::local_multiline_enabled(shell) {
+            if !self.local_multiline.contains(&shell) && !preferences.local_multiline_enabled(shell)
+            {
                 return Err(LOCAL_MULTILINE_REQUIRED);
             }
             return self.submit_local_continuation(shell, &text);

@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
@@ -9,7 +11,7 @@ use tokio::task::{JoinError, JoinSet};
 use tokio::time::timeout;
 
 use super::super::operations::OPEN;
-use super::super::{CLOSE, HANDLE, PACKET_TIMEOUT, Sftp, TransferProgress, invalid, join};
+use super::super::{CLOSE, HANDLE, Sftp, TransferProgress, invalid, join, network_timeout};
 use super::{
     OPEN_UPLOAD, UploadFile, UploadLimits, WRITE, check_cancelled, local_error, upload_cancelled,
     write_header,
@@ -224,12 +226,12 @@ impl<'a> UploadPipeline<'a> {
         let request = self
             .pending
             .remove(&reply.id)
-            .ok_or_else(|| invalid("Unexpected SFTP upload response ID"))?;
+            .ok_or_else(|| invalid(tr("Unexpected SFTP upload response ID")))?;
         let (index, result) = match request {
             Request::Open(index) => {
                 let stream = self.streams.get_mut(&index).unwrap();
                 let result = reply.result.and_then(|handle| {
-                    let handle = handle.ok_or_else(|| invalid("Missing SFTP upload handle"))?;
+                    let handle = handle.ok_or_else(|| invalid(tr("Missing SFTP upload handle")))?;
                     let chunk = self.limits.write_size(&handle);
                     // Keep the handle for CLOSE even when the server's limit is invalid.
                     stream.remote = Remote::Open {
@@ -398,7 +400,7 @@ impl<'a> UploadPipeline<'a> {
             while let Some(count) = counts.recv().await {
                 for _ in 0..count {
                     let response =
-                        timeout(PACKET_TIMEOUT, Sftp::<R, W>::read_packet(reader, packet))
+                        timeout(network_timeout(), Sftp::<R, W>::read_packet(reader, packet))
                             .await??;
                     let id = response.id();
                     let result = if response.kind == HANDLE {
@@ -412,7 +414,7 @@ impl<'a> UploadPipeline<'a> {
                     packet = response.packet;
                     responses
                         .send(Reply { id, result })
-                        .map_err(|_| io::Error::other("Upload scheduler stopped"))?;
+                        .map_err(|_| io::Error::other(tr("Upload scheduler stopped")))?;
                 }
             }
             Ok::<_, io::Error>(())
@@ -442,8 +444,8 @@ impl<'a> UploadPipeline<'a> {
                 if !packets.is_empty() {
                     *synchronized = false;
                     sent.send(self.pending.len() - before)
-                        .map_err(|_| io::Error::other("Upload receiver stopped"))?;
-                    timeout(PACKET_TIMEOUT, writer.write_all(&packets)).await??;
+                        .map_err(|_| io::Error::other(tr("Upload receiver stopped")))?;
+                    timeout(network_timeout(), writer.write_all(&packets)).await??;
                     packets.clear();
                     continue;
                 }
@@ -485,7 +487,7 @@ impl<'a> UploadPipeline<'a> {
 impl Reply {
     fn status(self) -> io::Result<()> {
         if self.result?.is_some() {
-            return Err(invalid("Expected an SFTP upload status"));
+            return Err(invalid(tr("Expected an SFTP upload status")));
         }
         Ok(())
     }

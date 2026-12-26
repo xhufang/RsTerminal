@@ -13,7 +13,8 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use super::{Endpoint, Error, Event, Events, NETWORK_TIMEOUT, Runtime, Session, Shell, Transport};
+use super::{Endpoint, Error, Event, Events, Runtime, Session, Shell, Transport, network_timeout};
+use crate::i18n::{tr, tr_format};
 use crate::storage::{Tunnel, TunnelKind};
 
 const LOOPBACK: &str = "127.0.0.1";
@@ -105,7 +106,7 @@ impl Transport {
                 stats: stats.clone(),
                 stopped,
             }))
-            .map_err(|_| "SSH connection closed".to_owned())?;
+            .map_err(|_| tr("SSH connection closed").to_owned())?;
         Ok(Handle {
             run,
             stats,
@@ -160,10 +161,10 @@ impl TestRequest {
             let origin = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
             let opening = open_direct(&session, self.target, origin);
             tokio::pin!(opening);
-            match timeout(NETWORK_TIMEOUT, &mut opening).await {
+            match timeout(network_timeout(), &mut opening).await {
                 Ok(Ok(channel)) => {
                     let elapsed = started.elapsed();
-                    let _ = timeout(NETWORK_TIMEOUT, channel.close()).await;
+                    let _ = timeout(network_timeout(), channel.close()).await;
                     Ok(elapsed)
                 }
                 Ok(Err(error)) => Err(error),
@@ -171,14 +172,14 @@ impl TestRequest {
                     if !super::is_cancelled(&mut self.cancelled) {
                         let _ = events.unbounded_send(Event::TunnelTested(
                             self.id,
-                            Err("Connecting to the destination via SSH timed out.".into()),
+                            Err(tr("Connecting to the destination via SSH timed out.").into()),
                         ));
                     }
                     // SSH has no cancel message for channel-open requests.
                     // Drain a late confirmation on a shared transport so we
                     // can close the channel without disturbing other users.
                     if let Ok(Ok(channel)) = timeout(TEST_TIMEOUT, opening).await {
-                        let _ = timeout(NETWORK_TIMEOUT, channel.close()).await;
+                        let _ = timeout(network_timeout(), channel.close()).await;
                     }
                     return;
                 }
@@ -219,7 +220,7 @@ impl Runtime {
             transport
                 .open
                 .send(super::Request::TestTunnel(test))
-                .map_err(|_| "SSH connection closed. Try again.".to_owned())?;
+                .map_err(|_| tr("SSH connection closed. Try again.").to_owned())?;
             Some(transport)
         } else {
             self.handle.spawn(test.run(None, events));
@@ -324,10 +325,10 @@ impl Request {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|error| match error.kind() {
-                std::io::ErrorKind::AddrInUse => format!(
-                    "Local port {port} is already in use. Edit the tunnel and choose another local port."
+                std::io::ErrorKind::AddrInUse => tr_format!(
+                    "Local port {port} is already in use. Edit the tunnel and choose another local port.", "本地端口 {port} 已被占用。请编辑隧道并选择其他本地端口。"
                 ),
-                _ => format!("Cannot listen on {LOOPBACK}:{port}: {error}"),
+                _ => tr_format!("Cannot listen on {LOOPBACK}:{port}: {error}", "无法监听 {LOOPBACK}:{port}：{error}"),
             })?;
         let _ = events.unbounded_send(Event::Tunnel(Update::Started(self.run)));
         let mut clients = JoinSet::new();
@@ -364,19 +365,23 @@ impl Request {
             .rule
             .destination
             .as_ref()
-            .ok_or("Missing local destination")?;
+            .ok_or(tr("Missing local destination"))?;
         let (tx, mut incoming) = mpsc::channel(16);
         {
             let mut map = routes.0.lock().unwrap();
             if map.contains_key(&port) {
-                return Err(format!("SSH server port {port} is already reserved").into());
+                return Err(tr_format!(
+                    "SSH server port {port} is already reserved",
+                    "SSH 服务器端口 {port} 已被占用"
+                )
+                .into());
             }
             map.insert(port, tx);
         }
         // Keep this port reserved until cancellation is acknowledged. A late
         // cancel must never tear down a new listener for the same port.
         let registered = timeout(
-            NETWORK_TIMEOUT,
+            network_timeout(),
             session.tcpip_forward(LOOPBACK, port.into()),
         )
         .await;
@@ -403,12 +408,13 @@ impl Request {
                 clients.shutdown().await;
                 cancel(session, port).await
             }
-            Ok(Err(error)) => Err(format!(
-                "The SSH server refused port {port}. Check whether the port is free and remote forwarding is allowed. ({error})"
+            Ok(Err(error)) => Err(tr_format!(
+                "The SSH server refused port {port}. Check whether the port is free and remote forwarding is allowed. ({error})",
+                "SSH 服务器拒绝了端口 {port}。请检查端口是否空闲，以及是否允许远程转发。（{error}）"
             ).into()),
             Err(_) => {
                 let _ = cancel(session, port).await;
-                Err(format!("Request for SSH server port {port} timed out").into())
+                Err(tr_format!("Request for SSH server port {port} timed out", "请求 SSH 服务器端口 {port} 超时").into())
             }
         };
         routes.0.lock().unwrap().remove(&port);
@@ -438,15 +444,17 @@ async fn forwarded(
 
 async fn connect_local(target: (String, u16)) -> Result<TcpStream, Error> {
     use std::io::ErrorKind;
-    match timeout(NETWORK_TIMEOUT, TcpStream::connect(target)).await {
+    match timeout(network_timeout(), TcpStream::connect(target)).await {
         Ok(Ok(socket)) => Ok(socket),
         Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => {
-            Err("The destination refused the connection. Check the port and service.".into())
+            Err(tr("The destination refused the connection. Check the port and service.").into())
         }
-        Ok(Err(error)) if error.kind() != ErrorKind::TimedOut => {
-            Err(format!("Connecting from this PC: {error}").into())
-        }
-        _ => Err("Connecting to the destination from this PC timed out.".into()),
+        Ok(Err(error)) if error.kind() != ErrorKind::TimedOut => Err(tr_format!(
+            "Connecting from this PC: {error}",
+            "从本机连接时出错：{error}"
+        )
+        .into()),
+        _ => Err(tr("Connecting to the destination from this PC timed out.").into()),
     }
 }
 
@@ -461,7 +469,7 @@ async fn direct(
     let dynamic = destination.is_none();
     let target = match destination {
         Some(target) => target,
-        None => timeout(NETWORK_TIMEOUT, socks_connect(&mut socket)).await??,
+        None => timeout(network_timeout(), socks_connect(&mut socket)).await??,
     };
     let result = super::within("Opening TCP channel", open_direct(session, target, peer))
         .await
@@ -484,11 +492,12 @@ async fn open_direct(
     match result {
         Ok(channel) => Ok(channel),
         Err(russh::Error::ChannelOpenFailure(AdministrativelyProhibited)) => {
-            Err("The SSH server denied TCP forwarding. Check its forwarding policy.".into())
+            Err(tr("The SSH server denied TCP forwarding. Check its forwarding policy.").into())
         }
-        Err(russh::Error::ChannelOpenFailure(ConnectFailed)) => Err(
-            "The SSH server could not reach the target. Check the host, port and service.".into(),
-        ),
+        Err(russh::Error::ChannelOpenFailure(ConnectFailed)) => Err(tr(
+            "The SSH server could not reach the target. Check the host, port and service.",
+        )
+        .into()),
         Err(error) => Err(error.into()),
     }
 }
@@ -496,21 +505,21 @@ async fn open_direct(
 // SOCKS5 CONNECT only. The SSH server resolves domain names.
 async fn socks_connect(socket: &mut TcpStream) -> Result<(String, u16), Error> {
     if socket.read_u8().await? != 5 {
-        return Err("Expected SOCKS5".into());
+        return Err(tr("Expected SOCKS5").into());
     }
     let count = socket.read_u8().await?;
     let mut methods = vec![0; usize::from(count)];
     socket.read_exact(&mut methods).await?;
     if !methods.contains(&0) {
         socket.write_all(&[5, 0xff]).await?;
-        return Err("SOCKS5 client requires authentication".into());
+        return Err(tr("SOCKS5 client requires authentication").into());
     }
     socket.write_all(&[5, 0]).await?;
     let mut header = [0; 4];
     socket.read_exact(&mut header).await?;
     if header[..3] != [5, 1, 0] {
         socks_reply(socket, 7).await?;
-        return Err("Only SOCKS5 CONNECT is supported".into());
+        return Err(tr("Only SOCKS5 CONNECT is supported").into());
     }
     let host = match header[3] {
         1 => Ipv4Addr::from(socket.read_u32().await?).to_string(),
@@ -523,13 +532,13 @@ async fn socks_connect(socket: &mut TcpStream) -> Result<(String, u16), Error> {
         4 => std::net::Ipv6Addr::from(socket.read_u128().await?).to_string(),
         _ => {
             socks_reply(socket, 8).await?;
-            return Err("Unsupported SOCKS5 address type".into());
+            return Err(tr("Unsupported SOCKS5 address type").into());
         }
     };
     let port = socket.read_u16().await?;
     if host.is_empty() || host.chars().any(char::is_control) || port == 0 {
         socks_reply(socket, 1).await?;
-        return Err("Invalid SOCKS5 destination".into());
+        return Err(tr("Invalid SOCKS5 destination").into());
     }
     Ok((host, port))
 }

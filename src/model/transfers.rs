@@ -12,9 +12,9 @@ use crate::files::{
     self, Conflict, ConflictChoice, DestinationChange, DownloadDestination, FileOperation,
     TransferPath, TransferProgress, TransferRequest,
 };
+use crate::i18n::tr;
 use crate::ssh::Tab;
 
-const MAX_RUNNING: usize = 3;
 const HISTORY_LIMIT: usize = 200;
 const SESSION_CLOSED: &str = "SSH session closed. Check the destination before retrying.";
 
@@ -74,6 +74,9 @@ pub(crate) struct Transfer {
     pub progress: TransferProgress,
     pub state: TransferState,
     pub kind: TransferKind,
+    // Capture at enqueue time. Changing settings cannot authorize an overwrite
+    // for a transfer that was already queued.
+    conflict_policy: Option<ConflictChoice>,
     destinations: HashMap<usize, DestinationChange>,
     published: Vec<usize>,
     skipped: usize,
@@ -117,11 +120,11 @@ impl Transfer {
             }
             from.push_str(source);
             if self.published.binary_search(&index).is_ok() {
-                to.push_str("Completed · ");
+                to.push_str(tr("Completed · "));
             }
             to.push_str(match self.destinations.get(&index) {
                 Some(DestinationChange::Renamed(path)) => path,
-                Some(DestinationChange::Skipped) => "Skipped",
+                Some(DestinationChange::Skipped) => tr("Skipped"),
                 None => destination,
             });
         };
@@ -186,8 +189,8 @@ impl Transfer {
     }
 
     fn retain_unfinished(&mut self) {
-        // Preserve selection order. Keep Both and Replace must be authorized
-        // again, including when the last rename had no server acknowledgement.
+        // Preserve selection order. A retry gets a fresh policy, without the
+        // previous attempt's one-off choices.
         let mut index = 0;
         let mut unfinished = || {
             let keep = self.published.binary_search(&index).is_err()
@@ -247,8 +250,12 @@ impl Transfer {
 
     fn start(&mut self, tab: &Tab) {
         let operation = match &self.kind {
-            TransferKind::Download(destination) => FileOperation::Download(destination.clone()),
-            TransferKind::Upload(sources) => FileOperation::Upload(sources.clone()),
+            TransferKind::Download(destination) => {
+                FileOperation::Download(destination.clone(), self.conflict_policy)
+            }
+            TransferKind::Upload(sources) => {
+                FileOperation::Upload(sources.clone(), self.conflict_policy)
+            }
         };
         self.state = match tab.operate_on_files(
             self.id,
@@ -381,8 +388,8 @@ fn changing(sessions: &HashMap<usize, Session>, tab: &Tab, key: &[u8]) -> bool {
     })
 }
 
-#[derive(Default)]
 pub(crate) struct TransferManager {
+    max_running: usize,
     pub open: bool,
     pub filter: TransferFilter,
     pub details: Option<Uuid>,
@@ -395,6 +402,27 @@ pub(crate) struct TransferManager {
 }
 
 impl TransferManager {
+    pub(super) fn new(limit: u8) -> Self {
+        Self {
+            max_running: usize::from(limit),
+            open: false,
+            filter: TransferFilter::All,
+            details: None,
+            retry_for: None,
+            active: Vec::new(),
+            history: VecDeque::new(),
+            new_failures: 0,
+            new_completions: 0,
+            notice: None,
+        }
+    }
+
+    pub(super) fn set_limit(&mut self, limit: u8, sessions: &HashMap<usize, Session>) {
+        self.max_running = usize::from(limit);
+        // A lower limit only delays queued work. Never interrupt active transfers.
+        self.schedule(sessions);
+    }
+
     pub fn visible(&self) -> bool {
         !self.active.is_empty() || !self.history.is_empty()
     }
@@ -450,7 +478,7 @@ impl TransferManager {
     pub(super) fn schedule(&mut self, sessions: &HashMap<usize, Session>) {
         // Compare queued paths only with the small set of running transfers.
         // Defer removals so these indices stay valid for the entire pass.
-        let mut running = Vec::with_capacity(MAX_RUNNING);
+        let mut running = Vec::with_capacity(self.max_running);
         for (index, task) in self.active.iter().enumerate() {
             if matches!(task.state, TransferState::Running { .. }) {
                 running.push(index);
@@ -463,11 +491,11 @@ impl TransferManager {
                 continue;
             }
             let Some(tab) = task.original_tab(sessions) else {
-                self.active[index].state = TransferState::Failed(SESSION_CLOSED.into());
+                self.active[index].state = TransferState::Failed(tr(SESSION_CLOSED).into());
                 failed.push(index);
                 continue;
             };
-            let waiting = if running.len() >= MAX_RUNNING {
+            let waiting = if running.len() >= self.max_running {
                 Some("Waiting for a free transfer slot")
             } else {
                 running
@@ -513,7 +541,7 @@ impl TransferManager {
                     self.active[index].cancel();
                 } else {
                     let mut task = self.active.remove(index);
-                    task.state = TransferState::Failed(SESSION_CLOSED.into());
+                    task.state = TransferState::Failed(tr(SESSION_CLOSED).into());
                     self.archive(task);
                 }
             }
@@ -655,9 +683,9 @@ impl TransferManager {
         task.state = match result {
             Some(Ok(notice)) => TransferState::Completed(notice.clone()),
             Some(Err(error)) => TransferState::Failed(error.clone()),
-            None if disconnected => TransferState::Failed(SESSION_CLOSED.into()),
+            None if disconnected => TransferState::Failed(tr(SESSION_CLOSED).into()),
             None if canceling => TransferState::Canceled,
-            None => TransferState::Failed("Transfer interrupted".into()),
+            None => TransferState::Failed(tr("Transfer interrupted").into()),
         };
         if task.uploading() {
             let directory = task.target.upload_directory();
@@ -748,6 +776,7 @@ impl Workspace {
             progress: TransferProgress::default(),
             state: TransferState::Queued("Waiting for a free transfer slot"),
             kind,
+            conflict_policy: self.sftp_settings.conflict,
             destinations: HashMap::new(),
             published: Vec::new(),
             skipped: 0,
@@ -788,7 +817,7 @@ impl Workspace {
             #[cfg(windows)]
             FolderOpened(success) => {
                 if !success {
-                    manager.notice = Some("Could not open the download folder.".into());
+                    manager.notice = Some(tr("Could not open the download folder.").into());
                 }
             }
             _ if !manager.open => return Task::none(),
@@ -901,7 +930,7 @@ impl Workspace {
                     };
                     if let Some(folder) = folder {
                         return Task::perform(
-                            crate::file_dialog::open_download_folder(folder.to_owned()),
+                            crate::file_dialog::open_folder(folder.to_owned()),
                             |ok| Message::Transfer(FolderOpened(ok)),
                         );
                     }

@@ -12,6 +12,12 @@ pub(super) struct Directory {
     source: Source,
 }
 
+const RESTORE_ABSOLUTE: &str = "cd '/";
+const RESTORE_HOME: &str = r#"cd "$HOME"'/"#;
+const RESTORE_END: &str = "' 2>/dev/null || cd";
+const QUOTED_APOSTROPHE: &str = r"'\''";
+const QUOTED_BACKSLASH: &str = r"'\\'";
+
 impl Directory {
     pub fn restore_command(path: &str) -> Option<String> {
         // The path may originate in remote OSC output. Expand only our own
@@ -19,27 +25,51 @@ impl Directory {
         if path.chars().any(char::is_control) {
             return None;
         }
+        // A leading space also opts out of shell history when the remote
+        // shell honors ignorespace. Never change its history settings.
         if path == "~" {
-            return Some("cd".into());
+            return Some(" cd".into());
         }
-        let (prefix, suffix) = if path.starts_with("~/") {
-            ("\"$HOME\"", &path[1..])
-        } else if path.starts_with('/') {
-            ("", path)
+        let (prefix, suffix) = if let Some(rest) = path.strip_prefix("~/") {
+            (RESTORE_HOME, rest)
+        } else if let Some(rest) = path.strip_prefix('/') {
+            (RESTORE_ABSOLUTE, rest)
         } else {
             return None;
         };
-        let mut command = format!("cd {prefix}'");
+        let mut command = format!(" {prefix}");
         for ch in suffix.chars() {
             match ch {
-                '\'' => command.push_str("'\\''"),
-                '\\' => command.push_str("'\\\\'"),
+                '\'' => command.push_str(QUOTED_APOSTROPHE),
+                '\\' => command.push_str(QUOTED_BACKSLASH),
                 _ => command.push(ch),
             }
         }
         // cd itself is the existence/access check, in the same login shell.
-        command.push_str("' 2>/dev/null || cd");
+        command.push_str(RESTORE_END);
         Some(command)
+    }
+
+    // Older records and commands recalled from the shell have no input origin.
+    // Match only the generated form, never a plain cd or a compound command.
+    pub fn is_restore_command(command: &str) -> bool {
+        let Some(mut path) = command.strip_suffix(RESTORE_END).and_then(|body| {
+            body.strip_prefix(RESTORE_ABSOLUTE)
+                .or_else(|| body.strip_prefix(RESTORE_HOME))
+        }) else {
+            return false;
+        };
+        while let Some(index) = path.find(['\'', '\\']) {
+            let escaped = &path[index..];
+            let Some(rest) = escaped
+                .strip_prefix(QUOTED_APOSTROPHE)
+                .or_else(|| escaped.strip_prefix(QUOTED_BACKSLASH))
+            else {
+                return false;
+            };
+            path = rest;
+        }
+        true
     }
 
     pub fn record(self, current: &mut Option<Self>) {

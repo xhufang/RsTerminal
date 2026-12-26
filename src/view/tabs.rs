@@ -6,6 +6,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Length, Padding, Rectangle, border};
 
 use super::{clipped_text, control, editor, horizontal_rule, vertical_rule};
+use crate::i18n::{tr, tr_format};
 use crate::icons::Icon;
 use crate::model::{
     ClosePrompt, CloseTarget, PaneAction, SessionStatus, TAB_HEIGHT, TabGroup, TabRename, Workspace,
@@ -65,20 +66,20 @@ pub(super) fn close_dialog<'a>(
     colors: &'static Colors,
 ) -> Element<'a, Message> {
     let (title, accept) = match &prompt.target {
-        CloseTarget::Window => ("Exit RsTerminal?", "Exit"),
-        CloseTarget::Tabs(ids) if ids.len() == 1 => ("Close tab?", "Close tab"),
-        CloseTarget::Tabs(_) => ("Close selected tabs?", "Close tabs"),
+        CloseTarget::Window => (tr("Exit RsTerminal?"), tr("Exit")),
+        CloseTarget::Tabs(ids) if ids.len() == 1 => (tr("Close tab?"), tr("Close tab")),
+        CloseTarget::Tabs(_) => (tr("Close selected tabs?"), tr("Close tabs")),
     };
     let saving = state
         .remote_editor
         .as_ref()
         .is_some_and(|editor| editor.saving());
     let detail = if saving {
-        "Wait for the remote save to finish before closing."
+        tr("Wait for the remote save to finish before closing.")
     } else if prompt.warnings.is_empty() {
-        "The operation has finished. Continue closing?"
+        tr("The operation has finished. Continue closing?")
     } else {
-        "Closing may interrupt tasks and discard unsaved changes."
+        tr("Closing may interrupt tasks and discard unsaved changes.")
     };
     let mut form = column![interface_text(detail).color(colors.secondary)].spacing(10);
     for warning in &prompt.warnings {
@@ -112,11 +113,18 @@ pub(super) fn tab_bar<'a>(
         let focused = active && state.active_group == group.id;
         let session = &state.sessions[&id];
         let name = state.tab_name(tab);
+        let reason = session.status.message();
         let (color, status) = match &session.status {
-            SessionStatus::Connecting => (iced::color!(0xe4ad25), "Connecting".to_owned()),
-            SessionStatus::Connected => (colors.online, "Connected".to_owned()),
-            SessionStatus::Offline(reason) => (colors.offline, format!("Disconnected — {reason}")),
-            SessionStatus::Failed(reason) => (colors.error, format!("Failed — {reason}")),
+            SessionStatus::Connecting => (iced::color!(0xe4ad25), reason.to_owned()),
+            SessionStatus::Connected => (colors.online, reason.to_owned()),
+            SessionStatus::Offline(_) => (
+                colors.offline,
+                tr_format!("Disconnected — {reason}", "已断开连接 — {reason}"),
+            ),
+            SessionStatus::Failed(_) => (
+                colors.error,
+                tr_format!("Failed — {reason}", "连接失败 — {reason}"),
+            ),
         };
         let dot = container(space().width(8).height(8)).style(move |_| container::Style {
             border: border::rounded(4),
@@ -165,7 +173,7 @@ pub(super) fn tab_bar<'a>(
                 20,
                 20,
                 Message::CloseTab(id),
-                "Close tab",
+                tr("Close tab"),
                 quiet,
             ));
         }
@@ -213,7 +221,7 @@ pub(super) fn tab_bar<'a>(
             ADD_WIDTH,
             34,
             Message::OpenEditor(None),
-            "New connection tab",
+            tr("New connection tab"),
             quiet,
         )
     };
@@ -276,26 +284,26 @@ pub(super) fn rename_dialog<'a>(
     let input = text_input(default, &draft.name)
         .id(TAB_NAME)
         .font(UI_FONT)
-        .size(TERMINAL_FONT_SIZE)
+        .size(interface_font_size())
         .padding(8)
         .style(connection_input)
         .on_input(Message::ChangeTabName)
         .on_submit(Message::FinishTabRename(true));
-    let reset = button(interface_text("Restore default").color(colors.accent))
+    let reset = button(interface_text(tr("Restore default")).color(colors.accent))
         .padding([7, 0])
         .style(quiet)
         .on_press(Message::ChangeTabName(default.to_owned()));
     let actions = editor::dialog_actions(
-        "Save",
+        tr("Save"),
         Some(Message::FinishTabRename(true)),
         cancel.clone(),
         accent,
     );
     editor::dialog(
-        "Rename tab",
+        tr("Rename tab"),
         column![
             input,
-            interface_text("Only this tab will change.").color(colors.secondary),
+            interface_text(tr("Only this tab will change.")).color(colors.secondary),
             row![reset, actions].align_y(Alignment::Center),
         ]
         .spacing(12),

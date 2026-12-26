@@ -18,7 +18,8 @@ use super::{
     tree_menu::{self, MenuItem},
 };
 use crate::Message;
-use crate::icons::{Icon, project_logo};
+use crate::i18n::{tr, tr_format};
+use crate::icons::Icon;
 use crate::model::{Divider, Edge, PaneAction, PaneMenu, Regions, TAB_HEIGHT, TabGroup, Workspace};
 use crate::style::{interface_text, quiet, surface};
 
@@ -33,7 +34,7 @@ pub(super) fn group_button(state: &Workspace, group: usize) -> Element<'static, 
         colors.ink
     };
     let caption = row![
-        interface_text("Group").size(12).color(color),
+        interface_text(tr("Group")).size(12).color(color),
         Icon::Down.draw(color).width(9).height(9)
     ]
     .align_y(Alignment::Center)
@@ -154,25 +155,19 @@ pub(super) fn grid(state: &Workspace) -> Element<'_, Message> {
                 let multiple = state.tab_groups.len() > 1;
                 let focused = state.active_group == group_id;
                 let (heading, hint) = if multiple {
-                    let title = format!("Group {}", state.group_label(group_id));
+                    let title = tr_format!("Group {}", "分组 {}", state.group_label(group_id));
                     let color = if focused { colors.accent } else { colors.tool };
                     (
                         column![
                             Icon::Terminal.draw(color).width(24).height(24),
                             interface_text(title).color(colors.ink),
                         ],
-                        "Select a connection or drop a tab here",
+                        tr("Select a connection or drop a tab here"),
                     )
                 } else {
-                    let title = row![
-                        project_logo(),
-                        interface_text("RsTerminal").color(colors.ink),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(4);
                     (
-                        column![title],
-                        "Double-click a connection to open a terminal",
+                        column![interface_text("RsTerminal").color(colors.ink)],
+                        tr("Double-click a connection to open a terminal"),
                     )
                 };
                 let empty = heading

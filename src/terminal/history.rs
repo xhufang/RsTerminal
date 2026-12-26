@@ -746,6 +746,17 @@ impl History {
         }
     }
 
+    pub fn expand_all(&mut self) -> bool {
+        if self.folded.is_empty() {
+            return false;
+        }
+        for block in &mut self.blocks {
+            block.collapsed = false;
+        }
+        self.folded.clear();
+        true
+    }
+
     pub fn fold(&self, line: i64) -> Option<bool> {
         let index = self
             .blocks

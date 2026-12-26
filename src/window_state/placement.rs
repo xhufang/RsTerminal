@@ -9,11 +9,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
 };
 
-use crate::storage;
+pub(super) const FILE: &str = "window-placement.json";
 
-const FILE: &str = "window-placement.json";
-
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Placement {
     left: i32,
     top: i32,
@@ -49,16 +47,6 @@ pub(super) fn capture(window: &dyn Window) -> Option<Placement> {
 }
 
 impl Placement {
-    pub(super) fn save(&self) {
-        if let Err(error) = storage::save_preference(FILE, self) {
-            eprintln!("{error}");
-        }
-    }
-
-    pub(super) fn load() -> Option<Self> {
-        storage::load_preference(FILE)
-    }
-
     pub(super) fn restore(&self, window: &dyn Window) -> bool {
         let Some((hwnd, mut placement)) = current(window) else {
             return false;

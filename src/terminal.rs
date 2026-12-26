@@ -10,7 +10,9 @@ use alacritty_terminal::index::{Direction, Line};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{Config, TermMode};
-use alacritty_terminal::vte::ansi::{CursorShape, NamedPrivateMode, Processor};
+use alacritty_terminal::vte::ansi::{
+    CursorShape, CursorStyle as TerminalCursor, NamedPrivateMode, Processor,
+};
 use alacritty_terminal::vte::{Params, Parser, Perform};
 use iced::Color;
 use iced::keyboard::{Key, Modifiers, key::Named};
@@ -18,6 +20,7 @@ use iced::widget::text::Span;
 use uuid::Uuid;
 
 mod activity;
+pub(crate) mod caret;
 mod directory;
 mod highlight;
 mod history;
@@ -37,9 +40,11 @@ use history::{EditableInput, History, LogicalRows, is_clear_command};
 pub(crate) use input::{CommandSelectionTarget, DELETE_KEY, Input, cursor_key};
 use input::{command_position_keys, paste_bytes};
 pub(crate) use link::{LinkTarget, SourceLocation, TerminalLink};
+pub(crate) use paint::ansi_colors;
 use paint::{Painter, Palette, content_end};
 pub(crate) use recommendation::{
-    CommandHistory, CommandHistoryStore, HistorySource, SavedCommand, Suggestion,
+    CommandHistory, CommandHistoryStore, HistoryMaintenance, HistorySource, SavedCommands,
+    Suggestion,
 };
 #[cfg(windows)]
 pub(crate) use recommendation::{HistoryRelocationProgress, HistoryRelocationUpdate};
@@ -48,7 +53,10 @@ pub(crate) use search::{SearchResult, SearchUpdate, literal_regex};
 pub(crate) use selection::{MouseSelection, SelectionPoint};
 use selection::{Rows, Selection};
 
-use crate::style::{Appearance, TERMINAL_FONT_SIZE};
+use crate::storage::{CommandSettings, HistoryOrder};
+use crate::style::{
+    Appearance, AppearanceSettings, CursorStyle, MAX_FONT_SIZE, MIN_FONT_SIZE, TERMINAL_FONT_SIZE,
+};
 
 // JetBrains Mono advances 600 font units per 1000 units per em.
 pub(crate) const MONO_ADVANCE: f32 = 0.6;
@@ -69,18 +77,27 @@ pub(crate) struct TerminalMetrics {
 }
 
 impl TerminalMetrics {
-    pub fn new(font_size: f32) -> Self {
-        let font_size = font_size.round().clamp(8.0, 32.0);
+    pub fn new(font_size: f32, line_spacing: u8) -> Self {
+        let font_size = font_size
+            .round()
+            .clamp(f32::from(MIN_FONT_SIZE), f32::from(MAX_FONT_SIZE));
+        let height = CELL_HEIGHT * font_size / TERMINAL_FONT_SIZE;
         Self {
             font_size,
             cell_width: font_size * MONO_ADVANCE,
             // Fold buttons and text must advance by the same whole number of pixels.
-            cell_height: (CELL_HEIGHT * font_size / TERMINAL_FONT_SIZE).round(),
+            cell_height: (height * f32::from(line_spacing) / 100.0).round(),
         }
     }
 
     pub fn scaled(self, pixels: f32) -> f32 {
         (pixels * self.font_size / TERMINAL_FONT_SIZE).round()
+    }
+}
+
+impl From<&AppearanceSettings> for TerminalMetrics {
+    fn from(settings: &AppearanceSettings) -> Self {
+        Self::new(f32::from(settings.font_size), settings.line_spacing)
     }
 }
 
@@ -106,6 +123,8 @@ pub(crate) struct Screen {
     pub foreground: Color,
     pub background: Color,
     pub cursor_color: Color,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
     pub rows: Arc<[ScreenRow]>,
     pub gutter_digits: u32,
     pub cursor: Option<(usize, usize)>,
@@ -126,6 +145,8 @@ impl Screen {
             foreground: colors.terminal_foreground,
             background: colors.terminal,
             cursor_color: colors.terminal_cursor,
+            cursor_style: CursorStyle::Bar,
+            cursor_blink: false,
             rows: Arc::default(),
             gutter_digits: 2,
             cursor: None,
@@ -164,6 +185,18 @@ pub(crate) enum TextColumns {
 }
 
 impl TextColumns {
+    pub fn cell_span(&self, column: usize) -> usize {
+        // The spacer after a full-width character contributes no bytes.
+        match self {
+            Self::Offsets(offsets)
+                if column + 2 < offsets.len() && offsets[column + 1] == offsets[column + 2] =>
+            {
+                2
+            }
+            _ => 1,
+        }
+    }
+
     pub fn column_at(&self, byte: usize) -> usize {
         match self {
             Self::SingleByte(end) => byte.min(*end),
@@ -241,6 +274,7 @@ struct ScreenKey {
 }
 
 struct Emulator {
+    default_cursor: TerminalCursor,
     cached_screen: Option<(ScreenKey, Screen)>,
     grid: Term<Replies>,
     parser: Processor,
@@ -300,6 +334,15 @@ pub(crate) struct Terminal {
     paste_waiting: AtomicBool,
 }
 
+fn terminal_config(default_cursor_style: TerminalCursor) -> Config {
+    Config {
+        scrolling_history: GRID_HISTORY_LIMIT,
+        kitty_keyboard: true,
+        default_cursor_style,
+        ..Config::default()
+    }
+}
+
 impl Terminal {
     pub fn new(
         size: Size,
@@ -307,13 +350,14 @@ impl Terminal {
         local_shell: Option<WindowsShell>,
     ) -> Self {
         let replies = Replies::default();
-        let config = Config {
-            scrolling_history: GRID_HISTORY_LIMIT,
-            kitty_keyboard: true,
-            ..Config::default()
+        let default_cursor = TerminalCursor {
+            shape: CursorShape::Beam,
+            blinking: true,
         };
+        let config = terminal_config(default_cursor);
         Self {
             emulator: FairMutex::new(Emulator {
+                default_cursor,
                 cached_screen: None,
                 grid: Term::new(config, &size, replies.clone()),
                 parser: Processor::new(),
@@ -351,12 +395,22 @@ impl Terminal {
         separate: bool,
         restore_pending: bool,
     ) -> Self {
-        let Some(previous) = previous else {
-            return Self::new(size, Some(commands), None);
+        let screen = match previous {
+            Some(previous) => previous.resume_ssh(size, commands),
+            None => Self::new(size, Some(commands), None),
         };
+        screen.mutate().restore_pending = restore_pending;
+        if separate {
+            let message = crate::i18n::tr("Previous SSH session ended");
+            let _ = screen.advance(format!("\x1b[90m--- {message} ---\x1b[0m\r\n").as_bytes());
+        }
+        screen
+    }
+
+    fn resume_ssh(&self, size: Size, commands: CommandHistory) -> Self {
         // Move the primary grid and its line metadata together. The old reader
         // can still finish, but has no access to the new shell's parser or grid.
-        let mut old = previous.mutate();
+        let mut old = self.mutate();
         let Emulator { grid, history, .. } = &mut *old;
         if grid.mode().contains(TermMode::ALT_SCREEN) {
             grid.swap_alt();
@@ -369,7 +423,6 @@ impl Terminal {
         let screen = Self::new(original, Some(commands), None);
         {
             let mut next = screen.mutate();
-            next.restore_pending = restore_pending;
             history.end_session(grid.grid_mut());
             std::mem::swap(grid.grid_mut(), next.grid.grid_mut());
             std::mem::swap(history, &mut next.history);
@@ -377,9 +430,6 @@ impl Terminal {
         drop(old);
         if original != size {
             screen.resize(size);
-        }
-        if separate {
-            let _ = screen.advance(b"\x1b[90m--- Previous SSH session ended ---\x1b[0m\r\n");
         }
         screen
     }
@@ -494,6 +544,14 @@ impl Terminal {
         let Emulator { grid, history, .. } = &mut *terminal;
         history.toggle(grid.grid(), line);
         terminal.selection.reset();
+    }
+
+    pub fn expand_all_outputs(&self) {
+        let mut terminal = self.emulator.lock();
+        if terminal.history.expand_all() {
+            terminal.cached_screen = None;
+            terminal.selection.reset();
+        }
     }
 
     pub fn select(&self, revision: u64, point: SelectionPoint, extend: bool) {
@@ -711,11 +769,26 @@ impl Terminal {
     pub fn screen(
         &self,
         appearance: Appearance,
+        settings: &AppearanceSettings,
         search: Option<(&SearchResult, Option<usize>)>,
         continuation: Option<&ContinuationOrigin>,
         completion: Option<&Suggestion>,
     ) -> Screen {
         let mut terminal = self.emulator.lock();
+        // Change the emulator default so DECSCUSR and hide/show from applications still win.
+        let cursor = TerminalCursor {
+            shape: match settings.cursor_style {
+                CursorStyle::Bar => CursorShape::Beam,
+                CursorStyle::Block => CursorShape::Block,
+                CursorStyle::Underline => CursorShape::Underline,
+            },
+            blinking: settings.cursor_blink,
+        };
+        if cursor != terminal.default_cursor {
+            terminal.grid.set_options(terminal_config(cursor));
+            terminal.default_cursor = cursor;
+            terminal.cached_screen = None;
+        }
         let key = ScreenKey {
             appearance,
             search: search.map(|(result, active)| (result.generation, active)),
@@ -783,6 +856,12 @@ impl Terminal {
             foreground: palette.foreground,
             background: palette.background,
             cursor_color: palette.cursor,
+            cursor_style: match content.cursor.shape {
+                CursorShape::Block | CursorShape::HollowBlock => CursorStyle::Block,
+                CursorShape::Underline => CursorStyle::Underline,
+                CursorShape::Beam | CursorShape::Hidden => CursorStyle::Bar,
+            },
+            cursor_blink: terminal.default_cursor.blinking && terminal.grid.cursor_style().blinking,
             columns: grid.columns(),
             selection_revision: terminal.selection.revision,
             new_output: terminal.history.has_new_output(),
@@ -894,8 +973,13 @@ impl Terminal {
         screen
     }
 
-    pub fn command_suggestions(&self, history_only: bool) -> Vec<Suggestion> {
-        if self.paste_waiting.load(Ordering::Acquire) {
+    pub fn command_suggestions(
+        &self,
+        history_only: bool,
+        settings: CommandSettings,
+    ) -> Vec<Suggestion> {
+        // Explicitly opening the History menu is independent of automatic suggestions.
+        if (!history_only && !settings.autocomplete) || self.paste_waiting.load(Ordering::Acquire) {
             return Vec::new();
         }
         let terminal = self.emulator.lock();
@@ -912,27 +996,32 @@ impl Terminal {
             return Vec::new();
         }
         let prefix: Arc<str> = prefix.into();
-        let builtins = (!history_only && history.source().uses_builtins())
-            .then(|| recommendation::builtins(&prefix))
-            .into_iter()
-            .flatten();
-        let mut suggestions = Vec::<Suggestion>::new();
-        for command in history
-            .matching(&prefix, !history_only)
-            .into_iter()
-            .chain(builtins.map(Arc::from))
-        {
-            if !suggestions
-                .iter()
-                .any(|item| item.command() == command.as_ref())
-            {
-                suggestions.push(Suggestion::new(command, prefix.clone(), origin));
-                if suggestions.len() == recommendation::LIST_LIMIT {
-                    break;
-                }
+        let builtins =
+            (!history_only && settings.suggest_builtins && history.source().uses_builtins())
+                .then(|| recommendation::builtins(&prefix))
+                .into_iter()
+                .flatten();
+        let mut commands = if history_only || settings.suggest_history {
+            history.matching(
+                &prefix,
+                settings.order == HistoryOrder::Frequent,
+                settings.suggestion_limit,
+            )
+        } else {
+            Vec::new()
+        };
+        for builtin in builtins {
+            if commands.len() >= settings.suggestion_limit {
+                break;
+            }
+            if !commands.iter().any(|command| command.as_ref() == builtin) {
+                commands.push(Arc::from(builtin));
             }
         }
-        suggestions
+        commands
+            .into_iter()
+            .map(|command| Suggestion::new(command, prefix.clone(), origin))
+            .collect()
     }
 
     pub fn suggestion_is_current(&self, suggestion: &Suggestion) -> bool {
@@ -973,6 +1062,9 @@ impl Emulator {
         use recommendation::Submission;
 
         let history = self.recommendations.as_ref()?;
+        if !history.recording() {
+            return None;
+        }
         let input = self.recommendation_input(history.source())?;
         let waiting_for_echo = history.last_input_at == Some(self.output_revision);
         if input.native_undo && (waiting_for_echo || input.cursor != input.end) {
@@ -985,7 +1077,7 @@ impl Emulator {
             _ if waiting_for_echo => return None,
             _ => line.text.as_str(),
         };
-        recommendation::Entry::from_input(text).map(Submission::Ready)
+        recommendation::Entry::from_input(history.source(), text).map(Submission::Ready)
     }
 
     fn recommendation_context(&self) -> Option<(String, recommendation::Origin)> {
@@ -1481,7 +1573,8 @@ impl Emulator {
         self.record_link_directory();
         if let Some(history) = &self.recommendations
             && let Some(text) = prompt.submitted_command
-            && let Some(entry) = recommendation::Entry::from_input(text.trim_end_matches(' '))
+            && let Some(entry) =
+                recommendation::Entry::from_input(history.source(), text.trim_end_matches(' '))
         {
             history.record(entry);
         }

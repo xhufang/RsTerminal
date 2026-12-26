@@ -340,6 +340,8 @@ impl Widget<Message, Theme, Renderer> for ResizeEdge {
             != mouse::Interaction::None
         {
             self.colors.accent
+        } else if matches!(self.target, ResizeTarget::Sidebar(_)) {
+            return;
         } else {
             self.colors.rule
         };

@@ -5,15 +5,13 @@ use std::{fmt, sync::Arc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{SelectionPoint, WindowsShell};
+use super::{Directory, SelectionPoint, WindowsShell};
 
-pub(crate) use store::{CommandHistory, CommandHistoryStore, SavedCommand};
+pub(crate) use store::{CommandHistory, CommandHistoryStore, HistoryMaintenance, SavedCommands};
 #[cfg(windows)]
 pub(crate) use store::{HistoryRelocationProgress, HistoryRelocationUpdate};
 
-const HISTORY_LIMIT: usize = 200;
 pub(super) const MAX_COMMAND_BYTES: usize = 1024;
-pub(super) const LIST_LIMIT: usize = 15;
 const COMMANDS: &[&str] = &[
     "cat",
     "cd",
@@ -150,12 +148,18 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    pub fn from_input(text: &str) -> Option<Self> {
-        (!text.is_empty()
+    // Apply the same rules to live submissions and saved history, before
+    // either can contribute to suggestion ranking or the per-profile limit.
+    fn accepts(source: HistorySource, text: &str) -> bool {
+        !text.is_empty()
             && text.len() <= MAX_COMMAND_BYTES
             && !text.starts_with(char::is_whitespace)
-            && !text.chars().any(char::is_control))
-        .then(|| Self {
+            && !text.contains(char::is_control)
+            && !(matches!(source, HistorySource::Ssh(_)) && Directory::is_restore_command(text))
+    }
+
+    pub fn from_input(source: HistorySource, text: &str) -> Option<Self> {
+        Self::accepts(source, text).then(|| Self {
             command: Arc::from(text),
         })
     }
@@ -187,11 +191,15 @@ impl History {
         self.commands.record(entry);
     }
 
+    pub fn recording(&self) -> bool {
+        self.commands.recording()
+    }
+
     pub fn source(&self) -> HistorySource {
         self.commands.source
     }
 
-    pub fn matching(&self, prefix: &str, rank_by_usage: bool) -> Vec<Arc<str>> {
-        self.commands.matching(prefix, rank_by_usage)
+    pub fn matching(&self, prefix: &str, rank_by_usage: bool, limit: usize) -> Vec<Arc<str>> {
+        self.commands.matching(prefix, rank_by_usage, limit)
     }
 }

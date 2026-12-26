@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+
 use std::env;
 use std::ffi::OsString;
 use std::io;
@@ -115,7 +117,7 @@ pub(super) fn run_in_tab(
             _ = stopped.changed() => Ok(()),
             result = async {
                 timeout(CONNECT_TIMEOUT, accept(&server, pid)).await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Administrator terminal did not connect"))??;
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, tr("Administrator terminal did not connect")))??;
                 let (reader, writer) = async_io::split(server);
                 let (replies, received) = mpsc::channel(16);
                 tokio::select! {
@@ -144,7 +146,7 @@ fn launch(shell: Shell, id: Uuid) -> io::Result<(OwnedHandle, u32)> {
     let program = match shell {
         Shell::AdminCmd => "cmd",
         Shell::AdminPowerShell => "powershell",
-        _ => return Err(io::Error::other("Choose an administrator terminal")),
+        _ => return Err(io::Error::other(tr("Choose an administrator terminal"))),
     };
     let arguments: Vec<u16> = format!("{HELPER_FLAG} {program} {id} {}", std::process::id())
         .encode_utf16()
@@ -179,16 +181,16 @@ fn launch(shell: Shell, id: Uuid) -> io::Result<(OwnedHandle, u32)> {
     };
     if let Err(error) = result {
         return if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
-            Err(io::Error::other("Administrator launch was canceled"))
+            Err(io::Error::other(tr("Administrator launch was canceled")))
         } else {
             Err(error.into())
         };
     }
     let process = launch.hProcess;
     if process.is_invalid() {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr(
             "Windows did not return the administrator process",
-        ));
+        )));
     }
     // SAFETY: SEE_MASK_NOCLOSEPROCESS transferred the valid process handle to this caller.
     let helper = unsafe { OwnedHandle::from_raw_handle(process.0) };
@@ -235,7 +237,7 @@ fn verified_parent(pid: u32) -> io::Result<OwnedHandle> {
     if std::fs::canonicalize(original)? != std::fs::canonicalize(env::current_exe()?)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Unexpected terminal host",
+            tr("Unexpected terminal host"),
         ));
     }
     Ok(process)
@@ -262,7 +264,7 @@ async fn connect(expected_pid: u32, id: Uuid) -> io::Result<NamedPipeClient> {
     if pid != expected_pid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Unexpected terminal pipe server",
+            tr("Unexpected terminal pipe server"),
         ));
     }
     Ok(client)
@@ -290,7 +292,7 @@ async fn serve(pipe: NamedPipeClient, shell: Shell) -> io::Result<()> {
     drop(control);
     worker
         .join()
-        .map_err(|_| io::Error::other("Administrator terminal worker stopped unexpectedly"))?;
+        .map_err(|_| io::Error::other(tr("Administrator terminal worker stopped unexpectedly")))?;
     result
 }
 
@@ -413,9 +415,9 @@ async fn read_output(
 
 fn send_reply(replies: &mpsc::Sender<Vec<u8>>, bytes: Vec<u8>) -> io::Result<()> {
     if !bytes.is_empty() {
-        replies
-            .try_send(bytes)
-            .map_err(|_| io::Error::other("Administrator terminal reply queue is unavailable"))?;
+        replies.try_send(bytes).map_err(|_| {
+            io::Error::other(tr("Administrator terminal reply queue is unavailable"))
+        })?;
     }
     Ok(())
 }
@@ -469,6 +471,6 @@ fn decode_size(data: &[u8]) -> io::Result<Size> {
 fn invalid_frame() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "Invalid administrator terminal message",
+        tr("Invalid administrator terminal message"),
     )
 }

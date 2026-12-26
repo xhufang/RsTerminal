@@ -7,6 +7,7 @@ mod panes;
 mod remote_editor;
 mod resize;
 mod search_bar;
+mod settings;
 mod tabs;
 mod terminal_completion;
 mod terminal_continuation;
@@ -25,17 +26,17 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Length, Padding, Shadow, Theme, Vector, border};
 
+use crate::i18n::{tr, tr_format};
 use crate::icons::Icon;
 use crate::model::{
-    CommandHistoryAction, CommandHistoryDialog, ConnectionFilter, Management, SessionStatus,
+    CommandHistoryAction, ConnectionFilter, HistoryBrowser, Management, SessionStatus,
     SessionTarget, TerminalContinuationAction, TerminalSearch, TerminalZoomAction,
     TerminalZoomPanel, TreeTarget, Workspace,
 };
 use crate::storage::Connection;
 use crate::style::*;
-use crate::terminal::{
-    HistorySource, MONO_ADVANCE, RowNumber, Screen, ScreenRow, Size, TerminalMetrics,
-};
+use crate::terminal::caret::Caret;
+use crate::terminal::{HistorySource, MONO_ADVANCE, RowNumber, Screen, Size, TerminalMetrics};
 use crate::{
     COMMAND_HISTORY_CONNECTION_TREE, CONNECTION_TREE, Message, TERMINAL_SEARCH,
     TERMINAL_SEARCH_POSITION,
@@ -56,24 +57,45 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     let connections = ConnectionTree::new(state, ConnectionTreeView::Sidebar);
     let session = state.active.map(|id| (id, &state.sessions[&id]));
     let mut workspace = column![].width(Length::Fill).height(Length::Fill);
+    if !state.preferences.dismissed
+        && let Some(warning) = state.preferences.warning()
+    {
+        let details = interface_text(warning)
+            .size(13)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .color(colors.validation);
+        workspace = workspace.push(
+            row![
+                container(scrollable(details).style(scroll_thumb))
+                    .width(Length::Fill)
+                    .max_height(90),
+                control(
+                    Icon::Close,
+                    colors.tool,
+                    24,
+                    24,
+                    Message::DismissPreferenceWarning,
+                    tr("Close"),
+                    quiet,
+                ),
+            ]
+            .spacing(8)
+            .padding([8, 12]),
+        );
+    }
     if let Some(error) = state
         .storage_error
-        .as_ref()
-        .or(state.command_history_cleanup_error.as_ref())
-        .or(state.appearance_error.as_ref())
+        .as_deref()
+        .or(state.command_history_cleanup_error.as_deref())
+        .or(state.appearance_error.as_deref())
+        .or(state.tray_unavailable.then_some(tr(
+            "The system tray is unavailable. Closing the window again will exit RsTerminal.",
+        )))
     {
         workspace = workspace.push(container(text(error).size(13).color(colors.error)).padding(12));
     }
     workspace = workspace.push(panes::grid(state));
-    let divider = if state.sidebar_expanded {
-        Element::new(ResizeEdge {
-            target: ResizeTarget::Sidebar(state.sidebar_width()),
-            colors,
-        })
-    } else {
-        vertical_rule(colors.rule, Length::Fill)
-    };
-    let body = row![sidebar(state, &connections), divider, workspace].height(Length::Fill);
+    let body = row![connection_sidebar(state, &connections), workspace].height(Length::Fill);
     let mut body = column![
         container(body)
             .width(Length::Fill)
@@ -81,15 +103,18 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             .clip(true)
     ]
     .height(Length::Fill);
-    let show_files = state.visible_sessions().next().is_none()
+    let files_available = state.visible_sessions().next().is_none()
         || state
             .visible_sessions()
             .any(|id| state.sessions[&id].ssh_profile().is_some());
+    let show_files = files_available && state.files_expanded;
     if show_files {
         body = body.push(files::panel(state));
     }
-    let window_transfers = (state.transfers.visible() && !(show_files && state.files_expanded))
+    let window_transfers = (state.transfers.visible() && !show_files)
         .then(|| transfers::compact_status(&state.transfers, colors));
+    let rail = connection_rail::rail(state, &connections, files_available);
+    let body = row![rail, body].height(Length::Fill);
     let body = sensor(body).on_resize(|size| Message::WorkspaceResized {
         width: size.width,
         file_panel_height_limit: files::height_limit(size.height),
@@ -102,16 +127,15 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
                     ("SSH", state.profiles[profile].connection.address())
                 }
                 #[cfg(windows)]
-                SessionTarget::Local(shell) => ("Local", shell.name().to_owned()),
+                SessionTarget::Local(shell) => (tr("Local"), shell.label().to_owned()),
             };
             (protocol, address, session.is_connected())
         }),
         window_transfers,
-        (!state.profiles.is_empty()).then(|| tunnels::toolbar_button(&state.tunnels, colors)),
+        (!state.profiles.is_empty()).then_some(&state.tunnels),
         state.window_state,
         state.appearance,
         state.can_manage_tree() && state.tree_menu.is_none(),
-        state.can_manage_command_history(),
     );
     let mut layers = stack![frame];
     if !state.sidebar_expanded
@@ -153,12 +177,13 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
         layers = layers.push(panes::chooser(state, menu));
     }
     if let Some(menu) = &state.terminal_menu {
-        layers = layers.push(tree_menu::terminal_menu(menu, colors));
+        layers = layers.push(tree_menu::terminal_menu(menu, &state.sftp_settings, colors));
     }
     if let Some(menu) = &state.file_menu {
         layers = layers.push(files::context_menu(
             menu,
             session.map(|(_, session)| session),
+            &state.sftp_settings,
             colors,
         ));
     }
@@ -215,11 +240,10 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
             colors,
         ));
     }
-    if let Some(dialog) = &state.command_history_dialog {
-        layers = layers.push(command_history::dialog(state, dialog, colors));
-        #[cfg(windows)]
-        if let Some(progress) = dialog.location.progress() {
-            layers = layers.push(command_history::relocation_progress(progress, colors));
+    if let Some(dialog) = &state.settings_dialog {
+        layers = layers.push(settings::dialog(state, dialog, colors));
+        if let Some(task) = dialog.settings_task {
+            layers = layers.push(settings::task_overlay(task, colors));
         }
     }
     #[cfg(windows)]
@@ -244,54 +268,18 @@ pub(crate) fn workspace(state: &Workspace) -> Element<'_, Message> {
     layers.into()
 }
 
-fn sidebar<'a>(state: &'a Workspace, connections: &ConnectionTree<'a>) -> Element<'a, Message> {
-    let colors = state.appearance.colors();
-    let (width, content): (f32, Element<'_, Message>) = if state.sidebar_expanded {
-        (
-            state.sidebar_width(),
-            connection_sidebar(state, connections).into(),
-        )
-    } else {
-        let expand = container(sidebar_toggle(false, colors))
-            .center_x(Length::Fill)
-            .padding([8, 0]);
-        (
-            SIDEBAR_RAIL_WIDTH,
-            column![expand, connection_rail::tree(state, connections)].into(),
-        )
-    };
-    container(content)
-        .width(width)
-        .height(Length::Fill)
-        .style(move |_| surface(colors.sidebar))
-        .into()
-}
-
-fn sidebar_toggle(expanded: bool, colors: &'static Colors) -> Element<'static, Message> {
-    let (icon, title) = if expanded {
-        (Icon::CollapseSidebar, "Collapse connections")
-    } else {
-        (Icon::ExpandSidebar, "Expand connections")
-    };
-    control(
-        icon,
-        colors.tool,
-        28,
-        32,
-        Message::ToggleSidebar,
-        title,
-        quiet,
-    )
-}
-
 fn connection_sidebar<'a>(
     state: &'a Workspace,
     connections: &ConnectionTree<'a>,
-) -> Column<'a, Message> {
+) -> Element<'a, Message> {
+    if !state.sidebar_expanded {
+        // Keep the terminal panes in the same widget slot when the tree is hidden.
+        return space().into();
+    }
     let colors = state.appearance.colors();
-    let search = text_input("Search name or IP", &state.connection_query)
+    let search = text_input(tr("Search name or IP"), &state.connection_query)
         .font(UI_FONT)
-        .size(TERMINAL_FONT_SIZE)
+        .size(interface_font_size())
         .padding([7, 8])
         .width(Length::Fill)
         .style(connection_input)
@@ -302,19 +290,15 @@ fn connection_sidebar<'a>(
         32,
         32,
         Message::ToggleConnectionFilter,
-        "Filter connections",
+        tr("Filter connections"),
         if state.filter_menu_open || state.connection_filter != ConnectionFilter::All {
             selected
         } else {
             accent
         },
     );
-    let mut controls = column![
-        row![search, filter, sidebar_toggle(true, colors)]
-            .spacing(8)
-            .align_y(Alignment::Center)
-    ]
-    .spacing(6);
+    let search_bar = row![search, filter].spacing(8).align_y(Alignment::Center);
+    let mut controls = column![search_bar].spacing(6);
     if state.filter_menu_open {
         let option = |label: &'static str, filter| {
             button(interface_text(label))
@@ -328,18 +312,33 @@ fn connection_sidebar<'a>(
         };
         controls = controls.push(
             row![
-                option("All", ConnectionFilter::All),
-                option("Connected", ConnectionFilter::Connected),
-                option("Disconnected", ConnectionFilter::Disconnected),
+                option(tr("All"), ConnectionFilter::All),
+                option(tr("Connected"), ConnectionFilter::Connected),
+                option(tr("Disconnected"), ConnectionFilter::Disconnected),
             ]
             .spacing(4)
             .wrap(),
         );
     }
-    column![
+    // The saved width includes the fixed rail, so existing terminal layouts keep their width.
+    let width = state.sidebar_width();
+    let panel = container(column![
         container(controls).padding([8, 12]),
         connection_tree(state, connections, ConnectionTreeView::Sidebar)
-    ]
+    ])
+    .width(width - SIDEBAR_RAIL_WIDTH)
+    .height(Length::Fill)
+    .style(move |_| container::Style {
+        border: border::rounded(border::top(10)),
+        ..surface(colors.sidebar)
+    });
+    let divider = ResizeEdge {
+        target: ResizeTarget::Sidebar(width),
+        colors,
+    };
+    row![panel, Element::new(divider)]
+        .height(Length::Fill)
+        .into()
 }
 
 type ConnectionItem<'a> = (usize, &'a Connection, bool);
@@ -347,7 +346,7 @@ type ConnectionItem<'a> = (usize, &'a Connection, bool);
 #[derive(Clone, Copy)]
 enum ConnectionTreeView<'a> {
     Sidebar,
-    History(&'a CommandHistoryDialog),
+    History(&'a HistoryBrowser),
 }
 
 struct ConnectionTree<'a> {
@@ -414,7 +413,10 @@ impl<'a> ConnectionTree<'a> {
                     session.target == SessionTarget::Local(shell) && session.is_connected()
                 });
                 (filter.matches(connected)
-                    && (shell.name().contains(query.as_str()) || "local".contains(query.as_str())))
+                    && (shell.name().contains(query.as_str())
+                        || "local".contains(query.as_str())
+                        || "本地".contains(query.as_str())
+                        || shell.is_admin() && "管理员".contains(query.as_str())))
                 .then_some((shell, connected))
             })
             .collect();
@@ -518,7 +520,7 @@ fn connection_tree<'a>(
         };
         tree = tree.push(
             button(group_heading(
-                "local",
+                tr("local"),
                 connections.local_shells.len(),
                 0,
                 expanded,
@@ -609,7 +611,7 @@ fn connection_tree<'a>(
     }
     if filtering && !has_entries {
         tree = tree.push(
-            container(interface_text("No matching connections").color(colors.secondary))
+            container(interface_text(tr("No matching connections")).color(colors.secondary))
                 .padding([10, 8]),
         );
     }
@@ -662,7 +664,7 @@ fn local_shell_rows(
         let row = match view {
             ConnectionTreeView::Sidebar => local_shell_row(shell, connected, state),
             ConnectionTreeView::History(dialog) => history_connection_row(
-                shell.name(),
+                shell.label(),
                 interface_text("Windows").size(12),
                 Icon::Terminal,
                 HistorySource::Local(shell),
@@ -682,7 +684,7 @@ fn history_connection_row<'a>(
     subtitle: text::Text<'a>,
     icon: Icon,
     source: HistorySource,
-    dialog: &CommandHistoryDialog,
+    dialog: &HistoryBrowser,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
     let active = dialog.selected == Some(source);
@@ -709,7 +711,7 @@ fn local_shell_row(
         .active
         .is_some_and(|id| state.sessions[&id].target == SessionTarget::Local(shell));
     let contents = connection_contents(
-        shell.name(),
+        shell.label(),
         interface_text("Windows"),
         Icon::Terminal,
         Some(connected),
@@ -814,20 +816,28 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
         .terminal_completion
         .as_ref()
         .filter(|menu| active && menu.session == id && !menu.dismissed);
+    let settings = &state.appearance_settings;
     let appearance = state.appearance;
     let colors = appearance.colors();
+    let metrics = state.terminal_metrics;
     let mut layout = Column::new().width(Length::Fill).height(Length::Fill);
     match &session.status {
         SessionStatus::Connecting => {
-            let status = if session.ssh_profile().is_some() {
-                "Connecting via SSH…"
+            let status = if let Some(attempt) = session.reconnect_attempt() {
+                tr_format!(
+                    "Reconnecting… ({attempt}/{})",
+                    "正在重连…（{attempt}/{}）",
+                    state.ssh_settings.max_attempts
+                )
+            } else if session.ssh_profile().is_some() {
+                tr("Connecting via SSH…").to_owned()
             } else {
-                "Starting local terminal…"
+                tr("Starting local terminal…").to_owned()
             };
             layout =
                 layout.push(container(text(status).size(13).color(colors.secondary)).padding(8));
         }
-        SessionStatus::Offline(reason) | SessionStatus::Failed(reason) => {
+        SessionStatus::Offline(_) | SessionStatus::Failed(_) => {
             let color = if matches!(&session.status, SessionStatus::Failed(_)) {
                 colors.error
             } else {
@@ -839,18 +849,28 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
                     .style(accent)
                     .on_press(message)
             };
-            let label = if session.ssh_profile().is_some() {
-                "Reconnect (Enter)"
+            let label = if session.can_reconnect() {
+                tr("Reconnect (Enter)")
             } else {
-                "Restart"
+                tr("Restart")
+            };
+            let reason = session.status.message();
+            let status = if let Some(attempt) = session.reconnect_attempt() {
+                tr_format!(
+                    "{reason} · Waiting to reconnect ({attempt}/{})",
+                    "{reason} · 等待自动重连（{attempt}/{}）",
+                    state.ssh_settings.max_attempts
+                )
+            } else {
+                reason.to_owned()
             };
             let mut actions = row![
-                text(reason).size(13).color(color).width(Length::Fill),
+                text(status).size(13).color(color).width(Length::Fill),
                 action(label, Message::RetrySession(id)),
             ];
             if let Some(profile) = session.ssh_profile() {
                 actions = actions.push(action(
-                    "Edit connection",
+                    tr("Edit connection"),
                     Message::OpenEditor(Some(profile)),
                 ));
             }
@@ -870,7 +890,7 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
     {
         Some(
             container(
-                text("Enabling bracketed paste…")
+                text(tr("Enabling bracketed paste…"))
                     .size(12)
                     .color(colors.secondary),
             )
@@ -898,9 +918,12 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
         Some(
             container(
                 row![
-                    text(error).size(12).color(colors.error).width(Length::Fill),
-                    action("Enable temporarily", false),
-                    action("Enable permanently", true),
+                    text(tr(error))
+                        .size(12)
+                        .color(colors.error)
+                        .width(Length::Fill),
+                    action(tr("Enable temporarily"), false),
+                    action(tr("Enable permanently"), true),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -911,7 +934,7 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
         )
     } else {
         session.input_error.map(|error| {
-            container(text(error).size(12).color(colors.error))
+            container(text(tr(error)).size(12).color(colors.error))
                 .padding(8)
                 .into()
         })
@@ -920,17 +943,20 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
     let has_feedback = notice.is_some() || queued > 0;
     let mut feedback = column(notice).width(Length::Fill);
     if queued > 0 {
-        let cancel = button(interface_text("Cancel remaining"))
+        let cancel = button(interface_text(tr("Cancel remaining")))
             .padding([4, 8])
             .style(quiet)
             .on_press(Message::CancelTerminalPaste(id));
         feedback = feedback.push(
             container(
                 row![
-                    text(format!("Waiting for the shell prompt · {queued} queued"))
-                        .size(12)
-                        .color(colors.secondary)
-                        .width(Length::Fill),
+                    text(tr_format!(
+                        "Waiting for the shell prompt · {queued} queued",
+                        "正在等待命令提示符 · 还有 {queued} 行待粘贴"
+                    ))
+                    .size(12)
+                    .color(colors.secondary)
+                    .width(Length::Fill),
                     cancel,
                 ]
                 .align_y(Alignment::Center)
@@ -952,13 +978,13 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
             });
             screen.screen(
                 appearance,
+                settings,
                 matches,
                 session.continuation.as_ref().map(|draft| &draft.origin),
                 completion.and_then(|menu| menu.suggestions.first()),
             )
         },
     );
-    let metrics = state.terminal_metrics;
     let search = search.filter(|_| screen.searchable);
     let scrolled = screen.is_scrolled();
     let feedback_at_bottom = search.is_some()
@@ -967,8 +993,20 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
                 .continuation_position
                 .or(screen.cursor)
                 .is_some_and(|(row, _)| row < 2));
-    let gutter = terminal_gutter(id, &screen.rows, screen.gutter_digits, metrics, colors);
+    let gutter = terminal_gutter(
+        Some(id),
+        screen.rows.iter().map(|row| (row.number, row.fold)),
+        screen.gutter_digits,
+        metrics,
+        settings,
+        colors,
+    );
     let background = screen.background;
+    let caret = Caret {
+        style: screen.cursor_style,
+        blink: screen.cursor_blink,
+        color: screen.cursor_color,
+    };
     let content = Element::new(TerminalSurface {
         session: id,
         metrics,
@@ -988,7 +1026,7 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
         cursor: screen
             .cursor
             .filter(|_| focused && session.is_connected() && session.continuation.is_none())
-            .map(|(line, column)| (line, column, screen.cursor_color)),
+            .map(|(line, column)| (line, column, caret)),
     });
     let content = if let (Some(draft), Some(tab)) = (&session.continuation, session.terminal_id()) {
         Element::new(terminal_continuation::TerminalContinuation {
@@ -1003,6 +1041,7 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
                 screen.foreground,
                 background,
                 colors.selected,
+                caret,
             ),
             position: screen.continuation_position,
             prompt_column: draft.origin.prompt_column(),
@@ -1020,7 +1059,12 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
     let mut grid_layers = stack![content];
     if let (Some(menu), Some(position)) = (completion, screen.completion_position) {
         grid_layers = grid_layers.push(terminal_completion::anchor(
-            menu, position, metrics, ctrl_held, colors,
+            menu,
+            position,
+            metrics,
+            state.command_settings.visible_suggestion_rows,
+            ctrl_held,
+            colors,
         ));
     }
     let grid = container(grid_layers)
@@ -1049,20 +1093,23 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
         focus: Message::FocusTerminal(id),
         colors,
     });
+    let grid = row![]
+        .extend(gutter)
+        .push(grid)
+        .spacing(6)
+        .width(Length::Fill);
     let terminal = mouse_area(
-        container(
-            row![row![gutter, grid].spacing(6).width(Length::Fill), scrollbar].height(Length::Fill),
-        )
-        .padding(Padding::from(8u16).right(2.0))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| {
-            let mut style = surface(colors.terminal);
-            if show_focus {
-                style.border = border::rounded(0).width(1).color(colors.focus);
-            }
-            style
-        }),
+        container(row![grid, scrollbar].height(Length::Fill))
+            .padding(Padding::from(8u16).right(2.0))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| {
+                let mut style = surface(background);
+                if show_focus {
+                    style.border = border::rounded(0).width(1).color(colors.focus);
+                }
+                style
+            }),
     )
     .on_press(Message::FocusTerminal(id))
     .on_scroll(move |delta| Message::TerminalWheel(id, delta));
@@ -1087,7 +1134,12 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
                 colors,
             )
         } else {
-            let title = format!("Find: {}  ·  {}", search.input.query, search.match_count());
+            let title = tr_format!(
+                "Find: {}  ·  {}",
+                "查找 {}  ·  {}",
+                search.input.query,
+                search.match_count()
+            );
             let bar = container(clipped_text(interface_text(title).color(colors.secondary)))
                 .padding([0, 8])
                 .center_y(32);
@@ -1126,9 +1178,9 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
                 fraction: 1.0,
             },
             if screen.new_output {
-                "New output · Scroll to bottom"
+                tr("New output · Scroll to bottom")
             } else {
-                "Scroll to bottom"
+                tr("Scroll to bottom")
             },
             if screen.new_output {
                 accent
@@ -1146,7 +1198,7 @@ fn terminal(state: &Workspace, id: usize, width: f32) -> Element<'_, Message> {
         );
     }
     if has_feedback {
-        let feedback = opaque(container(feedback).style(move |_| surface(background)));
+        let feedback = opaque(container(feedback).style(move |_| surface(colors.window)));
         layers = layers.push(
             container(feedback)
                 .width(Length::Fill)
@@ -1175,7 +1227,8 @@ fn terminal_zoom_controls(
     let id = panel.session;
     let zoom = move |action| Message::TerminalZoom(id, action);
     let adjust = |icon: Icon, step: i8| {
-        let enabled = TerminalMetrics::new(metrics.font_size + f32::from(step)) != metrics;
+        let enabled = (f32::from(MIN_FONT_SIZE)..=f32::from(MAX_FONT_SIZE))
+            .contains(&(metrics.font_size + f32::from(step)));
         let color = if enabled {
             colors.ink
         } else {
@@ -1187,7 +1240,7 @@ fn terminal_zoom_controls(
             .on_press_maybe(enabled.then_some(zoom(TerminalZoomAction::Adjust(step))))
     };
     let reset = button(
-        container(interface_text("RESET").shaping(text::Shaping::Advanced))
+        container(interface_text(tr("RESET")).shaping(text::Shaping::Advanced))
             .center_x(62)
             .center_y(32),
     )
@@ -1256,7 +1309,7 @@ fn terminal_search_bar<'a>(
 ) -> Element<'a, Message> {
     SearchBar {
         input: &search.input,
-        placeholder: "Find in terminal",
+        placeholder: tr("Find in terminal"),
         query_id: TERMINAL_SEARCH,
         position_id: TERMINAL_SEARCH_POSITION,
         matches: search.match_count(),
@@ -1269,66 +1322,86 @@ fn terminal_search_bar<'a>(
     })
 }
 
-fn terminal_gutter(
-    session: usize,
-    rows: &[ScreenRow],
+fn terminal_gutter<'a>(
+    session: Option<usize>,
+    rows: impl Iterator<Item = (Option<RowNumber>, Option<(i64, bool)>)>,
     digits: u32,
     metrics: TerminalMetrics,
+    settings: &AppearanceSettings,
     colors: &'static Colors,
-) -> Element<'static, Message> {
+) -> Option<Element<'a, Message>> {
+    if !settings.show_line_numbers && !settings.show_fold_buttons {
+        return None;
+    }
     let number_size = metrics.scaled(LINE_NUMBER_FONT_SIZE);
     let mut numbers = String::new();
     let mut toggles = Column::new().width(18);
     let mut next_button_row = 0;
-    for (index, row) in rows.iter().enumerate() {
-        if index > 0 {
-            numbers.push('\n');
-        }
-        match row.number {
-            Some(RowNumber::Logical(line)) => {
-                let _ = write!(numbers, "{line}");
+    for (index, (number, fold)) in rows.enumerate() {
+        if settings.show_line_numbers {
+            if index > 0 {
+                numbers.push('\n');
             }
-            Some(RowNumber::Continuation) => numbers.push(WRAPPED_LINE_MARK),
-            None => continue,
+            match number {
+                Some(RowNumber::Logical(line)) => {
+                    let _ = write!(numbers, "{line}");
+                }
+                Some(RowNumber::Continuation) => numbers.push(WRAPPED_LINE_MARK),
+                None => {}
+            }
         }
-        if let Some((output_line, folded)) = row.fold {
+        if settings.show_fold_buttons
+            && let Some((output_line, folded)) = fold
+        {
             if index > next_button_row {
                 let gap = (index - next_button_row) as f32 * metrics.cell_height;
                 toggles = toggles.push(space().height(gap));
             }
             let (icon, label) = if folded {
-                (Icon::Right, "Expand output")
+                (Icon::Right, tr("Expand output"))
             } else {
-                (Icon::Down, "Collapse output")
+                (Icon::Down, tr("Collapse output"))
             };
-            toggles = toggles.push(control(
-                icon,
-                colors.terminal_muted,
-                18,
-                metrics.cell_height as u32,
-                Message::ToggleOutput {
-                    session,
-                    line: output_line,
-                },
-                label,
-                quiet,
-            ));
+            let toggle = if let Some(session) = session {
+                control(
+                    icon,
+                    colors.terminal_muted,
+                    18,
+                    metrics.cell_height as u32,
+                    Message::ToggleOutput {
+                        session,
+                        line: output_line,
+                    },
+                    label,
+                    quiet,
+                )
+            } else {
+                container(icon.draw(colors.terminal_muted))
+                    .center_x(18)
+                    .center_y(metrics.cell_height)
+                    .into()
+            };
+            toggles = toggles.push(toggle);
             next_button_row = index + 1;
         }
     }
-    row![
-        text(numbers)
-            .font(TERMINAL_FONT)
-            .size(number_size)
-            .line_height(iced::Pixels(metrics.cell_height))
-            .color(colors.terminal_muted)
-            .width(digits as f32 * number_size * MONO_ADVANCE + 2.0)
-            .align_x(Alignment::End)
-            .wrapping(text::Wrapping::None),
-        toggles,
-    ]
-    .spacing(4)
-    .into()
+    let mut gutter = row![].spacing(4);
+    if settings.show_line_numbers {
+        gutter = gutter.push(
+            text(numbers)
+                .font(TERMINAL_FONT)
+                .size(number_size)
+                .line_height(iced::Pixels(metrics.cell_height))
+                .color(colors.terminal_muted)
+                .width(digits as f32 * number_size * MONO_ADVANCE + 2.0)
+                .align_x(Alignment::End)
+                .wrapping(text::Wrapping::None),
+        );
+    }
+    if settings.show_fold_buttons {
+        gutter = gutter.push(toggles);
+    }
+    Some(gutter.into())
 }
 
 fn pane_scroll<'a>(
