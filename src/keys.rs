@@ -5,9 +5,10 @@ use iced::Task;
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::operation;
 
+use crate::model::settings;
 use crate::model::{
-    AuthChoice, CommandHistoryAction, RemoteEditorAction, SearchAction, TerminalContinuationAction,
-    TerminalSendAction, Workspace,
+    AuthChoice, RemoteEditorAction, SearchAction, TerminalContinuationAction, TerminalSendAction,
+    Workspace,
 };
 use crate::terminal::keyboard::{ENHANCED_KEYS, KeyEvent, KeyInput, encode_legacy};
 use crate::{
@@ -77,6 +78,25 @@ impl Workspace {
                 Task::none()
             };
         }
+        #[cfg(windows)]
+        if let Some(state) = &self.update_dialog {
+            return if key == Key::Named(Named::Escape) && modifiers.is_empty() && !state.busy() {
+                Task::done(Message::CloseUpdate)
+            } else {
+                Task::none()
+            };
+        }
+        if self.settings_dialog.is_some() {
+            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
+                Task::done(Message::Settings(settings::Action::Close))
+            } else if modifiers == keyboard::Modifiers::CTRL
+                && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("f"))
+            {
+                operation::focus(settings::SEARCH)
+            } else {
+                Task::none()
+            };
+        }
         if let Some(dialog) = &self.tunnels.dialog {
             use crate::model::tunnels::{Action, Field};
             if key == Key::Named(Named::Escape) && modifiers.is_empty() {
@@ -101,24 +121,9 @@ impl Workspace {
             }
             return Task::none();
         }
-        #[cfg(windows)]
-        if let Some(state) = &self.update_dialog {
-            return if key == Key::Named(Named::Escape) && modifiers.is_empty() && !state.busy() {
-                Task::done(Message::CloseUpdate)
-            } else {
-                Task::none()
-            };
-        }
         if self.tab_rename.is_some() {
             return if key == Key::Named(Named::Escape) {
                 self.finish_tab_rename(false)
-            } else {
-                Task::none()
-            };
-        }
-        if self.command_history_dialog.is_some() {
-            return if key == Key::Named(Named::Escape) && modifiers.is_empty() {
-                Task::done(Message::CommandHistory(CommandHistoryAction::Cancel))
             } else {
                 Task::none()
             };

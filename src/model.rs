@@ -5,12 +5,14 @@ mod files;
 mod panes;
 mod remote_editor;
 mod search;
+pub(crate) mod settings;
 mod tabs;
 mod terminal_input;
 mod terminal_search;
 pub(crate) mod transfers;
 mod tree;
 pub(crate) mod tunnels;
+mod workspace;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -24,15 +26,16 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::Message;
+use crate::i18n::{tr, tr_format};
 use crate::ssh::{self, Endpoint};
 use crate::storage::{self, Auth, Config, Connection, Store, credentials};
-use crate::style::Appearance;
+use crate::style::{Appearance, AppearanceSettings};
 use crate::terminal::{CommandHistoryStore, HistorySource, Input, Size, Terminal, TerminalMetrics};
 
 pub(crate) use closing::{ClosePrompt, CloseTarget};
 #[cfg(windows)]
 pub(crate) use command_history::CommandHistoryLocation;
-pub(crate) use command_history::{CommandHistoryAction, CommandHistoryDialog};
+pub(crate) use command_history::{CommandHistoryAction, HistoryBrowser};
 pub(crate) use file_menu::{FileCommand, FileForm, FileMenu, FileMenuAction};
 use files::{Browser, FilePanelHeight};
 pub(crate) use files::{DirectoryDraft, FileAction, FileColumns, FileSelection};
@@ -103,18 +106,23 @@ pub(crate) struct Profile {
 
 impl Profile {
     fn endpoint(&self) -> Result<Endpoint, String> {
+        self.session_endpoint()?
+            .ok_or_else(|| tr("Enter the SSH password in Edit connection.").into())
+    }
+
+    fn session_endpoint(&self) -> Result<Option<Endpoint>, String> {
         let connection = &self.connection;
         let secret = self.secret()?;
         if connection.auth.needs_secret() && secret.0.is_empty() {
-            return Err("Enter the SSH password in Edit connection.".into());
+            return Ok(None);
         }
-        Ok(Endpoint {
+        Ok(Some(Endpoint {
             host: connection.host.clone(),
             port: connection.port,
             user: connection.user.clone(),
             auth: connection.auth.clone(),
             secret,
-        })
+        }))
     }
 
     fn secret(&self) -> Result<Password, String> {
@@ -124,7 +132,12 @@ impl Profile {
         match self.connection.credential_id {
             Some(id) => credentials::read(id)
                 .map(|secret| Password(secret.unwrap_or_default()))
-                .map_err(|error| format!("Could not read SSH credentials: {error}")),
+                .map_err(|error| {
+                    tr_format!(
+                        "Could not read SSH credentials: {error}",
+                        "无法读取 SSH 凭据：{error}"
+                    )
+                }),
             None => Ok(Password::default()),
         }
     }
@@ -137,6 +150,16 @@ pub(crate) enum SessionTarget {
     Local(crate::local::Shell),
 }
 
+impl SessionTarget {
+    fn requires_manual_start(self) -> bool {
+        match self {
+            Self::Ssh(_) => false,
+            #[cfg(windows)]
+            Self::Local(shell) => shell.is_admin(),
+        }
+    }
+}
+
 pub(crate) struct Session {
     size: Size,
     pub target: SessionTarget,
@@ -147,6 +170,7 @@ pub(crate) struct Session {
     #[cfg(windows)]
     local_tab: Option<crate::local::Tab>,
     pub status: SessionStatus,
+    reconnect: Option<Reconnect>,
     separate_output: bool,
     previous_directory: Option<String>,
     pub input_error: Option<&'static str>,
@@ -156,6 +180,13 @@ pub(crate) struct Session {
     #[cfg(windows)]
     local_multiline: HashSet<crate::terminal::WindowsShell>,
     pub files: Browser,
+}
+
+struct Reconnect {
+    attempt: usize,
+    token: Uuid,
+    // Dropping the sender cancels the timer. None means the attempt is in flight.
+    timer: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Session {
@@ -170,6 +201,7 @@ impl Session {
             #[cfg(windows)]
             local_tab: None,
             status: SessionStatus::Offline("Disconnected".into()),
+            reconnect: None,
             separate_output: false,
             previous_directory: None,
             input_error: None,
@@ -195,7 +227,11 @@ impl Session {
     }
 
     pub fn can_reconnect(&self) -> bool {
-        self.ssh_profile().is_some() && self.can_retry()
+        (self.ssh_profile().is_some() || self.target.requires_manual_start()) && self.can_retry()
+    }
+
+    pub fn reconnect_attempt(&self) -> Option<usize> {
+        self.reconnect.as_ref().map(|retry| retry.attempt)
     }
 
     fn restore_directory(&mut self) {
@@ -217,6 +253,7 @@ impl Session {
 
     fn disconnect(&mut self, status: SessionStatus) {
         self.mark_activity();
+        self.reconnect = None;
         if self.is_connected() && self.tab.is_some() {
             self.separate_output = true;
             if let Some(path) = self.screen.as_ref().and_then(|s| s.shell_state().directory) {
@@ -304,6 +341,17 @@ pub(crate) enum SessionStatus {
     Connected,
 }
 
+impl SessionStatus {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Offline(reason) => tr(reason),
+            Self::Failed(error) => error,
+            Self::Connecting => tr("Connecting"),
+            Self::Connected => tr("Connected"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Field {
     Name,
@@ -322,8 +370,8 @@ pub(crate) enum AuthChoice {
 impl fmt::Display for AuthChoice {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::Password => "Password",
-            Self::PrivateKey => "Private key",
+            Self::Password => tr("Password"),
+            Self::PrivateKey => tr("Private key"),
         })
     }
 }
@@ -345,7 +393,7 @@ impl GroupChoice {
 
     pub fn label(&self) -> &str {
         match self {
-            Self::TopLevel => "Top level",
+            Self::TopLevel => tr("Top level"),
             Self::Existing { label, .. } | Self::Named(label) => label,
         }
     }
@@ -390,7 +438,7 @@ pub(crate) struct ConnectionDraft {
     pub error: Option<String>,
     pub test_result: Option<Result<(), String>>,
     original: Option<Connection>,
-    has_cached_secret: bool,
+    pub has_cached_secret: bool,
 }
 
 impl ConnectionDraft {
@@ -547,7 +595,23 @@ pub(crate) struct Workspace {
     #[cfg(windows)]
     pub window_transition: Option<crate::window_state::WindowTransition>,
     pub appearance: Appearance,
+    pub system_appearance: Appearance,
+    pub general_settings: settings::GeneralSettings,
+    pub confirmations: settings::security::Confirmations,
+    pub command_settings: storage::CommandSettings,
+    pub ssh_settings: storage::SshSettings,
+    pub editor_settings: storage::RemoteEditorSettings,
+    pub sftp_settings: storage::SftpSettings,
+    pub appearance_settings: AppearanceSettings,
     pub appearance_error: Option<String>,
+    pub settings_dialog: Option<settings::Dialog>,
+    #[cfg(windows)]
+    pub in_tray: bool,
+    pub tray_unavailable: bool,
+    #[cfg(windows)]
+    pub checking_updates: bool,
+    #[cfg(windows)]
+    pub pending_update: Option<crate::update::Installer>,
     #[cfg(windows)]
     pub update_dialog: Option<crate::update::State>,
     pub window_state_request: u64,
@@ -556,7 +620,6 @@ pub(crate) struct Workspace {
     terminal_zoom_remainder: f32,
     pub terminal_focused: bool,
     pub terminal_completion: Option<TerminalCompletion>,
-    pub command_history_dialog: Option<CommandHistoryDialog>,
     pub command_history_cleanup_error: Option<String>,
     pub(super) consumed_enter: Option<Physical>,
     pub terminal_menu: Option<TerminalMenu>,
@@ -580,6 +643,7 @@ pub(crate) struct Workspace {
     #[cfg(windows)]
     pub file_drop: crate::file_drop::DropArea,
     pub storage_error: Option<String>,
+    pub preferences: storage::Preferences,
     pub trust: VecDeque<ssh::TrustPrompt>,
     store: Option<Store>,
     command_history: Option<CommandHistoryStore>,
@@ -591,9 +655,14 @@ pub(crate) struct Workspace {
 
 impl Workspace {
     pub fn load(events: ssh::Events) -> Self {
+        let mut preferences = storage::Preferences::default();
+        let appearance_settings = preferences.load_appearance();
+        appearance_settings.language.apply();
         let loaded = Store::load().and_then(|(store, config)| {
             let (mut groups, profiles) = load_profiles(config)?;
-            let collapsed_groups = store.load_collapsed_groups();
+            let collapsed_groups = preferences
+                .load::<HashSet<Uuid>>(storage::COLLAPSED_GROUPS)
+                .unwrap_or_default();
             for group in &mut groups {
                 group.expanded = !collapsed_groups.contains(&group.id);
             }
@@ -607,8 +676,12 @@ impl Workspace {
             Ok((store, groups, profiles)) => (Some(store), groups, profiles, None),
             Err(error) => (None, Vec::new(), Vec::new(), Some(error)),
         };
-        let file_panel = storage::load_file_panel_state();
-        let sidebar = storage::SidebarState::load(DEFAULT_SIDEBAR_WIDTH);
+        let file_panel = preferences.load::<storage::FilePanelState>(storage::FILE_PANEL);
+        let sftp_settings = storage::SftpSettings::load(&mut preferences);
+        let ssh_settings = storage::SshSettings::load(&mut preferences);
+        ssh::set_network_timeout(ssh_settings.timeout_seconds);
+        let system_appearance = Appearance::default();
+        let sidebar = storage::SidebarState::load(&mut preferences, DEFAULT_SIDEBAR_WIDTH);
         let tunnels = tunnels::Manager::new(&profiles);
         Self {
             groups,
@@ -644,17 +717,34 @@ impl Workspace {
             fullscreen_origin: None,
             #[cfg(windows)]
             window_transition: None,
-            appearance: storage::load_appearance(),
+            appearance: appearance_settings.theme.resolve(system_appearance),
+            terminal_metrics: TerminalMetrics::from(&appearance_settings),
+            system_appearance,
+            general_settings: settings::GeneralSettings::load(&mut preferences),
+            confirmations: preferences
+                .load(settings::security::FILE)
+                .unwrap_or_default(),
+            command_settings: storage::CommandSettings::load(&mut preferences),
+            ssh_settings,
+            editor_settings: storage::RemoteEditorSettings::load(&mut preferences),
+            preferences,
+            appearance_settings,
             appearance_error: None,
+            settings_dialog: None,
+            #[cfg(windows)]
+            in_tray: false,
+            tray_unavailable: false,
+            #[cfg(windows)]
+            checking_updates: false,
+            #[cfg(windows)]
+            pending_update: None,
             #[cfg(windows)]
             update_dialog: None,
             window_state_request: 0,
-            terminal_metrics: TerminalMetrics::new(storage::load_terminal_font_size()),
             terminal_zoom_panel: None,
             terminal_zoom_remainder: 0.0,
             terminal_focused: false,
             terminal_completion: None,
-            command_history_dialog: None,
             command_history_cleanup_error: None,
             consumed_enter: None,
             terminal_menu: None,
@@ -672,7 +762,8 @@ impl Workspace {
             directory_draft: None,
             file_menu: None,
             file_form: None,
-            transfers: transfers::TransferManager::default(),
+            transfers: transfers::TransferManager::new(sftp_settings.max_concurrent),
+            sftp_settings,
             tunnels,
             remote_editor: None,
             #[cfg(windows)]
@@ -688,15 +779,16 @@ impl Workspace {
         }
     }
 
-    pub fn save_group_expansion(&self) -> std::io::Result<()> {
-        if let Some(store) = &self.store {
+    pub fn save_group_expansion(&self) -> Result<(), String> {
+        if self.store.is_some() {
             let collapsed_groups: Vec<_> = self
                 .groups
                 .iter()
                 .filter(|group| !group.expanded)
                 .map(|group| group.id)
                 .collect();
-            store.save_collapsed_groups(&collapsed_groups)?;
+            self.preferences
+                .save(storage::COLLAPSED_GROUPS, &collapsed_groups)?;
         }
         Ok(())
     }
@@ -708,13 +800,12 @@ impl Workspace {
     fn command_history_store(&mut self) -> Option<&CommandHistoryStore> {
         let store = self.store.as_ref()?;
         Some(self.command_history.get_or_insert_with(|| {
-            CommandHistoryStore::for_program(store.root(), self.events.clone())
+            CommandHistoryStore::for_program(
+                store.root(),
+                self.events.clone(),
+                self.command_settings,
+            )
         }))
-    }
-
-    pub fn toggle_appearance(&mut self) {
-        self.appearance = self.appearance.toggled();
-        self.appearance_error = storage::save_appearance(self.appearance).err();
     }
 
     pub fn active_profile(&self) -> Option<usize> {
@@ -840,23 +931,102 @@ impl Workspace {
     }
 
     pub fn start_session(&mut self, id: usize) {
-        let visible = self.pane_visible(id);
-        let active = self.active == Some(id);
+        // Background starts must never open the connection editor.
+        let _ = self.try_start_session(id);
+    }
+
+    fn apply_ssh_settings(&mut self, settings: storage::SshSettings) {
+        ssh::set_network_timeout(settings.timeout_seconds);
+        if let Some(runtime) = &mut self.ssh {
+            runtime.update_keepalive(settings);
+        }
+        for session in self.sessions.values_mut() {
+            if let Some(retry) = &session.reconnect
+                && (!settings.auto_reconnect || retry.attempt > settings.max_attempts)
+            {
+                session.reconnect = None;
+            }
+        }
+        self.ssh_settings = settings;
+    }
+
+    fn finish_session(&mut self, id: usize, status: SessionStatus, retryable: bool) {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
-        if !session.can_retry() {
+        let settings = self.ssh_settings;
+        let attempt = session.reconnect_attempt().unwrap_or(0) + 1;
+        let retry = retryable
+            && settings.auto_reconnect
+            && session.tab.is_some()
+            && (session.is_connected() || session.reconnect.is_some())
+            && attempt <= settings.max_attempts;
+        session.disconnect(status);
+        if retry && let Some(runtime) = &self.ssh {
+            let delay = std::time::Duration::from_secs(settings.retry_interval.seconds(attempt));
+            let token = Uuid::new_v4();
+            session.reconnect = Some(Reconnect {
+                attempt,
+                token,
+                timer: Some(runtime.schedule_reconnect(id, token, delay, self.events.clone())),
+            });
+        }
+    }
+
+    fn reconnect_session(&mut self, id: usize, token: Uuid) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        // A manual reconnect, profile edit or another disconnect invalidates
+        // even a timer notification already in the event queue.
+        if !session.can_retry()
+            || !session
+                .reconnect
+                .as_ref()
+                .is_some_and(|r| r.token == token && r.timer.is_some())
+        {
             return;
         }
+        let mut retry = session.reconnect.take().unwrap();
+        retry.timer = None;
+        self.start_session(id);
+        let session = self.sessions.get_mut(&id).unwrap();
+        if matches!(session.status, SessionStatus::Connecting) {
+            session.reconnect = Some(retry);
+            if let Some(editor) = self
+                .remote_editor
+                .as_mut()
+                .filter(|editor| editor.session == id)
+            {
+                editor.reconnecting = true;
+                editor.error = None;
+            }
+        }
+        self.check_remote_editor_connection();
+    }
+
+    // Return the profile needing a password so an explicit retry can prompt for it.
+    fn try_start_session(&mut self, id: usize) -> Option<usize> {
+        let visible = self.pane_visible(id);
+        let active = self.active == Some(id);
+        let session = self.sessions.get_mut(&id)?;
+        if !session.can_retry() {
+            return None;
+        }
+        session.reconnect = None;
         session.cancel_terminal_paste();
-        let profile = match session.target {
-            SessionTarget::Ssh(profile) => &self.profiles[profile],
+        let profile_id = match session.target {
+            SessionTarget::Ssh(profile) => profile,
             #[cfg(windows)]
             SessionTarget::Local(shell) => {
                 let commands = self.store.as_ref().map(|store| {
                     self.command_history
                         .get_or_insert_with(|| {
-                            CommandHistoryStore::for_program(store.root(), self.events.clone())
+                            CommandHistoryStore::for_program(
+                                store.root(),
+                                self.events.clone(),
+                                self.command_settings,
+                            )
                         })
                         .open(HistorySource::Local(shell), shell.name().into())
                 });
@@ -871,12 +1041,24 @@ impl Workspace {
                     }
                     Err(error) => session.status = SessionStatus::Failed(error.to_string()),
                 }
-                return;
+                return None;
             }
         };
-        let mut start = || -> Result<ssh::Tab, String> {
+        let profile = &self.profiles[profile_id];
+        let endpoint = match profile.session_endpoint() {
+            Ok(Some(endpoint)) => endpoint,
+            Ok(None) => {
+                session.status =
+                    SessionStatus::Offline("Password not saved. Reconnect to enter it.".into());
+                return Some(profile_id);
+            }
+            Err(error) => {
+                session.status = SessionStatus::Failed(error);
+                return None;
+            }
+        };
+        let start = || -> Result<ssh::Tab, String> {
             let connection = &profile.connection;
-            let endpoint = profile.endpoint()?;
             let root = self
                 .store
                 .as_ref()
@@ -885,29 +1067,46 @@ impl Workspace {
                 .to_owned();
             let commands = self
                 .command_history
-                .get_or_insert_with(|| CommandHistoryStore::for_program(&root, self.events.clone()))
+                .get_or_insert_with(|| {
+                    CommandHistoryStore::for_program(
+                        &root,
+                        self.events.clone(),
+                        self.command_settings,
+                    )
+                })
                 .open(HistorySource::Ssh(connection.id), connection.address());
-            let runtime = runtime(&mut self.ssh)?;
+            let runtime = runtime(&mut self.ssh, self.ssh_settings)?;
             session.search = None;
+            let settings = self.ssh_settings;
+            if !settings.restore_directory {
+                session.previous_directory = None;
+            }
             let screen = Arc::new(Terminal::new_ssh(
                 session.size,
                 commands,
-                session.screen.as_deref(),
-                std::mem::take(&mut session.separate_output),
+                session.screen.as_deref().filter(|_| settings.keep_output),
+                session.separate_output && settings.show_separator,
                 session.previous_directory.is_some(),
             ));
             screen.set_pane_state(visible, active);
-            session.screen = Some(screen.clone());
+            // If the old output will be discarded, keep it visible until
+            // there is actually a new shell to replace it.
+            if settings.keep_output || session.screen.is_none() {
+                session.screen = Some(screen.clone());
+                session.separate_output = false;
+            }
             runtime.open(endpoint, root, self.events.clone(), session.size, screen)
         };
         match start() {
             Ok(tab) => {
+                session.files.configure(self.sftp_settings.listing);
                 session.tab = Some(tab);
                 session.status = SessionStatus::Connecting;
                 session.input_error = None;
             }
             Err(error) => session.status = SessionStatus::Failed(error),
         }
+        None
     }
 
     fn reconcile_session_closures(&mut self, closed_transport: Option<Uuid>) {
@@ -1014,32 +1213,45 @@ impl Workspace {
             ssh::Event::Tunnel(update) => self.tunnels.update(update),
             ssh::Event::TunnelTested(id, result) => self.tunnels.test_finished(id, result),
             ssh::Event::TunnelTick => {}
+            ssh::Event::Reconnect(id, token) => self.reconnect_session(id, token),
             ssh::Event::TransportClosed(id, result) => {
                 self.tunnels.disconnected(id, result.as_ref().err());
+                let retryable = result.as_ref().err().is_none_or(|error| error.retryable);
                 let result = result.map_err(|error| error.message);
-                for session in self.sessions.values_mut() {
-                    if let Some(tab) = &session.tab
-                        && tab.transport_id() == id
-                    {
-                        session.disconnect(
-                            result.clone().map_or_else(SessionStatus::Failed, |_| {
-                                SessionStatus::Offline("SSH connection closed".into())
-                            }),
-                        );
-                    }
+                let affected: Vec<_> = self
+                    .sessions
+                    .iter()
+                    .filter_map(|(&pane, session)| {
+                        (session.tab.as_ref()?.transport_id() == id).then_some(pane)
+                    })
+                    .collect();
+                for pane in affected {
+                    let status = result.clone().map_or_else(SessionStatus::Failed, |_| {
+                        SessionStatus::Offline("SSH connection closed".into())
+                    });
+                    self.finish_session(pane, status, retryable);
                 }
                 // A shell may have closed first. Transfers still need the final
                 // transport notification to release undispatched requests.
                 self.reconcile_session_closures(Some(id));
             }
             ssh::Event::Ready(id) => {
-                let Some(session) = self.live_session(id) else {
+                let Some(pane) = self.session_id(id) else {
                     return Task::none();
                 };
+                let visible = self.pane_visible(pane);
+                let session = self.sessions.get_mut(&pane).unwrap();
                 if !matches!(session.status, SessionStatus::Connecting) {
                     return Task::none();
                 }
                 session.status = SessionStatus::Connected;
+                session.reconnect = None;
+                session.separate_output = false;
+                if let Some(tab) = &session.tab {
+                    tab.screen
+                        .set_pane_state(visible, self.active == Some(pane));
+                    session.screen = Some(tab.screen.clone());
+                }
                 session.restore_directory();
                 if let (Some(profile), Some(tab)) = (session.ssh_profile(), &session.tab) {
                     let transport = tab.transport_id();
@@ -1108,21 +1320,30 @@ impl Workspace {
                 self.finish_remote_edit(tab, id, result);
             }
             ssh::Event::Closed(id, result) => {
-                let Some(session) = self.live_session(id) else {
+                let Some(pane) = self.session_id(id) else {
                     return Task::none();
                 };
-                let reason = if session.ssh_profile().is_some() {
+                let reason = if self.sessions[&pane].ssh_profile().is_some() {
                     "Remote shell closed"
                 } else {
                     "Local shell closed"
                 };
-                session.disconnect(result.map_or_else(SessionStatus::Failed, |_| {
-                    SessionStatus::Offline(reason.into())
-                }));
+                let retryable = result.as_ref().is_err_and(|error| error.retryable);
+                let status = result.map_or_else(
+                    |error| SessionStatus::Failed(error.message),
+                    |_| SessionStatus::Offline(reason.into()),
+                );
+                self.finish_session(pane, status, retryable);
                 self.reconcile_session_closures(None);
             }
         }
         Task::none()
+    }
+
+    fn session_id(&self, tab: Uuid) -> Option<usize> {
+        self.sessions
+            .iter()
+            .find_map(|(&id, session)| (session.terminal_id() == Some(tab)).then_some(id))
     }
 
     fn live_session(&mut self, id: Uuid) -> Option<&mut Session> {
@@ -1178,7 +1399,7 @@ impl Workspace {
     fn draft_endpoint(&self, draft: &ConnectionDraft) -> Result<Endpoint, String> {
         let mut endpoint = draft
             .endpoint()
-            .ok_or("Enter a valid SSH host, port and username")?;
+            .ok_or(tr("Enter a valid SSH host, port and username"))?;
         if endpoint.secret.0.is_empty()
             && draft.matches_original(&endpoint)
             && let Some(id) = draft.target
@@ -1186,7 +1407,7 @@ impl Workspace {
             endpoint.secret = self.profiles[id].secret()?;
         }
         if endpoint.auth.needs_secret() && endpoint.secret.0.is_empty() {
-            return Err("Enter the SSH password".into());
+            return Err(tr("Enter the SSH password").into());
         }
         Ok(endpoint)
     }
@@ -1213,23 +1434,34 @@ impl Workspace {
         if self.testing() {
             return Ok(());
         }
-        let draft = self.editor.as_ref().ok_or("Open a connection form first")?;
+        let draft = self
+            .editor
+            .as_ref()
+            .ok_or(tr("Open a connection form first"))?;
         let endpoint = self.draft_endpoint(draft)?;
         let root = self
             .store
             .as_ref()
-            .ok_or("Configuration is unavailable")?
+            .ok_or(tr("Configuration is unavailable"))?
             .root()
             .to_owned();
         let id = Uuid::new_v4();
-        let task = runtime(&mut self.ssh)?.test(id, endpoint, root, self.events.clone());
+        let task = runtime(&mut self.ssh, self.ssh_settings)?.test(
+            id,
+            endpoint,
+            root,
+            self.events.clone(),
+        );
         self.test = Some((id, task));
         self.editor.as_mut().unwrap().test_result = None;
         Ok(())
     }
 
     pub fn save_connection(&mut self) -> Result<usize, String> {
-        let draft = self.editor.as_ref().ok_or("Open a connection form first")?;
+        let draft = self
+            .editor
+            .as_ref()
+            .ok_or(tr("Open a connection form first"))?;
         let endpoint = self.draft_endpoint(draft)?;
         let target = draft.target;
         let original = draft.original.as_ref();
@@ -1240,8 +1472,12 @@ impl Workspace {
         let new_credential =
             if draft.remember && !endpoint.secret.0.is_empty() && !preserve_credential {
                 let id = Uuid::new_v4();
-                credentials::write(id, &endpoint.secret.0)
-                    .map_err(|error| format!("Could not save SSH credentials: {error}"))?;
+                credentials::write(id, &endpoint.secret.0).map_err(|error| {
+                    tr_format!(
+                        "Could not save SSH credentials: {error}",
+                        "无法保存 SSH 凭据：{error}"
+                    )
+                })?;
                 Some(id)
             } else {
                 None
@@ -1293,7 +1529,9 @@ impl Workspace {
             auth: endpoint.auth,
             credential_id,
             follow_terminal_directory: target
-                .is_some_and(|id| self.profiles[id].connection.follow_terminal_directory),
+                .map_or(self.sftp_settings.follow_terminal_directory, |id| {
+                    self.profiles[id].connection.follow_terminal_directory
+                }),
             tunnels: original.map(|old| old.tunnels.clone()).unwrap_or_default(),
             invalid_tunnels: original
                 .map(|old| old.invalid_tunnels.clone())
@@ -1315,12 +1553,12 @@ impl Workspace {
                 self.groups.pop();
             }
             if let Some(id) = new_credential {
-                credentials::delete(id);
+                let _ = credentials::delete(id);
             }
             return Err(error);
         }
         if let Some(id) = old_credential.filter(|_| old_credential != credential_id) {
-            credentials::delete(id);
+            let _ = credentials::delete(id);
         }
         let profile = Profile {
             connection,
@@ -1409,9 +1647,12 @@ impl Workspace {
     }
 
     pub fn save_group(&mut self) -> Result<(), String> {
-        let draft = self.group_draft.as_ref().ok_or("Open a group form first")?;
+        let draft = self
+            .group_draft
+            .as_ref()
+            .ok_or(tr("Open a group form first"))?;
         if !self.can_save_group(draft) {
-            return Err("Enter a unique group name for this parent".into());
+            return Err(tr("Enter a unique group name for this parent").into());
         }
         let name = draft.name.trim();
         let id = if let Some(id) = draft.target {
@@ -1468,7 +1709,7 @@ impl Workspace {
     fn write_config(&mut self, config: Config) -> Result<(), String> {
         self.store
             .as_mut()
-            .ok_or("Configuration is unavailable")?
+            .ok_or(tr("Configuration is unavailable"))?
             .save(config)
     }
 
@@ -1482,10 +1723,14 @@ impl Workspace {
     }
 }
 
-fn runtime(runtime: &mut Option<ssh::Runtime>) -> Result<&mut ssh::Runtime, String> {
+fn runtime(
+    runtime: &mut Option<ssh::Runtime>,
+    settings: storage::SshSettings,
+) -> Result<&mut ssh::Runtime, String> {
     if runtime.is_none() {
-        *runtime =
-            Some(ssh::Runtime::new().map_err(|error| format!("Could not start SSH: {error}"))?);
+        *runtime = Some(ssh::Runtime::new(settings).map_err(|error| {
+            tr_format!("Could not start SSH: {error}", "无法启动 SSH：{error}")
+        })?);
     }
     Ok(runtime.as_mut().unwrap())
 }
@@ -1494,7 +1739,7 @@ fn load_profiles(config: Config) -> Result<(Vec<Group>, Vec<Profile>), String> {
     let mut group_index = HashMap::with_capacity(config.groups.len());
     for (index, group) in config.groups.iter().enumerate() {
         if group.name.trim().is_empty() || group_index.insert(group.id, index).is_some() {
-            return Err("Invalid group in connections.json".into());
+            return Err(tr("Invalid group in connections.json").into());
         }
     }
     let mut groups = Vec::with_capacity(config.groups.len());
@@ -1503,7 +1748,7 @@ fn load_profiles(config: Config) -> Result<(Vec<Group>, Vec<Profile>), String> {
             Some(id) => Some(
                 *group_index
                     .get(&id)
-                    .ok_or("Invalid parent group in connections.json")?,
+                    .ok_or(tr("Invalid parent group in connections.json"))?,
             ),
             None => None,
         };
@@ -1515,7 +1760,7 @@ fn load_profiles(config: Config) -> Result<(Vec<Group>, Vec<Profile>), String> {
         });
     }
     if GroupTree::new(&groups).parent_order().len() != groups.len() {
-        return Err("Group hierarchy in connections.json contains a cycle".into());
+        return Err(tr("Group hierarchy in connections.json contains a cycle").into());
     }
     let mut connection_ids = std::collections::HashSet::new();
     let mut profiles = Vec::with_capacity(config.connections.len());
@@ -1526,7 +1771,7 @@ fn load_profiles(config: Config) -> Result<(Vec<Group>, Vec<Profile>), String> {
                 group_index
                     .get(&id)
                     .copied()
-                    .ok_or("Invalid connection group in connections.json")
+                    .ok_or(tr("Invalid connection group in connections.json"))
             })
             .transpose()?;
         if !valid_host(&connection.host)
@@ -1534,7 +1779,7 @@ fn load_profiles(config: Config) -> Result<(Vec<Group>, Vec<Profile>), String> {
             || connection.user.trim().is_empty()
             || !connection_ids.insert(connection.id)
         {
-            return Err("Invalid SSH connection in connections.json".into());
+            return Err(tr("Invalid SSH connection in connections.json").into());
         }
         profiles.push(Profile {
             connection,

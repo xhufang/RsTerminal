@@ -36,8 +36,10 @@ use windows::Win32::{
 use windows_core::{Error as WindowsError, HRESULT, PCWSTR, w};
 
 use crate::Message;
+use crate::i18n::{tr, tr_format};
+use crate::model::Workspace;
 
-const REPOSITORY: &str = "xhufang/RsTerminal";
+pub(crate) const REPOSITORY: &str = "xhufang/RsTerminal";
 const MAX_INSTALLER_SIZE: u64 = 256 * 1024 * 1024;
 const MAX_UPDATE_MANIFEST_SIZE: u64 = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
@@ -46,6 +48,43 @@ pub(crate) const CURRENT_VERSION: &str = match option_env!("RSTERMINAL_RELEASE_V
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
 };
+
+impl Workspace {
+    pub(crate) fn show_pending_update(&mut self) {
+        if self.pending_update.is_some()
+            && !self.in_tray
+            && !self.filter_menu_open
+            && !self.transfers.open
+            && self.drag_tab.is_none()
+            && self.file_path_input.is_none()
+            && self.can_open_dialog()
+            && let Some(installer) = self.pending_update.take()
+        {
+            self.update_dialog = Some(State::Available(installer));
+        }
+    }
+
+    pub(crate) fn check_for_updates(&mut self, manual: bool) -> Task<Message> {
+        if manual {
+            if self.update_dialog.is_some() {
+                return Task::none();
+            }
+            if let Some(installer) = self.pending_update.take() {
+                self.update_dialog = Some(State::Available(installer));
+                return Task::none();
+            }
+            self.update_dialog = Some(State::Checking);
+        } else if !self.general_settings.check_updates {
+            return Task::none();
+        }
+        // A manual check can join the silent startup request.
+        if self.checking_updates {
+            return Task::none();
+        }
+        self.checking_updates = true;
+        task(check, Message::UpdateChecked)
+    }
+}
 
 pub(crate) enum State {
     Checking,
@@ -111,7 +150,7 @@ pub(crate) fn task<T: Send + 'static>(
         async move {
             receiver
                 .await
-                .unwrap_or_else(|_| Err("The update task ended unexpectedly.".into()))
+                .unwrap_or_else(|_| Err(tr("The update task ended unexpectedly.").into()))
         },
         message,
     )
@@ -127,7 +166,7 @@ pub(crate) fn check() -> io::Result<Option<Installer>> {
         .take(MAX_UPDATE_MANIFEST_SIZE + 1)
         .read_to_end(&mut body)?;
     if body.len() as u64 > MAX_UPDATE_MANIFEST_SIZE {
-        return Err(io::Error::other("The update manifest is too large."));
+        return Err(io::Error::other(tr("The update manifest is too large.")));
     }
     let manifest: UpdateManifest = serde_json::from_slice(&body)?;
 
@@ -169,7 +208,7 @@ pub(crate) fn check() -> io::Result<Option<Installer>> {
     Ok(installer)
 }
 
-fn native_architecture() -> io::Result<&'static str> {
+pub(crate) fn native_architecture() -> io::Result<&'static str> {
     let mut process = IMAGE_FILE_MACHINE::default();
     let mut native = IMAGE_FILE_MACHINE::default();
     // SAFETY: Both output arguments are valid for the duration of the call.
@@ -177,9 +216,9 @@ fn native_architecture() -> io::Result<&'static str> {
     match native {
         IMAGE_FILE_MACHINE_AMD64 => Ok("x64"),
         IMAGE_FILE_MACHINE_ARM64 => Ok("arm64"),
-        _ => Err(io::Error::other(
+        _ => Err(io::Error::other(tr(
             "No installer is available for this Windows architecture.",
-        )),
+        ))),
     }
 }
 
@@ -197,9 +236,9 @@ fn parse_sha256(digest: &str) -> Option<[u8; 32]> {
 
 pub(crate) fn install(installer: Installer) -> io::Result<()> {
     if crate::local::is_elevated() {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr(
             "Open RsTerminal without administrator privileges to install the update.",
-        ));
+        )));
     }
     let path = format!(
         "/{REPOSITORY}/releases/download/{}/{}",
@@ -223,9 +262,9 @@ pub(crate) fn install(installer: Installer) -> io::Result<()> {
         size += count as u64;
     }
     if size != installer.size || sha256.finalize()[..] != installer.sha256 {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr(
             "The downloaded installer did not pass verification.",
-        ));
+        )));
     }
     file.flush()?;
     // Preserve the Internet zone so Windows applies its normal downloaded-file checks.
@@ -264,7 +303,7 @@ fn open_installer(path: &Path) -> io::Result<()> {
 fn github_timeout() -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
-        "The request to GitHub timed out. Check your network or proxy settings and try again.",
+        tr("The request to GitHub timed out. Check your network or proxy settings and try again."),
     )
 }
 
@@ -272,14 +311,19 @@ fn github_request_error(error: WindowsError) -> io::Error {
     match error.code() {
         code if code == HRESULT::from_win32(ERROR_WINHTTP_TIMEOUT) => github_timeout(),
         code if code == HRESULT::from_win32(ERROR_WINHTTP_NAME_NOT_RESOLVED) => io::Error::other(
-            "Could not resolve GitHub's address. Check your network or proxy settings.",
+            tr("Could not resolve GitHub's address. Check your network or proxy settings."),
         ),
         code if code == HRESULT::from_win32(ERROR_WINHTTP_CANNOT_CONNECT)
             || code == HRESULT::from_win32(ERROR_WINHTTP_CONNECTION_ERROR) =>
         {
-            io::Error::other("Could not connect to GitHub. Check your network or proxy settings.")
+            io::Error::other(tr(
+                "Could not connect to GitHub. Check your network or proxy settings.",
+            ))
         }
-        code => io::Error::other(format!("The request to GitHub failed ({code}).")),
+        code => io::Error::other(tr_format!(
+            "The request to GitHub failed ({code}).",
+            "请求 GitHub 失败（{code}）。"
+        )),
     }
 }
 
@@ -349,7 +393,10 @@ impl Response {
             )
             .map_err(github_request_error)?;
             if status != 200 {
-                return Err(io::Error::other(format!("GitHub returned HTTP {status}.")));
+                return Err(io::Error::other(tr_format!(
+                    "GitHub returned HTTP {status}.",
+                    "GitHub 返回了 HTTP {status}。"
+                )));
             }
             Ok(Self {
                 request,

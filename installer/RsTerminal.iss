@@ -34,3 +34,16 @@ Name: "{autodesktop}\RsTerminal"; Filename: "{app}\rs-terminal.exe"; Tasks: desk
 
 [Run]
 Filename: "{app}\rs-terminal.exe"; Description: "{cm:LaunchProgram,RsTerminal}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+var
+  Command: String;
+begin
+  if (CurUninstallStep = usUninstall) and
+     RegQueryStringValue(HKCU, RunKey, 'RsTerminal', Command) and
+     (CompareText(Command, ExpandConstant('"{app}\rs-terminal.exe"')) = 0) then
+    RegDeleteValue(HKCU, RunKey, 'RsTerminal');
+end;

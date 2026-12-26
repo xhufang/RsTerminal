@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -6,10 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum ConflictChoice {
     Replace,
     Skip,
@@ -102,7 +106,7 @@ impl TransferItems {
     }
 }
 
-// A policy lives for exactly one attempt. A retry must get fresh consent.
+// Each attempt starts with the configured policy. "Apply to all" stays local to it.
 pub(super) struct Conflicts<'a> {
     pub items: TransferItems,
     notify: &'a (dyn Fn(TransferRequest) + Sync),
@@ -111,11 +115,15 @@ pub(super) struct Conflicts<'a> {
 }
 
 impl<'a> Conflicts<'a> {
-    pub fn new(notify: &'a (dyn Fn(TransferRequest) + Sync), count: usize) -> Self {
+    pub fn new(
+        notify: &'a (dyn Fn(TransferRequest) + Sync),
+        count: usize,
+        policy: Option<ConflictChoice>,
+    ) -> Self {
         Self {
             items: TransferItems::new(count),
             notify,
-            policy: None,
+            policy,
             changes: HashMap::new(),
         }
     }
@@ -166,9 +174,9 @@ impl<'a> Conflicts<'a> {
         let (choice, apply) = answer
             .recv()
             .await
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "Transfer canceled"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, tr("Transfer canceled")))?;
         if !allowed(choice) {
-            return Err(super::invalid("This item cannot be replaced safely"));
+            return Err(super::invalid(tr("This item cannot be replaced safely")));
         }
         if apply {
             self.policy = Some(choice);
@@ -188,7 +196,7 @@ impl<'a> Conflicts<'a> {
         let granted = answer
             .recv()
             .await
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "Transfer canceled"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, tr("Transfer canceled")))?;
         if !granted {
             return Ok(false);
         }

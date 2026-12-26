@@ -148,7 +148,7 @@ impl Workspace {
         match self.sessions[&id].target {
             SessionTarget::Ssh(profile) => &self.profiles[profile].connection.name,
             #[cfg(windows)]
-            SessionTarget::Local(shell) => shell.name(),
+            SessionTarget::Local(shell) => shell.label(),
         }
     }
 

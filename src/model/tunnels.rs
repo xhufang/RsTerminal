@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::{Workspace, runtime, valid_host};
 use crate::Message;
+use crate::i18n::{tr, tr_format};
 use crate::ssh::TransportError;
 use crate::ssh::tunnels::{Handle, Probe, Update};
 use crate::storage::{Connection, Tunnel, TunnelKind};
@@ -52,6 +53,17 @@ impl Field {
             Self::Listen => "tunnel-listen",
             Self::Host => "tunnel-host",
             Self::Port => "tunnel-port",
+        }
+    }
+}
+
+impl TunnelKind {
+    // Generated tunnel names are persisted and must stay independent of the UI language.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Remote => "Remote",
+            Self::Dynamic => "SOCKS5",
         }
     }
 }
@@ -105,11 +117,13 @@ impl Target {
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(host);
         if !destination_host(host) {
-            return Err(
-                "Enter a hostname or IP address. Put the port in the separate port field.".into(),
-            );
+            return Err(tr(
+                "Enter a hostname or IP address. Put the port in the separate port field.",
+            )
+            .into());
         }
-        let port = port_number(&self.port).ok_or("Enter a destination port from 1 to 65535.")?;
+        let port =
+            port_number(&self.port).ok_or(tr("Enter a destination port from 1 to 65535."))?;
         Ok((host.to_owned(), port))
     }
 }
@@ -137,14 +151,14 @@ impl Draft {
 
     fn rule(&self) -> Result<Tunnel, String> {
         let listen_port =
-            port_number(&self.listen).ok_or("Enter a listening port from 1 to 65535.")?;
+            port_number(&self.listen).ok_or(tr("Enter a listening port from 1 to 65535."))?;
         let destination = if self.kind == TunnelKind::Dynamic {
             None
         } else {
             Some(self.target.address()?)
         };
         let name = match self.name.trim() {
-            "" => format!("{} {listen_port}", self.kind),
+            "" => format!("{} {listen_port}", self.kind.name()),
             name => name.to_owned(),
         };
         Ok(Tunnel {
@@ -335,7 +349,7 @@ impl Manager {
     pub(super) fn unverified_host(&mut self, id: Uuid) {
         if let Some(status) = self.pending_test(|probe| probe.uses_transport(id)) {
             *status = TestStatus::Unverified(
-                "Verify the host key by opening the SSH connection, then test again.".into(),
+                tr("Verify the host key by opening the SSH connection, then test again.").into(),
             );
         }
     }
@@ -372,7 +386,7 @@ impl Manager {
     pub(super) fn disconnected(&mut self, id: Uuid, error: Option<&TransportError>) {
         if let Some(status) = self.pending_test(|probe| probe.uses_transport(id)) {
             *status = TestStatus::Unverified(error.map_or_else(
-                || "SSH connection closed.".into(),
+                || tr("SSH connection closed.").into(),
                 |error| error.message.clone(),
             ));
         }
@@ -390,7 +404,7 @@ impl Manager {
                 }
                 let reason = error
                     .map(|error| error.message.clone())
-                    .unwrap_or_else(|| "SSH connection closed".into());
+                    .unwrap_or_else(|| tr("SSH connection closed").into());
                 // Only a previously established listener owns a retry loop.
                 // Initial connection and bind failures need an explicit start.
                 *state = if (*phase == Phase::Listening || *attempt > 0)
@@ -414,7 +428,7 @@ impl Manager {
                 && !state.handle().is_some_and(Handle::stopping)
             {
                 self.states
-                    .insert(rule.id, State::retry("Connection edited".into(), 1));
+                    .insert(rule.id, State::retry(tr("Connection edited").into(), 1));
             }
         }
     }
@@ -465,9 +479,9 @@ impl Workspace {
             let root = self
                 .store
                 .as_ref()
-                .ok_or("Configuration is unavailable")?
+                .ok_or(tr("Configuration is unavailable"))?
                 .root();
-            runtime(&mut self.ssh)?.start_tunnel(
+            runtime(&mut self.ssh, self.ssh_settings)?.start_tunnel(
                 endpoint,
                 root.to_owned(),
                 self.events.clone(),
@@ -504,10 +518,17 @@ impl Workspace {
                     && (other.kind == TunnelKind::Remote) == remote
                     && self.tunnels.active(other.id)
             }) {
-                let side = if remote { "SSH server" } else { "Local" };
-                return Err(format!(
+                let side = if remote {
+                    tr("SSH server")
+                } else {
+                    tr("Local")
+                };
+                return Err(tr_format!(
                     "{side} port {} is reserved by “{}” on “{}”. Stop that tunnel or choose another port.",
-                    rule.listen_port, owner.name, connection.name
+                    "{side}端口 {0} 已被连接“{2}”中的隧道“{1}”占用。请停止该隧道或选择其他端口。",
+                    rule.listen_port,
+                    owner.name,
+                    connection.name
                 ));
             }
         }
@@ -516,7 +537,7 @@ impl Workspace {
 
     pub fn tunnel_tick(&mut self) {
         if let Some(status) = self.tunnels.pending_test(Probe::expired) {
-            *status = TestStatus::Failed("Connection test timed out after 30 seconds.".into());
+            *status = TestStatus::Failed(tr("Connection test timed out after 30 seconds.").into());
             self.sync_tunnel_stats();
         }
         let now = Instant::now();
@@ -589,10 +610,17 @@ impl Workspace {
                 None
             } else {
                 let endpoint = self.profiles[dialog.profile].endpoint()?;
-                let store = self.store.as_ref().ok_or("Configuration is unavailable")?;
+                let store = self
+                    .store
+                    .as_ref()
+                    .ok_or(tr("Configuration is unavailable"))?;
                 Some((endpoint, store.root().to_owned()))
             };
-            runtime(&mut self.ssh)?.test_tunnel(via_ssh, target, self.events.clone())
+            runtime(&mut self.ssh, self.ssh_settings)?.test_tunnel(
+                via_ssh,
+                target,
+                self.events.clone(),
+            )
         };
         test.status = match start() {
             Ok(probe) => TestStatus::Running(probe),
@@ -607,7 +635,7 @@ impl Workspace {
         id: Uuid,
     ) -> Result<(), String> {
         if self.tunnels.active(id) {
-            return Err("Stop this tunnel before changing it.".into());
+            return Err(tr("Stop this tunnel before changing it.").into());
         }
         let mut connection = self.profiles[profile].connection.clone();
         let rules = &mut connection.tunnels;
@@ -617,7 +645,7 @@ impl Workspace {
             (Some(index), None) => {
                 rules.remove(index);
             }
-            (None, None) => return Err("This tunnel no longer exists.".into()),
+            (None, None) => return Err(tr("This tunnel no longer exists.").into()),
         }
         self.persist(Some((Some(profile), &connection)))?;
         self.profiles[profile].connection = connection;

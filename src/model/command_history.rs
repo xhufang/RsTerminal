@@ -1,17 +1,17 @@
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 #[cfg(windows)]
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use alacritty_terminal::grid::Scroll;
 use iced::widget::operation;
-use iced::{Rectangle, Task, clipboard};
+use iced::{Task, clipboard};
+use uuid::Uuid;
 
-use super::{Session, SessionTarget, Workspace};
-use crate::storage::HistoryOrder;
-use crate::terminal::{CommandHistoryStore, HistorySource, Input, SavedCommand};
+use super::{Profile, SessionTarget, Workspace, settings::Page};
 #[cfg(windows)]
-use crate::terminal::{HistoryRelocationProgress, HistoryRelocationUpdate};
+use crate::i18n::tr_format;
+use crate::storage::HistoryOrder;
+use crate::terminal::{CommandHistoryStore, HistorySource, SavedCommands};
 use crate::{
     COMMAND_HISTORY_CONNECTION_SEARCH, COMMAND_HISTORY_CONNECTION_TREE, COMMAND_HISTORY_LIST,
     COMMAND_HISTORY_SEARCH, Message,
@@ -19,8 +19,8 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub(crate) enum CommandHistoryAction {
-    Open,
-    Resize(Rectangle),
+    Browse(bool),
+    Connections,
     Select(HistorySource),
     ToggleGroup(usize),
     #[cfg(windows)]
@@ -28,94 +28,109 @@ pub(crate) enum CommandHistoryAction {
     SearchConnections(String),
     Search(String),
     Sort(HistoryOrder),
-    Copy(String),
-    Insert(String),
-    Toggle {
-        source: HistorySource,
-        key: String,
+    #[cfg(windows)]
+    LocationLoaded(Uuid, CommandHistoryLocation),
+    Loaded {
+        request: Uuid,
+        result: Result<Arc<SavedCommands>, String>,
     },
-    #[cfg(windows)]
-    ChooseLocation,
-    #[cfg(windows)]
-    LocationChosen(Result<Option<PathBuf>, String>),
-    #[cfg(windows)]
-    LocationUpdated(HistoryRelocationUpdate),
-    Confirm,
-    Cancel,
-}
-
-struct HistoryConnection {
-    source: HistorySource,
-    label: String,
-    endpoint: String,
-}
-
-#[cfg(windows)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LocationWork {
-    Choosing,
-    Syncing(HistoryRelocationProgress),
+    Viewport {
+        list: Uuid,
+        first_row: Option<usize>,
+        height: f32,
+    },
+    Copy {
+        list: Uuid,
+        index: usize,
+    },
+    Toggle {
+        list: Uuid,
+        index: usize,
+    },
+    UndoAll,
 }
 
 #[cfg(windows)]
+#[derive(Clone, Debug)]
 pub(crate) struct CommandHistoryLocation {
     pub directory: Option<PathBuf>,
     pub error: Option<String>,
     pub synced: bool,
-    work: Option<LocationWork>,
 }
 
 #[cfg(windows)]
 impl CommandHistoryLocation {
-    fn load(history: &CommandHistoryStore) -> Self {
-        let (directory, error) = match history.location() {
+    pub(super) fn load(config_dir: &std::path::Path) -> Self {
+        let (directory, error) = match CommandHistoryStore::location(config_dir) {
             Ok(directory) => (Some(directory), None),
             Err(error) => (
                 None,
-                Some(format!("Could not read the current location. {error}")),
+                Some(tr_format!(
+                    "Could not read the current location. {error}",
+                    "无法读取当前位置。{error}"
+                )),
             ),
         };
         Self {
             directory,
             error,
             synced: false,
-            work: None,
-        }
-    }
-
-    pub fn busy(&self) -> bool {
-        self.work.is_some()
-    }
-
-    pub fn progress(&self) -> Option<HistoryRelocationProgress> {
-        match self.work {
-            Some(LocationWork::Syncing(progress)) => Some(progress),
-            _ => None,
         }
     }
 }
 
-pub(crate) struct CommandHistoryDialog {
-    connections: Vec<HistoryConnection>,
-    pub bounds: Option<Rectangle>,
+#[derive(Default)]
+pub(crate) struct HistoryBrowser {
+    pub visible: bool,
     pub expanded_groups: HashSet<usize>,
     #[cfg(windows)]
     pub local_group_expanded: bool,
     pub connection_query: String,
-    pub entries: Vec<SavedCommand>,
-    pub order: HistoryOrder,
+    pub commands: Arc<SavedCommands>,
+    pub matches: Vec<usize>,
+    pub list_id: Uuid,
+    pub first_row: usize,
+    pub height: f32,
+    loading: Option<(Uuid, iced::task::Handle)>,
     pub search: String,
+    query: String,
     pub error: Option<String>,
     pub selected: Option<HistorySource>,
-    #[cfg(windows)]
-    pub location: CommandHistoryLocation,
-    marked: HashMap<HistorySource, HashSet<String>>,
+    marked: HashMap<HistorySource, Arc<HashSet<String>>>,
+    marked_count: usize,
 }
 
-impl CommandHistoryDialog {
-    #[cfg(windows)]
-    pub fn location_busy(&self) -> bool {
-        self.location.busy()
+impl HistoryBrowser {
+    pub(super) fn new(state: &Workspace) -> Self {
+        let selected = state.active.and_then(|id| state.command_history_source(id));
+        let mut expanded_groups: HashSet<_> = state
+            .groups
+            .iter()
+            .enumerate()
+            .filter_map(|(id, group)| group.expanded.then_some(id))
+            .collect();
+        let mut parent = state
+            .active_profile()
+            .and_then(|id| state.profiles[id].group);
+        #[cfg(windows)]
+        let local_group_expanded = state.local_group_expanded
+            || state.profiles.is_empty()
+            || matches!(selected, Some(HistorySource::Local(_)));
+        #[cfg(windows)]
+        if local_group_expanded && let Some(local) = super::Group::local_index(&state.groups) {
+            expanded_groups.insert(local);
+        }
+        while let Some(id) = parent {
+            expanded_groups.insert(id);
+            parent = state.groups[id].parent;
+        }
+        Self {
+            selected,
+            expanded_groups,
+            #[cfg(windows)]
+            local_group_expanded,
+            ..Self::default()
+        }
     }
 
     pub fn is_marked(&self, key: &str) -> bool {
@@ -125,59 +140,107 @@ impl CommandHistoryDialog {
     }
 
     pub fn marked_count(&self) -> usize {
-        self.marked.values().map(HashSet::len).sum()
+        self.marked_count
     }
 
-    fn sort(&mut self) {
-        self.entries.sort_by_key(|entry| {
-            let count = match self.order {
-                HistoryOrder::Frequent => entry.use_count,
-                HistoryOrder::Recent => 0,
-            };
-            Reverse((count, entry.recorded_at))
-        });
+    pub fn loading(&self) -> bool {
+        self.loading.is_some()
     }
 
-    fn select(&mut self, source: HistorySource, history: &CommandHistoryStore) {
-        let Some(connection) = self
-            .connections
+    fn filter(&mut self, order: HistoryOrder) {
+        self.matches.clear();
+        let commands = &self.commands;
+        let query = self.query.as_str();
+        let include = |&index: &usize| query.is_empty() || commands.entries[index].matches(query);
+        match order {
+            HistoryOrder::Frequent => self
+                .matches
+                .extend((0..commands.entries.len()).filter(include)),
+            HistoryOrder::Recent => self
+                .matches
+                .extend(commands.recent.iter().copied().filter(include)),
+        }
+        // Reset the scrollable and reject delayed row events from the old ordering.
+        self.list_id = Uuid::new_v4();
+        self.first_row = 0;
+    }
+
+    fn reset_results(&mut self) {
+        self.loading = None;
+        self.commands = Arc::default();
+        self.matches.clear();
+        self.first_row = 0;
+        self.list_id = Uuid::new_v4();
+        self.error = None;
+    }
+
+    pub(super) fn reload(
+        &mut self,
+        profiles: &[Profile],
+        history: &CommandHistoryStore,
+    ) -> Task<Message> {
+        self.reset_results();
+        let Some(source) = self.selected else {
+            return Task::none();
+        };
+        let endpoint = match source {
+            HistorySource::Ssh(id) => {
+                let Some(profile) = profiles.iter().find(|p| p.connection.id == id) else {
+                    self.selected = None;
+                    return Task::none();
+                };
+                profile.connection.address()
+            }
+            #[cfg(windows)]
+            HistorySource::Local(shell) => shell.name().to_owned(),
+        };
+        let request = Uuid::new_v4();
+        let (task, handle) =
+            Task::perform(history.saved_commands(source, endpoint), move |result| {
+                Message::CommandHistory(CommandHistoryAction::Loaded { request, result })
+            })
+            .abortable();
+        self.loading = Some((request, handle.abort_on_drop()));
+        task
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.undo_all();
+        self.reset_results();
+    }
+
+    fn undo_all(&mut self) {
+        self.marked.clear();
+        self.marked_count = 0;
+    }
+
+    pub(super) fn next_deletion(&self) -> Option<(HistorySource, Arc<HashSet<String>>)> {
+        self.marked
             .iter()
-            .find(|connection| connection.source == source)
-        else {
+            .next()
+            .map(|(&source, keys)| (source, keys.clone()))
+    }
+
+    pub(super) fn deleted(&mut self, source: HistorySource) {
+        if let Some(keys) = self.marked.remove(&source) {
+            self.marked_count -= keys.len();
+        }
+    }
+
+    fn toggle(&mut self, index: usize) {
+        let (Some(source), Some(entry)) = (self.selected, self.commands.entries.get(index)) else {
             return;
         };
-        self.selected = Some(source);
-        self.error = None;
-        self.entries = history
-            .flush_profile(source)
-            .map_err(|error| format!("Could not save pending command history. {error}"))
-            .and_then(|()| {
-                history
-                    .saved_commands(source, &connection.endpoint)
-                    .map_err(|error| format!("Could not read command history. {error}"))
-            })
-            .unwrap_or_else(|error| {
-                self.error = Some(error);
-                Vec::new()
-            });
-        if self.order == HistoryOrder::Recent {
-            self.sort();
+        let keys = Arc::make_mut(self.marked.entry(source).or_default());
+        if keys.remove(&entry.key) {
+            self.marked_count -= 1;
+        } else {
+            keys.insert(entry.key.clone());
+            self.marked_count += 1;
         }
-    }
-
-    fn toggle(&mut self, source: HistorySource, key: String) {
-        if self.selected == Some(source) && self.entries.iter().any(|entry| entry.key == key) {
-            let marked = self.marked.entry(source).or_default();
-            if !marked.remove(&key) {
-                marked.insert(key);
-            }
+        if keys.is_empty() {
+            self.marked.remove(&source);
         }
-    }
-}
-
-impl Session {
-    pub fn can_insert_history(&self) -> bool {
-        self.is_connected() && self.continuation.is_none() && self.remaining_paste_lines() == 0
     }
 }
 
@@ -192,252 +255,133 @@ impl Workspace {
         }
     }
 
-    pub fn can_manage_command_history(&self) -> bool {
-        #[cfg(windows)]
-        if self.update_dialog.is_some() {
-            return false;
-        }
-        (cfg!(windows) || !self.profiles.is_empty())
-            && self.can_manage_tree()
-            && self.tree_menu.is_none()
-            && self.terminal_menu.is_none()
-            && self.terminal_send_dialog.is_none()
-    }
-
     pub fn manage_command_history(&mut self, action: CommandHistoryAction) -> Task<Message> {
-        if matches!(action, CommandHistoryAction::Open) {
-            return self.open_command_history();
+        let blocked = self.close_prompt.is_some()
+            || !self.trust.is_empty()
+            || self
+                .settings_dialog
+                .as_ref()
+                .is_none_or(|dialog| dialog.settings_task.is_some());
+        if !blocked && matches!(action, CommandHistoryAction::Browse(true)) {
+            let _ = self.command_history_store();
         }
-        let (Some(dialog), Some(history)) =
-            (&mut self.command_history_dialog, &self.command_history)
-        else {
+        let Some(dialog) = &mut self.settings_dialog else {
             return Task::none();
         };
-        #[cfg(windows)]
-        if dialog.location_busy()
-            && !matches!(
-                &action,
-                CommandHistoryAction::Resize(_)
-                    | CommandHistoryAction::LocationChosen(_)
-                    | CommandHistoryAction::LocationUpdated(_)
-            )
-        {
-            return Task::none();
-        }
+        let browser = &mut dialog.history;
         match action {
-            CommandHistoryAction::Open => unreachable!(),
-            CommandHistoryAction::Resize(bounds) => dialog.bounds = Some(bounds),
+            // Completion and layout events can arrive behind a modal prompt.
+            #[cfg(windows)]
+            CommandHistoryAction::LocationLoaded(request, location) => {
+                if dialog.location_request == Some(request) {
+                    dialog.location_request = None;
+                    dialog.location = Some(location);
+                }
+            }
+            CommandHistoryAction::Loaded { request, result } => {
+                if browser
+                    .loading
+                    .as_ref()
+                    .is_none_or(|(id, _)| *id != request)
+                {
+                    return Task::none();
+                }
+                browser.loading = None;
+                match result {
+                    Ok(commands) => {
+                        browser.commands = commands;
+                        browser.filter(dialog.draft.commands.order);
+                        return scroll_to_start(COMMAND_HISTORY_LIST);
+                    }
+                    Err(error) => browser.error = Some(error),
+                }
+            }
+            CommandHistoryAction::Viewport {
+                list,
+                first_row,
+                height,
+            } => {
+                if browser.list_id == list {
+                    browser.height = height;
+                    if let Some(row) = first_row {
+                        browser.first_row = row;
+                    }
+                }
+            }
+            _ if blocked => return Task::none(),
+            CommandHistoryAction::Browse(visible) => {
+                dialog.page = Page::CommandHistory;
+                browser.visible = visible;
+                if visible && let Some(history) = &self.command_history {
+                    let load = browser.reload(&self.profiles, history);
+                    let focus = operation::focus(if browser.selected.is_some() {
+                        COMMAND_HISTORY_SEARCH
+                    } else {
+                        COMMAND_HISTORY_CONNECTION_SEARCH
+                    });
+                    return Task::batch([load, focus]);
+                } else if !visible {
+                    browser.reset_results();
+                }
+            }
+            CommandHistoryAction::UndoAll => browser.undo_all(),
+            _ if !browser.visible || dialog.page != Page::CommandHistory => return Task::none(),
+            CommandHistoryAction::Connections => {
+                browser.selected = None;
+                browser.reset_results();
+                return operation::focus(COMMAND_HISTORY_CONNECTION_SEARCH);
+            }
             CommandHistoryAction::Select(source) => {
-                dialog.select(source, history);
+                let Some(history) = &self.command_history else {
+                    return Task::none();
+                };
+                browser.selected = Some(source);
                 return Task::batch([
-                    scroll_to_start(COMMAND_HISTORY_LIST),
+                    browser.reload(&self.profiles, history),
                     operation::focus(COMMAND_HISTORY_SEARCH),
                 ]);
             }
             CommandHistoryAction::ToggleGroup(id) => {
-                if !dialog.expanded_groups.remove(&id) {
-                    dialog.expanded_groups.insert(id);
+                if !browser.expanded_groups.remove(&id) {
+                    browser.expanded_groups.insert(id);
                 }
             }
             #[cfg(windows)]
             CommandHistoryAction::ToggleLocalGroup => {
-                dialog.local_group_expanded = !dialog.local_group_expanded;
+                browser.local_group_expanded = !browser.local_group_expanded;
             }
             CommandHistoryAction::SearchConnections(query) => {
-                dialog.connection_query = query;
+                browser.connection_query = query;
                 return scroll_to_start(COMMAND_HISTORY_CONNECTION_TREE);
             }
             CommandHistoryAction::Search(search) => {
-                dialog.search = search;
-                return scroll_to_start(COMMAND_HISTORY_LIST);
+                let query = search.trim().to_lowercase();
+                browser.search = search;
+                if query != browser.query {
+                    browser.query = query;
+                    browser.filter(dialog.draft.commands.order);
+                    return scroll_to_start(COMMAND_HISTORY_LIST);
+                }
             }
             CommandHistoryAction::Sort(order) => {
-                dialog.order = order;
-                dialog.sort();
-                if let Err(error) = order.save() {
-                    dialog.error = Some(error);
-                }
+                dialog.draft.commands.order = order;
+                browser.filter(order);
                 return scroll_to_start(COMMAND_HISTORY_LIST);
             }
-            CommandHistoryAction::Copy(key) => {
-                if let Some(entry) = dialog.entries.iter().find(|entry| entry.key == key) {
+            CommandHistoryAction::Copy { list, index } => {
+                if browser.list_id == list
+                    && let Some(entry) = browser.commands.entries.get(index)
+                {
                     return clipboard::write(entry.command.to_string());
                 }
             }
-            CommandHistoryAction::Insert(key) => {
-                if dialog.marked_count() != 0 || !self.trust.is_empty() {
-                    return Task::none();
+            CommandHistoryAction::Toggle { list, index } => {
+                if browser.list_id == list {
+                    browser.toggle(index);
                 }
-                let Some(entry) = dialog.entries.iter().find(|entry| entry.key == key) else {
-                    return Task::none();
-                };
-                let Some(session) = self
-                    .active
-                    .and_then(|id| self.sessions.get_mut(&id))
-                    .filter(|session| session.can_insert_history())
-                else {
-                    dialog.error = Some("No active terminal is ready for input.".into());
-                    return Task::none();
-                };
-                match session.send_terminal(Input::InsertHistory(&entry.command)) {
-                    Ok(true) => {
-                        session.input_error = None;
-                        session.search = None;
-                        if let Some(screen) = &session.screen {
-                            screen.scroll(Scroll::Bottom);
-                        }
-                        self.command_history_dialog = None;
-                        return self.focus_terminal();
-                    }
-                    Ok(false) => dialog.error = Some("The terminal is not ready.".into()),
-                    Err(error) => dialog.error = Some(error.into()),
-                }
-            }
-            CommandHistoryAction::Toggle { source, key } => dialog.toggle(source, key),
-            #[cfg(windows)]
-            CommandHistoryAction::ChooseLocation => {
-                let location = &mut dialog.location;
-                if !location.busy() {
-                    location.error = None;
-                    location.synced = false;
-                    location.work = Some(LocationWork::Choosing);
-                    return crate::file_dialog::pick_history_folder();
-                }
-            }
-            #[cfg(windows)]
-            CommandHistoryAction::LocationChosen(result) => {
-                let location = &mut dialog.location;
-                if location.work == Some(LocationWork::Choosing) {
-                    location.work = None;
-                    match result {
-                        Ok(Some(directory)) => {
-                            location.work = Some(LocationWork::Syncing(
-                                HistoryRelocationProgress::CheckingDirectory,
-                            ));
-                            return Task::run(history.relocate(directory), |update| {
-                                Message::CommandHistory(CommandHistoryAction::LocationUpdated(
-                                    update,
-                                ))
-                            });
-                        }
-                        Ok(None) => {}
-                        Err(error) => location.error = Some(error),
-                    }
-                }
-            }
-            #[cfg(windows)]
-            CommandHistoryAction::LocationUpdated(update) => {
-                let location = &mut dialog.location;
-                if location.progress().is_none() {
-                    return Task::none();
-                }
-                match update {
-                    HistoryRelocationUpdate::Progress(progress) => {
-                        location.work = Some(LocationWork::Syncing(progress));
-                    }
-                    HistoryRelocationUpdate::Finished(result) => {
-                        location.work = None;
-                        match result {
-                            Ok(directory) => {
-                                location.synced = location.directory.as_ref() != Some(&directory);
-                                location.directory = Some(directory);
-                                if location.synced
-                                    && let Some(source) = dialog.selected
-                                {
-                                    dialog.select(source, history);
-                                }
-                            }
-                            Err(error) => location.error = Some(error),
-                        }
-                    }
-                }
-            }
-            CommandHistoryAction::Confirm => {
-                for connection in &dialog.connections {
-                    let Some(keys) = dialog
-                        .marked
-                        .get(&connection.source)
-                        .filter(|keys| !keys.is_empty())
-                    else {
-                        continue;
-                    };
-                    if let Err(error) = history.delete(connection.source, keys) {
-                        dialog.error = Some(format!(
-                            "Could not delete history for {}. {error}",
-                            connection.label
-                        ));
-                        return Task::none();
-                    }
-                    if dialog.selected == Some(connection.source) {
-                        dialog.entries.retain(|entry| !keys.contains(&entry.key));
-                    }
-                    dialog.marked.remove(&connection.source);
-                }
-                self.command_history_dialog = None;
-                return self.focus_terminal();
-            }
-            CommandHistoryAction::Cancel => {
-                self.command_history_dialog = None;
-                return self.focus_terminal();
             }
         }
         Task::none()
-    }
-
-    fn open_command_history(&mut self) -> Task<Message> {
-        if !self.can_manage_command_history() {
-            return Task::none();
-        }
-        let mut connections: Vec<_> = self
-            .profiles
-            .iter()
-            .map(|profile| {
-                let connection = &profile.connection;
-                let endpoint = connection.address();
-                HistoryConnection {
-                    source: HistorySource::Ssh(connection.id),
-                    label: format!("{} ({endpoint})", connection.name),
-                    endpoint,
-                }
-            })
-            .collect();
-        #[cfg(windows)]
-        connections.extend(crate::local::Shell::ALL.map(|shell| HistoryConnection {
-            source: HistorySource::Local(shell),
-            label: shell.name().into(),
-            endpoint: shell.name().into(),
-        }));
-        connections.sort_by(|left, right| left.label.cmp(&right.label));
-        let expanded_groups = self
-            .groups
-            .iter()
-            .enumerate()
-            .filter_map(|(id, group)| group.expanded.then_some(id))
-            .collect();
-        let Some(_history) = self.command_history_store() else {
-            return Task::none();
-        };
-        #[cfg(windows)]
-        let location = CommandHistoryLocation::load(_history);
-        self.terminal_focused = false;
-        self.terminal_completion = None;
-        self.command_history_dialog = Some(CommandHistoryDialog {
-            connections,
-            bounds: None,
-            expanded_groups,
-            #[cfg(windows)]
-            local_group_expanded: self.local_group_expanded || self.profiles.is_empty(),
-            connection_query: String::new(),
-            entries: Vec::new(),
-            order: HistoryOrder::load(),
-            search: String::new(),
-            error: None,
-            selected: None,
-            #[cfg(windows)]
-            location,
-            marked: HashMap::new(),
-        });
-        operation::focus(COMMAND_HISTORY_CONNECTION_SEARCH)
     }
 }
 

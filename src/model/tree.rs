@@ -4,6 +4,7 @@ use iced::Point;
 use uuid::Uuid;
 
 use super::{Group, GroupChoice, GroupPicker, Workspace};
+use crate::i18n::{tr, tr_format};
 use crate::storage::credentials;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,9 +104,12 @@ impl Workspace {
     }
 
     pub fn can_manage_tree(&self) -> bool {
-        self.store.is_some()
+        self.store.is_some() && self.workspace_available()
+    }
+
+    fn workspace_available(&self) -> bool {
+        self.settings_dialog.is_none()
             && self.tunnels.dialog.is_none()
-            && self.command_history_dialog.is_none()
             && self.editor.is_none()
             && self.group_draft.is_none()
             && self.directory_draft.is_none()
@@ -118,6 +122,17 @@ impl Workspace {
             && self.remote_editor.is_none()
             && self.management.is_none()
             && self.trust.is_empty()
+    }
+
+    pub(crate) fn can_open_dialog(&self) -> bool {
+        #[cfg(windows)]
+        if self.update_dialog.is_some() {
+            return false;
+        }
+        self.workspace_available()
+            && self.tree_menu.is_none()
+            && self.terminal_menu.is_none()
+            && self.terminal_send_dialog.is_none()
     }
 
     pub fn tree_index(&self, target: TreeTarget) -> Option<TreeIndex> {
@@ -205,10 +220,11 @@ impl Workspace {
             })
             .sum();
         if tunnels == 1 {
-            warnings.push("This also stops and deletes the saved SSH tunnel.".into());
+            warnings.push(tr("This also stops and deletes the saved SSH tunnel.").into());
         } else if tunnels > 1 {
-            warnings.push(format!(
-                "This also stops and deletes {tunnels} SSH tunnels."
+            warnings.push(tr_format!(
+                "This also stops and deletes {tunnels} SSH tunnels.",
+                "同时会停止并删除 {tunnels} 个 SSH 隧道。"
             ));
         }
         self.management = Some(Management::Delete(DeleteDraft {
@@ -278,7 +294,7 @@ impl Workspace {
     fn move_entry(&mut self, target: TreeTarget, destination: Option<usize>) -> Result<(), String> {
         let index = self
             .tree_index(target)
-            .ok_or("The selected item no longer exists")?;
+            .ok_or(tr("The selected item no longer exists"))?;
         let current = match index {
             TreeIndex::Group(group) => self.groups[group].parent,
             TreeIndex::Connection(connection) => self.profiles[connection].group,
@@ -291,7 +307,7 @@ impl Workspace {
                 self.groups
                     .get(group)
                     .map(|group| group.id)
-                    .ok_or("The destination no longer exists")
+                    .ok_or(tr("The destination no longer exists"))
             })
             .transpose()?;
         let mut config = self.profile_config();
@@ -300,14 +316,17 @@ impl Workspace {
                 let mut ancestor = destination;
                 while let Some(parent) = ancestor {
                     if group == parent {
-                        return Err(
-                            "A group cannot be moved into itself or one of its subgroups".into(),
-                        );
+                        return Err(tr(
+                            "A group cannot be moved into itself or one of its subgroups",
+                        )
+                        .into());
                     }
                     ancestor = self.groups[parent].parent;
                 }
                 if !self.group_name_available(&self.groups[group].name, destination, Some(group)) {
-                    return Err("A group with this name already exists at the destination".into());
+                    return Err(
+                        tr("A group with this name already exists at the destination").into(),
+                    );
                 }
                 config.groups[group].parent_id = destination_id;
                 self.write_config(config)?;
@@ -363,7 +382,7 @@ impl Workspace {
     fn delete_entry(&mut self, target: TreeTarget) -> Result<(), String> {
         let index = self
             .tree_index(target)
-            .ok_or("The selected item no longer exists")?;
+            .ok_or(tr("The selected item no longer exists"))?;
         let removal = self.removal(index);
         let group_indices = remaining_indices(&removal.groups);
         let profile_indices = remaining_indices(&removal.profiles);
@@ -421,7 +440,7 @@ impl Workspace {
             }
         }
         for id in obsolete_credentials {
-            credentials::delete(id);
+            let _ = credentials::delete(id);
         }
         if !removed_profiles.is_empty()
             && let Some(history) = self.command_history_store()
@@ -430,7 +449,10 @@ impl Workspace {
                 .remove_profiles(removed_profiles)
                 .err()
                 .map(|error| {
-                    format!("Could not remove command history for deleted connections. {error}")
+                    tr_format!(
+                        "Could not remove command history for deleted connections. {error}",
+                        "无法清除已删除连接的命令历史。{error}"
+                    )
                 });
         }
         Ok(())

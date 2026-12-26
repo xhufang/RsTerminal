@@ -5,7 +5,8 @@ use iced::advanced::{
     widget::{Operation, Tree, tree},
 };
 use iced::widget::{
-    button, column, container, keyed_column, mouse_area, opaque, pin, responsive, stack, tooltip,
+    button, column, container, keyed_column, mouse_area, opaque, pin, responsive, space, stack,
+    tooltip,
 };
 use iced::{
     Color, Element, Event, Length, Rectangle, Renderer, Shadow, Size, Theme, Vector, border, mouse,
@@ -15,12 +16,15 @@ use uuid::Uuid;
 
 use super::{
     ConnectionItem, ConnectionTree, SIDEBAR_RAIL_WIDTH, TREE_ICON_SIZE, clipped_text,
-    connection_row, pane_scroll,
+    connection_row, control, horizontal_rule, pane_scroll,
 };
 use crate::Message;
+use crate::i18n::tr;
 use crate::icons::Icon;
-use crate::model::{SessionTarget, SidebarGroup, SidebarGroupHover, TreeTarget, Workspace};
-use crate::style::{interface_text, quiet, selected, surface};
+use crate::model::{
+    FileAction, SessionTarget, SidebarGroup, SidebarGroupHover, TreeTarget, Workspace,
+};
+use crate::style::{interface_text, panel_closed, panel_open, quiet, selected, surface};
 
 const ICON_BUTTON_WIDTH: u32 = 30;
 const ICON_BUTTON_HEIGHT: u32 = 28;
@@ -70,7 +74,7 @@ impl<'a> RailConnection<'a> {
             #[cfg(windows)]
             Self::Local(shell, connected) => (
                 Icon::Terminal,
-                shell.name(),
+                shell.label(),
                 "Windows",
                 SessionTarget::Local(shell),
                 connected,
@@ -128,10 +132,65 @@ impl<'a> RailConnection<'a> {
     }
 }
 
-pub(super) fn tree<'a>(
+pub(super) fn rail<'a>(
     state: &'a Workspace,
     connections: &ConnectionTree<'a>,
+    files_available: bool,
 ) -> Element<'a, Message> {
+    let colors = state.appearance.colors();
+    let toggle = |icon, expanded, action: Message, title: &'static str| {
+        let button = control(
+            icon,
+            if expanded { colors.ink } else { colors.tool },
+            32,
+            32,
+            action,
+            title,
+            if expanded { panel_open } else { panel_closed },
+        );
+        container(button).center_x(Length::Fill).padding([7, 0])
+    };
+    let sidebar = toggle(
+        Icon::Network,
+        state.sidebar_expanded,
+        Message::ToggleSidebar,
+        if state.sidebar_expanded {
+            tr("Collapse connections")
+        } else {
+            tr("Expand connections")
+        },
+    );
+    let mut rail = column![sidebar]
+        .width(SIDEBAR_RAIL_WIDTH)
+        .height(Length::Fill);
+    if state.sidebar_expanded {
+        rail = rail.push(space().height(Length::Fill));
+    } else {
+        let separator = || container(horizontal_rule(colors.rule)).padding([0, 8]);
+        rail = rail
+            .push(separator())
+            .push(space().height(6))
+            .push(tree(state, connections));
+        if files_available {
+            rail = rail.push(space().height(6)).push(separator());
+        }
+    }
+    if files_available {
+        rail = rail.push(toggle(
+            Icon::FolderOpen,
+            state.files_expanded,
+            Message::Files(FileAction::TogglePanel),
+            if state.files_expanded {
+                tr("Collapse files")
+            } else {
+                tr("Expand files")
+            },
+        ));
+    }
+    rail.into()
+}
+
+fn tree<'a>(state: &'a Workspace, connections: &ConnectionTree<'a>) -> Element<'a, Message> {
     let mut rows = keyed_column![].spacing(2).width(Length::Fill);
     #[cfg(windows)]
     if connections.has_standalone_local_group() {
@@ -282,7 +341,7 @@ pub(super) fn popup<'a>(
                     .iter()
                     .map(|&(shell, connected)| RailConnection::Local(shell, connected)),
             );
-            "local"
+            tr("local")
         }
     };
 
@@ -293,7 +352,7 @@ pub(super) fn popup<'a>(
                 + items.len().max(1) as f32 * CONNECTION_ROW_HEIGHT)
                 .min(POPUP_MAX_HEIGHT)
                 .min(size.height);
-            let x = SIDEBAR_RAIL_WIDTH + 1.0;
+            let x = SIDEBAR_RAIL_WIDTH;
             let y = hover.anchor.y.clamp(0.0, (size.height - height).max(0.0));
             let width = POPUP_WIDTH.min((size.width - x).max(0.0));
             let bounds = Rectangle {
@@ -310,7 +369,7 @@ pub(super) fn popup<'a>(
                 rows = rows.push(item.key(), item.row(state));
             }
             let content: Element<'_, Message> = if items.is_empty() {
-                container(interface_text("No connections").color(colors.secondary))
+                container(interface_text(tr("No connections")).color(colors.secondary))
                     .padding([0, 8])
                     .center_y(CONNECTION_ROW_HEIGHT)
                     .into()
@@ -534,7 +593,7 @@ impl Widget<Message, Theme, Renderer> for HoverArea {
             }
             Self::Popup { hover, bounds } => {
                 let mut anchor = hover.anchor;
-                // Keep the popup open across the divider when moving from the trigger to the list.
+                // Keep the popup open across the gap from the trigger to the list.
                 anchor.width = (bounds.x - anchor.x).max(anchor.width);
                 let dismiss = match event {
                     Event::Mouse(mouse::Event::CursorMoved { position }) => {

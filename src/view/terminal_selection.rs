@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::Message;
 use crate::style::TERMINAL_FONT;
+use crate::terminal::caret::{Blink, Caret};
 use crate::terminal::{
     MouseSelection, ScreenContent, ScreenRow, SelectionPoint, Terminal, TerminalLink,
     TerminalMetrics,
@@ -40,7 +41,7 @@ pub(super) struct TerminalSurface {
     pub terminal: Option<Arc<Terminal>>,
     pub content: ScreenContent,
     pub foreground: Color,
-    pub cursor: Option<(usize, usize, Color)>,
+    pub cursor: Option<(usize, usize, Caret)>,
 }
 
 struct Pointer {
@@ -52,6 +53,8 @@ struct Pointer {
     content: Option<ScreenContent>,
     paragraph: Paragraph,
     pending_caret: Option<PendingCaret>,
+    blink: Blink,
+    last_cursor: Option<(usize, Option<Uuid>, usize, usize)>,
 }
 
 struct Hover {
@@ -292,11 +295,21 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
             content: None,
             paragraph: Paragraph::default(),
             pending_caret: None,
+            blink: Blink::default(),
+            last_cursor: None,
         })
     }
 
     fn diff(&self, tree: &mut Tree) {
-        tree.state.downcast_mut::<Pointer>().modifiers = self.modifiers;
+        let pointer = tree.state.downcast_mut::<Pointer>();
+        pointer.modifiers = self.modifiers;
+        let cursor = self
+            .cursor
+            .map(|(line, col, _)| (self.session, self.tab, line, col));
+        if cursor != pointer.last_cursor {
+            pointer.blink.reset();
+            pointer.last_cursor = cursor;
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -369,6 +382,10 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
         let owner = (self.session, self.tab, self.revision);
         let pointer = tree.state.downcast_mut::<Pointer>();
         let bounds = layout.bounds();
+        let blink = self.cursor.is_some_and(|(_, _, caret)| caret.blink)
+            && pointer.drag.is_none()
+            && bounds.intersects(viewport);
+        pointer.blink.update(event, blink, shell);
         if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
             pointer.modifiers = *modifiers;
         }
@@ -736,7 +753,9 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                     }
                 }
             }
-            if let Some((row, column, color)) = self.cursor {
+            if let Some((row, column, caret)) = self.cursor
+                && (pointer.blink.visible() || pointer.pending_caret.is_some())
+            {
                 let owner = (self.session, self.tab, self.revision);
                 let preview = pointer
                     .drag
@@ -760,20 +779,14 @@ impl Widget<Message, Theme, Renderer> for TerminalSurface {
                             .map(|row| (row, point.column))
                     })
                     .unwrap_or((row, column));
-                let height = self.metrics.scaled(16.0);
                 let x = bounds.x + self.cursor_x(paragraph, row, column);
-                let y = bounds.y + row as f32 * cell_height + (cell_height - height) / 2.0;
-                let cursor = Rectangle::new(
-                    Point::new(x, y),
-                    Size::new(self.metrics.scaled(2.0), height),
-                );
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: cursor,
-                        ..Default::default()
-                    },
-                    color,
-                );
+                let y = bounds.y + row as f32 * cell_height;
+                let span = self
+                    .rows
+                    .get(row)
+                    .map_or(1, |row| row.text_columns.cell_span(column));
+                let width = self.metrics.cell_width * span as f32;
+                caret.draw(renderer, Point::new(x, y), self.metrics, width);
             }
         });
     }

@@ -13,11 +13,13 @@ use crate::style::{Colors, TERMINAL_FONT, quiet, scroll_thumb, selected, surface
 use crate::terminal::TerminalMetrics;
 
 const ROW_HEIGHT: f32 = 24.0;
+const INSET: f32 = 3.0;
 
 pub(super) fn anchor<'a>(
     completion: &'a TerminalCompletion,
     (row, column): (usize, usize),
     metrics: TerminalMetrics,
+    row_limit: usize,
     ctrl_held: bool,
     colors: &'static Colors,
 ) -> Element<'a, Message> {
@@ -27,11 +29,15 @@ pub(super) fn anchor<'a>(
         .map(|suggestion| suggestion.command().width())
         .max()
         .unwrap_or_default();
-    let content = responsive(move |space| panel(completion, colors, metrics, widest, space))
-        .width(Length::Shrink)
-        .height(Length::Shrink);
+    let visible_rows = completion.suggestions.len().min(row_limit);
+    let content =
+        responsive(move |space| panel(completion, colors, metrics, widest, visible_rows, space))
+            .width(Length::Shrink)
+            .height(Length::Shrink);
     Element::new(Anchor {
         zoom_session: ctrl_held.then_some(completion.session),
+        cell_height: metrics.cell_height,
+        menu_height: metrics.scaled(ROW_HEIGHT) * visible_rows as f32 + 2.0 * INSET,
         offset: Vector::new(
             column as f32 * metrics.cell_width,
             (row + 1) as f32 * metrics.cell_height,
@@ -42,6 +48,8 @@ pub(super) fn anchor<'a>(
 
 struct Anchor<'a> {
     zoom_session: Option<usize>,
+    cell_height: f32,
+    menu_height: f32,
     offset: Vector,
     content: Element<'a, Message>,
 }
@@ -95,6 +103,8 @@ impl Widget<Message, Theme, Renderer> for Anchor<'_> {
         );
         Some(overlay::Element::new(Box::new(Popup {
             zoom_session: self.zoom_session,
+            cell_height: self.cell_height,
+            menu_height: self.menu_height,
             anchor: layout.position() + translation + offset,
             grid_width: bounds.width,
             content: self.content.as_widget_mut(),
@@ -105,6 +115,8 @@ impl Widget<Message, Theme, Renderer> for Anchor<'_> {
 
 struct Popup<'a> {
     zoom_session: Option<usize>,
+    cell_height: f32,
+    menu_height: f32,
     anchor: Point,
     grid_width: f32,
     content: &'a mut dyn Widget<Message, Theme, Renderer>,
@@ -113,8 +125,14 @@ struct Popup<'a> {
 
 impl overlay::Overlay<Message, Theme, Renderer> for Popup<'_> {
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
-        let top = self.anchor.y.clamp(0.0, bounds.height);
-        let space = Size::new(self.grid_width.min(bounds.width), bounds.height - top);
+        let below = self.anchor.y.clamp(0.0, bounds.height);
+        let above = (below - self.cell_height).max(0.0);
+        let room_below = bounds.height - below;
+        let open_above = room_below < self.menu_height && above > room_below;
+        let space = Size::new(
+            self.grid_width.min(bounds.width),
+            if open_above { above } else { room_below },
+        );
         let node =
             self.content
                 .layout(self.tree, renderer, &layout::Limits::new(Size::ZERO, space));
@@ -122,6 +140,11 @@ impl overlay::Overlay<Message, Theme, Renderer> for Popup<'_> {
             .anchor
             .x
             .clamp(0.0, (bounds.width - node.size().width).max(0.0));
+        let top = if open_above {
+            above - node.size().height
+        } else {
+            below
+        };
         node.move_to(Point::new(left, top))
     }
 
@@ -211,10 +234,9 @@ fn panel<'a>(
     colors: &'static Colors,
     metrics: TerminalMetrics,
     widest: usize,
+    visible_rows: usize,
     space: Size,
 ) -> Element<'a, Message> {
-    const VISIBLE_ROWS: usize = 6;
-    const INSET: f32 = 3.0;
     const ROW_PADDING: f32 = 7.0;
     const SCROLLBAR_WIDTH: f32 = 6.0;
     const SCROLLBAR_SPACING: f32 = 3.0;
@@ -222,7 +244,7 @@ fn panel<'a>(
     let total = completion.suggestions.len();
     let row_height = metrics.scaled(ROW_HEIGHT);
     let rows_that_fit = ((space.height - 2.0 * INSET) / row_height).floor().max(1.0) as usize;
-    let count = total.min(VISIBLE_ROWS).min(rows_that_fit);
+    let count = visible_rows.min(rows_that_fit);
     let height = (count as f32 * row_height + 2.0 * INSET).min(space.height);
     let scrolls = total as f32 * row_height + 2.0 * INSET > height;
     let mut text_margin = 2.0 * (INSET + ROW_PADDING + 1.0);

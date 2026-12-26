@@ -72,10 +72,12 @@ pub(crate) enum Icon {
     Moon,
     Sun,
     File,
+    Network,
+    FolderOpen,
     Link,
     Up,
     Refresh,
-    History,
+    Reset,
     Locate,
     Trash,
     Move,
@@ -95,14 +97,14 @@ pub(crate) enum Icon {
     Lock,
     Unlock,
     Crosshair,
-    CollapseSidebar,
-    ExpandSidebar,
     Pin,
     SplitRight,
     SplitDown,
     Detach,
+    Settings,
     #[cfg(windows)]
     Update,
+    Check,
 }
 
 // Each glyph keeps its native view box.
@@ -150,6 +152,24 @@ const GLYPHS: &[(u8, &str)] = &[
     ),
     (16, "<path d='M4 2h5l3 3v9H4Zm5 0v3h3'/>"),
     (
+        18,
+        concat!(
+            "<g transform='scale(.9)'>",
+            "<rect x='7.5' y='2' width='5' height='4.5' rx='1.1'/>",
+            "<rect x='2' y='13' width='5' height='4.5' rx='1.1'/>",
+            "<rect x='13' y='13' width='5' height='4.5' rx='1.1'/>",
+            "<path d='M10 6.5V10m-5.5 3v-3h11v3'/></g>",
+        ),
+    ),
+    (
+        18,
+        concat!(
+            "<g transform='scale(.9)'>",
+            "<path d='M2 15V5q0-1.5 1.5-1.5H8l2 2h5q1.5 0 1.5 1.5v2'/>",
+            "<path d='M2 15.5 4.3 9H18l-2.1 6.4q-.3 1-1.5 1H3.5q-1.2 0-1.5-.9Z'/></g>",
+        ),
+    ),
+    (
         16,
         "<path d='m7 5 2-2a3 3 0 0 1 4 4l-2 2M9 11l-2 2a3 3 0 0 1-4-4l2-2M6 10l4-4'/>",
     ),
@@ -158,10 +178,7 @@ const GLYPHS: &[(u8, &str)] = &[
         16,
         "<path d='M13.5 3v3.5H10m3.5 0a5.75 5.75 0 1 0 .25 3.5'/>",
     ),
-    (
-        16,
-        "<path d='M2 3v3.5h3.5M2 6.5a6.2 6.2 0 1 1 1 5.2M8 5v3l2.5 1.5'/>",
-    ),
+    (16, "<path d='M2 2.5v4h4M2 6.5a6 6 0 1 1 .5 4'/>"),
     (
         16,
         "<circle cx='8' cy='8' r='5'/><circle cx='8' cy='8' r='1'/><path d='M8 1v2m0 10v2M1 8h2m10 0h2'/>",
@@ -223,8 +240,6 @@ const GLYPHS: &[(u8, &str)] = &[
         16,
         "<circle cx='8' cy='8' r='5'/><path stroke-linecap='butt' d='M8 1v4m0 6v4M1 8h4m6 0h4'/>",
     ),
-    (16, "<path d='M3 2v12M11 4l-4 4 4 4'/>"),
-    (16, "<path d='M3 2v12M7 4l4 4-4 4'/>"),
     (
         16,
         "<path d='m9 1 6 6m-7-5-3 5-3 1 6 6 1-3 5-3M5 11l-4 4'/>",
@@ -238,11 +253,25 @@ const GLYPHS: &[(u8, &str)] = &[
         "<rect x='1.5' y='2' width='13' height='12' rx='1.5'/><path d='M1.5 8h13'/>",
     ),
     (16, "<path d='M7 3H2v11h11V9M8 8l6-6M9 2h5v5'/>"),
+    (
+        16,
+        concat!(
+            "<path stroke-width='1.4' d='",
+            "M6.6 1 9.4 1 9.8 2.95A5.36 5.36 0 0 1 11.47 3.92",
+            "L13.36 3.29 14.76 5.71 13.27 7.03A5.36 5.36 0 0 1 13.27 8.97",
+            "L14.76 10.29 13.36 12.71 11.47 12.08A5.36 5.36 0 0 1 9.8 13.05",
+            "L9.4 15 6.6 15 6.2 13.05A5.36 5.36 0 0 1 4.53 12.08",
+            "L2.64 12.71 1.24 10.29 2.73 8.97A5.36 5.36 0 0 1 2.73 7.03",
+            "L1.24 5.71 2.64 3.29 4.53 3.92A5.36 5.36 0 0 1 6.2 2.95",
+            "Z'/><circle cx='8' cy='8' r='2.5'/>",
+        ),
+    ),
     #[cfg(windows)]
     (
         16,
         "<path d='M4.75 11.25h-.4a3.1 3.1 0 0 1-.15-6.2 4.3 4.3 0 0 1 8.15.95 2.63 2.63 0 0 1-.2 5.25h-.9M8 8.5V14m-1.8-1.8L8 14l1.8-1.8'/>",
     ),
+    (16, "<path stroke-width='2.2' d='M4 8.6 6.9 11.5 12.5 5'/>"),
 ];
 
 impl Icon {

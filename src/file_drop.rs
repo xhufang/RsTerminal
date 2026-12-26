@@ -54,8 +54,16 @@ impl Drop for OleApartment {
 pub(crate) struct DropArea(Arc<Mutex<Option<DropZone>>>);
 
 impl DropArea {
-    pub fn track<'a>(&'a self, target: Option<(Uuid, &'a Arc<Listing>)>) -> Element<'a, Message> {
-        Element::new(AreaBounds { area: self, target })
+    pub fn track<'a>(
+        &'a self,
+        target: Option<(Uuid, &'a Arc<Listing>)>,
+        scale: f32,
+    ) -> Element<'a, Message> {
+        Element::new(AreaBounds {
+            area: self,
+            target,
+            scale,
+        })
     }
 
     pub fn clear(&self) {
@@ -75,6 +83,7 @@ struct DropZone {
 struct AreaBounds<'a> {
     area: &'a DropArea,
     target: Option<(Uuid, &'a Arc<Listing>)>,
+    scale: f32,
 }
 
 impl Widget<Message, Theme, Renderer> for AreaBounds<'_> {
@@ -99,7 +108,13 @@ impl Widget<Message, Theme, Renderer> for AreaBounds<'_> {
         let area = self.target.and_then(|(tab, listing)| {
             let bounds = layout.bounds().intersection(viewport)?;
             Some(DropZone {
-                bounds,
+                // OLE positions are converted to Windows logical pixels in zone_at.
+                bounds: Rectangle {
+                    x: bounds.x * self.scale,
+                    y: bounds.y * self.scale,
+                    width: bounds.width * self.scale,
+                    height: bounds.height * self.scale,
+                },
                 tab,
                 listing: listing.clone(),
             })

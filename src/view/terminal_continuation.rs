@@ -12,6 +12,7 @@ use crate::editor_caret::{EditorContent, with_continuation_prompt};
 use crate::model::TerminalContinuationAction;
 use crate::style::TERMINAL_FONT;
 use crate::terminal::TerminalMetrics;
+use crate::terminal::caret::Caret;
 use crate::{Message, TERMINAL_FOCUS};
 
 pub(super) fn editor(
@@ -22,6 +23,7 @@ pub(super) fn editor(
     foreground: Color,
     background: Color,
     selection: Color,
+    caret: Caret,
 ) -> Element<'_, Message> {
     use text_editor::{Binding, Status};
 
@@ -60,7 +62,7 @@ pub(super) fn editor(
             }
             Binding::from_key_press(key)
         });
-    with_continuation_prompt(editor, foreground, metrics)
+    with_continuation_prompt(editor, foreground, metrics, caret)
 }
 
 pub(super) struct TerminalContinuation<'a> {

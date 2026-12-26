@@ -6,12 +6,15 @@ mod file_dialog;
 #[cfg(windows)]
 mod file_drop;
 mod files;
+mod i18n;
 mod icons;
 mod keys;
 #[cfg(windows)]
 mod local;
 mod model;
 mod ssh;
+#[cfg(windows)]
+mod startup;
 mod storage;
 mod style;
 mod terminal;
@@ -76,21 +79,24 @@ fn main() -> iced::Result {
     #[cfg(windows)]
     let _ole = file_drop::OleApartment::initialize();
     #[cfg(windows)]
-    let title = if local::is_elevated() {
-        "RsTerminal (Administrator)"
-    } else {
-        "RsTerminal"
-    };
-    #[cfg(not(windows))]
-    let title = "RsTerminal";
+    let elevated = local::is_elevated();
     iced::application(
         || {
-            let fit_window = window::oldest().and_then(window_state::restore);
             let (events, receiver) = iced::futures::channel::mpsc::unbounded();
-            let state = Workspace::load(events);
-            let task = Task::batch([Task::run(receiver, Message::Ssh), fit_window]);
+            let mut state = Workspace::load(events);
+            let fit_window = window_state::restore(&mut state.preferences);
+            let task = Task::batch([
+                Task::run(receiver, Message::Ssh),
+                fit_window,
+                state.restore_workspace(),
+                iced::system::theme().map(Message::SystemThemeChanged),
+            ]);
             #[cfg(windows)]
-            let task = Task::batch([task, file_drop::listen(state.file_drop.clone())]);
+            let task = Task::batch([
+                task,
+                file_drop::listen(state.file_drop.clone()),
+                state.check_for_updates(false),
+            ]);
             #[cfg(all(windows, target_env = "msvc"))]
             let task = Task::batch([task, window::oldest().and_then(icons::set_native_icon)]);
             (state, task)
@@ -98,12 +104,24 @@ fn main() -> iced::Result {
         Workspace::update,
         view::workspace,
     )
-    .title(title)
+    .title(move |_: &Workspace| {
+        #[cfg(windows)]
+        if elevated {
+            return i18n::tr("RsTerminal (Administrator)").to_owned();
+        }
+        "RsTerminal".to_owned()
+    })
     .theme(|state: &Workspace| state.appearance.theme())
+    .scale_factor(|state: &Workspace| state.appearance_settings.scale())
     .font(include_bytes!("assets/JetBrainsMono-Regular.ttf").as_slice())
     .font(include_bytes!("assets/JetBrainsMonoNL-Regular.ttf").as_slice())
     .default_font(style::UI_FONT)
-    .subscription(|_| event::listen_with(event_message))
+    .subscription(|_| {
+        iced::Subscription::batch([
+            event::listen_with(event_message),
+            iced::system::theme_changes().map(Message::SystemThemeChanged),
+        ])
+    })
     .window(window::Settings {
         size: INITIAL_WINDOW_SIZE,
         min_size: Some(Size::new(720.0, 460.0)),
@@ -159,7 +177,12 @@ pub(crate) enum Message {
     WindowFrameLayout(Size),
     #[cfg(windows)]
     WindowTransitionFinished(window::Id, Option<window_state::FullscreenOrigin>),
+    #[cfg(windows)]
+    Tray(window_state::TrayAction),
     ToggleAppearance,
+    DismissPreferenceWarning,
+    SystemThemeChanged(iced::theme::Mode),
+    Settings(model::settings::Action),
     CommandHistory(CommandHistoryAction),
     #[cfg(windows)]
     CheckUpdate,
@@ -435,6 +458,8 @@ impl Workspace {
         };
         let previous = self.active;
         let mut task = self.handle_message(message);
+        #[cfg(windows)]
+        self.show_pending_update();
         if self
             .terminal_zoom_panel
             .is_some_and(|panel| !self.pane_visible(panel.session))
@@ -525,10 +550,12 @@ impl Workspace {
                     return Task::none();
                 }
                 if matches!(action, WindowAction::Close) {
-                    return self.request_close(CloseTarget::Window);
+                    return self.close_window();
                 }
                 return window::oldest().and_then(move |id| action.perform(id));
             }
+            #[cfg(windows)]
+            Message::Tray(action) => return self.tray_action(action),
             #[cfg(windows)]
             Message::ChangeWindowState {
                 id,
@@ -546,7 +573,8 @@ impl Workspace {
             #[cfg(windows)]
             Message::WindowFrameLayout(size) => {
                 if let Some(frame) = self.pending_window_frame() {
-                    return frame.after_present(size);
+                    let scale = self.appearance_settings.scale();
+                    return frame.after_present(Size::new(size.width * scale, size.height * scale));
                 }
             }
             #[cfg(windows)]
@@ -555,26 +583,29 @@ impl Workspace {
                 let refresh = Task::done(Message::RefreshWindowState(id));
                 let transition = self.window_transition.take();
                 if transition.is_some_and(|t| t.close_requested) {
-                    return Task::batch([refresh, self.request_close(CloseTarget::Window)]);
+                    return Task::batch([refresh, self.close_window()]);
                 }
                 return refresh;
             }
             Message::ToggleAppearance => self.toggle_appearance(),
+            Message::DismissPreferenceWarning => self.preferences.dismissed = true,
+            Message::SystemThemeChanged(mode) => self.system_theme_changed(mode),
+            Message::Settings(action) => return self.settings_action(action),
             Message::CommandHistory(action) => return self.manage_command_history(action),
             #[cfg(windows)]
-            Message::CheckUpdate => {
-                if !self.update_dialog.as_ref().is_some_and(update::State::busy) {
-                    self.update_dialog = Some(update::State::Checking);
-                    return update::task(update::check, Message::UpdateChecked);
-                }
-            }
+            Message::CheckUpdate => return self.check_for_updates(true),
             #[cfg(windows)]
             Message::UpdateChecked(result) => {
-                self.update_dialog = Some(match result {
-                    Ok(Some(installer)) => update::State::Available(installer),
-                    Ok(None) => update::State::UpToDate,
-                    Err(error) => update::State::Failed(error),
-                });
+                self.checking_updates = false;
+                if matches!(self.update_dialog, Some(update::State::Checking)) {
+                    self.update_dialog = Some(match result {
+                        Ok(Some(installer)) => update::State::Available(installer),
+                        Ok(None) => update::State::UpToDate,
+                        Err(error) => update::State::Failed(error),
+                    });
+                } else if self.general_settings.check_updates {
+                    self.pending_update = result.ok().flatten();
+                }
             }
             #[cfg(windows)]
             Message::InstallUpdate => {
@@ -694,7 +725,7 @@ impl Workspace {
                 }
             }
             #[cfg(windows)]
-            Message::ChooseDownloadDestination => return self.choose_download_destination(),
+            Message::ChooseDownloadDestination => return self.choose_download_destination(None),
             #[cfg(windows)]
             Message::ChooseUploadSources => return self.choose_upload_sources(),
             #[cfg(windows)]
@@ -1109,6 +1140,9 @@ impl Workspace {
                 }
             }
             Message::ToggleOutput { session, line } => {
+                if !self.appearance_settings.show_fold_buttons || self.settings_dialog.is_some() {
+                    return Task::none();
+                }
                 self.focus_pane(session);
                 if self.active == Some(session)
                     && let Some(screen) = self

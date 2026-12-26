@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::resize::{COLUMN_GAP, ResizeEdge, ResizeTarget};
 use super::{control, horizontal_rule, pane_scroll, transfers, tree_menu};
 use crate::files::{self, Entry, EntryLabels, FileNotice, Kind, Listing, ROOT};
+use crate::i18n::{tr, tr_format, tr_write};
 use crate::icons::Icon;
 use crate::model::transfers::TransferManager;
 use crate::model::{
@@ -52,6 +53,7 @@ const MIN_WORKSPACE_HEIGHT: f32 = 112.0;
 pub(super) fn context_menu(
     menu: &FileMenu,
     session: Option<&Session>,
+    settings: &crate::storage::SftpSettings,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
     use FileMenuAction::{Copy, Run};
@@ -87,10 +89,26 @@ pub(super) fn context_menu(
     let item_actions = [
         (Icon::File, "Open", FileMenuAction::Open),
         refresh,
-        (Icon::Trash, "Delete…", Run(FileCommand::Delete)),
+        (
+            Icon::Trash,
+            if settings.confirm_delete {
+                "Delete…"
+            } else {
+                "Delete permanently"
+            },
+            Run(FileCommand::Delete),
+        ),
         (Icon::Edit, "Rename…", Run(FileCommand::Rename)),
         (Icon::Move, "Move to…", Run(FileCommand::Move)),
-        (Icon::Download, "Download…", Run(FileCommand::Download)),
+        (
+            Icon::Download,
+            if settings.download_folder.is_some() {
+                "Download"
+            } else {
+                "Download…"
+            },
+            Run(FileCommand::Download),
+        ),
         upload,
         (
             Icon::Copy,
@@ -161,48 +179,39 @@ pub(super) fn panel(state: &Workspace) -> Element<'_, Message> {
     let session = state.active.and_then(|id| state.sessions.get(&id));
     let reserved = (state.terminal_minimum().height - MIN_WORKSPACE_HEIGHT).max(0.0);
     let height = state.files_height.current(reserved);
-    let bar = column![horizontal_rule(colors.rule), header(session, state, colors)];
-    let bar: Element<'static, Message> = if state.files_expanded {
-        stack![
-            bar,
-            Element::new(ResizeEdge {
-                target: ResizeTarget::Height(height),
-                colors,
-            })
-        ]
-        .into()
-    } else {
-        bar.into()
-    };
-    let mut content = column![bar];
-    if state.files_expanded {
-        let columns = &state.file_columns;
-        content = content
-            .push(horizontal_rule(colors.rule))
-            .push(
-                container(responsive(move |size| body(session, size, columns, colors)))
-                    .width(Length::Fill)
-                    .height(height)
-                    .clip(true)
-                    .style(move |_| surface(colors.sidebar)),
-            )
-            .push(horizontal_rule(colors.rule))
-            .push(footer(
-                session,
-                &state.transfers,
-                session
-                    .and_then(Session::ssh_profile)
-                    .is_some_and(|profile| {
-                        state.profiles[profile].connection.follow_terminal_directory
-                    }),
-                colors,
-            ));
-    }
+    let bar = stack![
+        column![horizontal_rule(colors.rule), header(session, state, colors)],
+        Element::new(ResizeEdge {
+            target: ResizeTarget::Height(height),
+            colors,
+        })
+    ];
+    let columns = &state.file_columns;
+    let list = container(responsive(move |size| body(session, size, columns, colors)))
+        .width(Length::Fill)
+        .height(height)
+        .clip(true)
+        .style(move |_| surface(colors.sidebar));
+    let follow = session
+        .and_then(Session::ssh_profile)
+        .is_some_and(|profile| state.profiles[profile].connection.follow_terminal_directory);
+    let content = column![
+        bar,
+        horizontal_rule(colors.rule),
+        list,
+        horizontal_rule(colors.rule),
+        footer(session, &state.transfers, follow, colors),
+    ];
     let panel = container(content)
         .width(Length::Fill)
         .style(move |_| surface(colors.panel));
     #[cfg(windows)]
-    let panel = stack![panel, state.file_drop.track(state.file_drop_target())];
+    let panel = stack![
+        panel,
+        state
+            .file_drop
+            .track(state.file_drop_target(), state.appearance_settings.scale())
+    ];
     panel.into()
 }
 
@@ -213,9 +222,9 @@ fn header(
 ) -> Element<'static, Message> {
     let path = session.map_or(ROOT, |session| session.files.current_path());
     let display = if session.is_none() && state.tab_groups.len() > 1 {
-        "Empty group · Select a terminal to browse files".to_owned()
+        tr("Empty group · Select a terminal to browse files").to_owned()
     } else if session.is_some_and(|s| s.ssh_profile().is_none()) {
-        "Local terminal · SFTP unavailable".to_owned()
+        tr("Local terminal · SFTP unavailable").to_owned()
     } else if let Some(id) = state.active
         && state.tab_groups.len() > 1
     {
@@ -226,28 +235,10 @@ fn header(
     let path_label = container(label(display, colors.ink))
         .center_y(24)
         .padding([0, 5]);
-    let toggle = Message::Files(FileAction::TogglePanel);
-    if !state.files_expanded {
-        let arrow = container(Icon::Right.draw(colors.tool))
-            .center_x(24)
-            .center_y(24);
-        let bar = row![arrow, path_label]
-            .spacing(8)
-            .height(HEADER_HEIGHT)
-            .align_y(Alignment::Center);
-        return button(bar)
-            .width(Length::Fill)
-            .height(HEADER_HEIGHT)
-            .padding([0, 10])
-            .style(quiet)
-            .on_press(toggle)
-            .into();
-    }
-
     let can_edit_path = state.editable_file_path().is_some();
     let path_field: Element<'static, Message> =
         if let Some(input) = state.file_path_input.as_ref().filter(|_| can_edit_path) {
-            text_input("Remote directory", input)
+            text_input(tr("Remote directory"), input)
                 .id(FILE_PATH_INPUT)
                 .size(12)
                 .padding([3, 5])
@@ -265,15 +256,6 @@ fn header(
                 .into()
         };
     let can_create = state.can_open_directory_editor();
-    let arrow = control(
-        Icon::Down,
-        colors.tool,
-        24,
-        24,
-        toggle.clone(),
-        "Collapse files",
-        quiet,
-    );
     let create = control(
         Icon::Plus,
         if can_create {
@@ -284,10 +266,10 @@ fn header(
         28,
         24,
         can_create.then_some(Message::OpenDirectoryEditor),
-        "New folder",
+        tr("New folder"),
         quiet,
     );
-    let mut bar = row![arrow, path_field, create];
+    let mut bar = row![path_field, create];
     if path != ROOT {
         bar = bar
             .push(
@@ -302,7 +284,7 @@ fn header(
                 26,
                 24,
                 Message::Files(FileAction::Parent),
-                "Parent directory",
+                tr("Parent directory"),
                 quiet,
             ));
     }
@@ -317,7 +299,7 @@ fn header(
         26,
         24,
         can_refresh.then_some(Message::Files(FileAction::Refresh)),
-        "Refresh file list",
+        tr("Refresh file list"),
         quiet,
     ))
     .push(control(
@@ -325,8 +307,8 @@ fn header(
         colors.tool,
         32,
         24,
-        toggle,
-        "Collapse files",
+        Message::Files(FileAction::TogglePanel),
+        tr("Collapse files"),
         quiet,
     ))
     .spacing(8)
@@ -359,17 +341,17 @@ fn footer(
         } else if let Some((label, error)) = browser.change_errors.front() {
             (format!("{label} · {error}"), colors.error)
         } else if browser.changing() {
-            ("Updating remote files…".into(), colors.secondary)
+            (tr("Updating remote files…").into(), colors.secondary)
         } else if let Some(error) = &browser.follow_error {
             (error.clone(), colors.error)
         } else if let Some(path) = browser.loading_path() {
             (
-                format!("Loading {}…", files::path_label(path)),
+                tr_format!("Loading {}…", "正在加载 {}…", files::path_label(path)),
                 colors.secondary,
             )
         } else if session.is_connected() && follow && !can_sync {
             (
-                "Waiting for the shell to report its directory".into(),
+                tr("Waiting for the shell to report its directory").into(),
                 colors.secondary,
             )
         } else if let Some(notice) = &browser.notice {
@@ -384,7 +366,7 @@ fn footer(
         if failure.is_some() {
             bar = bar
                 .push(
-                    button(interface_text("Retry"))
+                    button(interface_text(tr("Retry")))
                         .padding([2, 7])
                         .style(accent)
                         .on_press(Message::Files(FileAction::Retry)),
@@ -395,7 +377,7 @@ fn footer(
                     24,
                     24,
                     Message::Files(FileAction::DismissListingError),
-                    "Dismiss error",
+                    tr("Dismiss error"),
                     quiet,
                 ));
         } else if !browser.change_errors.is_empty() {
@@ -405,7 +387,7 @@ fn footer(
                 24,
                 24,
                 Message::Files(FileAction::DismissChangeError),
-                "Dismiss file operation error",
+                tr("Dismiss file operation error"),
                 quiet,
             ));
         }
@@ -427,9 +409,9 @@ fn footer(
             24,
             Message::Files(FileAction::ToggleFollow),
             if follow {
-                "Stop following terminal directory"
+                tr("Stop following terminal directory")
             } else {
-                "Follow terminal directory"
+                tr("Follow terminal directory")
             },
             if follow { selected } else { quiet },
         ));
@@ -454,7 +436,7 @@ fn footer(
         32,
         24,
         can_sync.then_some(Message::Files(FileAction::SyncTerminalDirectory)),
-        "Go to terminal directory",
+        tr("Go to terminal directory"),
         quiet,
     ))
     .align_y(Alignment::Center)
@@ -469,7 +451,7 @@ fn body<'a>(
 ) -> Element<'a, Message> {
     if session.is_some_and(|session| session.ssh_profile().is_none()) {
         return container(
-            interface_text("Select an SSH pane to browse its files").color(colors.secondary),
+            interface_text(tr("Select an SSH pane to browse its files")).color(colors.secondary),
         )
         .center_x(Length::Fill)
         .center_y(Length::Fill)
@@ -514,7 +496,7 @@ fn table_header(
             }));
         }
         headings = headings.push(table_cell(
-            title,
+            tr(title),
             widths[index],
             alignment,
             colors.secondary,
@@ -532,12 +514,16 @@ fn directory_body<'a>(
     let hint = match session {
         Some(session) if session.is_connected() => {
             if let Some((id, listing)) = &session.files.listing {
-                if listing.entries.is_empty() {
+                if listing.len() == 0 {
                     return mouse_area(
                         container(
-                            text("This directory is empty")
-                                .size(12)
-                                .color(colors.secondary),
+                            text(if listing.has_hidden_entries() {
+                                tr("This directory contains only hidden items")
+                            } else {
+                                tr("This directory is empty")
+                            })
+                            .size(12)
+                            .color(colors.secondary),
                         )
                         .width(Length::Fill)
                         .height(Length::Fill)
@@ -562,9 +548,9 @@ fn directory_body<'a>(
             ""
         }
         Some(session) if matches!(session.status, SessionStatus::Connecting) => {
-            "Waiting for the SSH connection…"
+            tr("Waiting for the SSH connection…")
         }
-        _ => "Connect to a server to browse remote files",
+        _ => tr("Connect to a server to browse remote files"),
     };
     container(text(hint).size(12).color(colors.secondary))
         .padding([10, 14])
@@ -580,7 +566,7 @@ fn directory<'a>(
     widths: [f32; 6],
     colors: &'static Colors,
 ) -> Element<'a, Message> {
-    let count = listing.entries.len();
+    let count = listing.len();
     let row_height = ROW_HEIGHT as f32;
     let content_height = count as f32 * row_height;
     let max_offset = (content_height - height).max(0.0);
@@ -588,7 +574,7 @@ fn directory<'a>(
     let end = (first + (height / row_height).ceil() as usize + 1).min(count);
     let mut entries = keyed_column![];
     for index in first..end {
-        let entry = &listing.entries[index];
+        let entry = &listing[index];
         let select = |dragging| {
             Message::Files(FileAction::Select {
                 listing: id,
@@ -685,13 +671,13 @@ fn directory<'a>(
 
 fn file_row<'a>(entry: &'a Entry, widths: [f32; 6], colors: &'static Colors) -> Row<'a, Message> {
     let (icon, kind) = match entry.kind {
-        Kind::Directory => (Icon::Folder, "Directory"),
-        Kind::Link => (Icon::Link, "Symlink"),
-        Kind::File => (Icon::File, "File"),
-        Kind::BlockDevice => (Icon::File, "Block device"),
-        Kind::CharacterDevice => (Icon::File, "Char device"),
-        Kind::Pipe => (Icon::File, "FIFO"),
-        Kind::Socket => (Icon::File, "Socket"),
+        Kind::Directory => (Icon::Folder, tr("Directory")),
+        Kind::Link => (Icon::Link, tr("Symlink")),
+        Kind::File => (Icon::File, tr("File")),
+        Kind::BlockDevice => (Icon::File, tr("Block device")),
+        Kind::CharacterDevice => (Icon::File, tr("Char device")),
+        Kind::Pipe => (Icon::File, tr("FIFO")),
+        Kind::Socket => (Icon::File, tr("Socket")),
         Kind::Unknown => (Icon::File, "—"),
     };
     let icon_color = if entry.kind.can_open() {
@@ -766,24 +752,25 @@ fn table_cell(
 impl fmt::Display for FileNotice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (skipped, special) = match self {
-            Self::Created => return f.write_str("Folder created"),
-            Self::Deleted(1) => return f.write_str("Deleted"),
-            Self::Deleted(n) => return write!(f, "Deleted {n} items"),
-            Self::Moved(n) => return write!(f, "Moved {n} items"),
-            Self::Changed => return f.write_str("Changes saved"),
+            Self::Created => return f.write_str(tr("Folder created")),
+            Self::Deleted(1) => return f.write_str(tr("Deleted")),
+            Self::Deleted(n) => return tr_write!(f, "Deleted {n} items", "已删除 {n} 项"),
+            Self::Moved(n) => return tr_write!(f, "Moved {n} items", "已移动 {n} 项"),
+            Self::Changed => return f.write_str(tr("Changes saved")),
             Self::Saved(backup) => {
-                f.write_str("Saved to remote")?;
+                f.write_str(tr("Saved to remote"))?;
                 if let Some(path) = backup {
-                    write!(f, " · Backup saved as {path}")?;
+                    tr_write!(f, " · Backup saved as {path}", " · 备份已保存为 {path}")?;
                 }
                 return Ok(());
             }
             Self::TooLarge => {
-                return f.write_str("File exceeds 2 MiB. Use Download to save a copy.");
+                return f.write_str(tr("File exceeds 2 MiB. Use Download to save a copy."));
             }
             Self::NonText => {
-                return f
-                    .write_str("Not a supported UTF-8 text file. Use Download to save a copy.");
+                return f.write_str(tr(
+                    "Not a supported UTF-8 text file. Use Download to save a copy.",
+                ));
             }
             Self::Uploaded {
                 count,
@@ -792,10 +779,14 @@ impl fmt::Display for FileNotice {
                 skipped,
             } => {
                 if *count == 0 {
-                    f.write_str("No items uploaded")?;
+                    f.write_str(tr("No items uploaded"))?;
                 } else {
                     let unit = if *count == 1 { "item" } else { "items" };
-                    write!(f, "Uploaded {count} {unit} to {destination}")?;
+                    tr_write!(
+                        f,
+                        "Uploaded {count} {unit} to {destination}",
+                        "已上传 {count} 项到 {destination}"
+                    )?;
                 }
                 f.write_str(renamed)?;
                 (*skipped, 0)
@@ -807,17 +798,29 @@ impl fmt::Display for FileNotice {
                 special,
             } => {
                 match count {
-                    Some(n) => write!(f, "Downloaded {n} items to {destination}")?,
-                    None => write!(f, "Downloaded to {destination}")?,
+                    Some(n) => tr_write!(
+                        f,
+                        "Downloaded {n} items to {destination}",
+                        "已下载 {n} 项到 {destination}"
+                    )?,
+                    None => tr_write!(f, "Downloaded to {destination}", "已下载到 {destination}")?,
                 }
                 (*skipped, *special)
             }
         };
         if skipped > 0 {
-            write!(f, " · {skipped} conflicts skipped")?;
+            tr_write!(
+                f,
+                " · {skipped} conflicts skipped",
+                " · 已跳过 {skipped} 个冲突项"
+            )?;
         }
         if special > 0 {
-            write!(f, " · {special} links or special files skipped")?;
+            tr_write!(
+                f,
+                " · {special} links or special files skipped",
+                " · 已跳过 {special} 个链接或特殊文件"
+            )?;
         }
         Ok(())
     }

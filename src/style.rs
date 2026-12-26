@@ -1,15 +1,109 @@
 use iced::widget::{button, container, overlay::menu, scrollable, text, text_input};
 use iced::{Color, Font, Theme, color};
 
+use crate::i18n::{self, Language};
+
 pub(crate) const UI_FONT: Font = Font::with_name("JetBrains Mono");
-// Use JetBrains Mono with ligatures disabled, including in styled terminal output.
+// Disable ligatures in both plain and styled terminal output.
 pub(crate) const TERMINAL_FONT: Font = Font::with_name("JetBrains Mono NL");
+pub(crate) const MIN_SCALE: u8 = 80;
+pub(crate) const MAX_SCALE: u8 = 150;
 pub(crate) const TERMINAL_FONT_SIZE: f32 = 13.0;
+pub(crate) const MIN_FONT_SIZE: u8 = 8;
+pub(crate) const MAX_FONT_SIZE: u8 = 32;
+pub(crate) const MIN_LINE_SPACING: u8 = 80;
+pub(crate) const MAX_LINE_SPACING: u8 = 150;
 pub(crate) const LINE_NUMBER_FONT_SIZE: f32 = 11.0;
 pub(crate) const WRAPPED_LINE_MARK: char = '-';
 
 pub(crate) fn interface_text<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(value).font(UI_FONT).size(TERMINAL_FONT_SIZE)
+    let label = text(value).font(UI_FONT).size(interface_font_size());
+    if i18n::is_chinese() {
+        label.wrapping(text::Wrapping::WordOrGlyph)
+    } else {
+        label
+    }
+}
+
+pub(crate) fn interface_font_size() -> f32 {
+    if i18n::is_chinese() { 14.0 } else { 13.0 }
+}
+
+pub(crate) fn interface_ink(color: Color) -> Color {
+    if i18n::is_chinese() {
+        color.scale_alpha(0.9)
+    } else {
+        color
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ThemeChoice {
+    Light,
+    Dark,
+    System,
+}
+
+impl ThemeChoice {
+    pub fn resolve(self, system: Appearance) -> Appearance {
+        match self {
+            Self::Light => Appearance::Light,
+            Self::Dark => Appearance::Dark,
+            Self::System => system,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CursorStyle {
+    Bar,
+    Block,
+    Underline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct AppearanceSettings {
+    pub language: Language,
+    pub theme: ThemeChoice,
+    pub interface_scale: u8,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
+    pub font_size: u8,
+    pub line_spacing: u8,
+    pub show_line_numbers: bool,
+    pub show_fold_buttons: bool,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            language: Language::default(),
+            theme: ThemeChoice::Dark,
+            interface_scale: 100,
+            cursor_style: CursorStyle::Bar,
+            cursor_blink: true,
+            font_size: TERMINAL_FONT_SIZE as u8,
+            line_spacing: 100,
+            show_line_numbers: true,
+            show_fold_buttons: true,
+        }
+    }
+}
+
+impl AppearanceSettings {
+    pub fn scale(&self) -> f32 {
+        f32::from(self.interface_scale) / 100.0
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.interface_scale = self.interface_scale.clamp(MIN_SCALE, MAX_SCALE);
+        self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.line_spacing = self.line_spacing.clamp(MIN_LINE_SPACING, MAX_LINE_SPACING);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -20,13 +114,6 @@ pub(crate) enum Appearance {
 }
 
 impl Appearance {
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Light => Self::Dark,
-            Self::Dark => Self::Light,
-        }
-    }
-
     pub fn theme(self) -> Theme {
         match self {
             Self::Light => Theme::Light,
@@ -68,6 +155,7 @@ pub(crate) struct Colors {
     pub tooltip: Color,
     pub tooltip_ink: Color,
     hover: Color,
+    panel_toggle_active: Color,
     accent_background: Color,
     accent_border: Color,
 }
@@ -98,6 +186,7 @@ const LIGHT: Colors = Colors {
     tooltip: color!(0x243249),
     tooltip_ink: Color::WHITE,
     hover: color!(0xe7eef5),
+    panel_toggle_active: color!(0xdfe5eb),
     accent_background: color!(0xe2effc),
     accent_border: color!(0xc4dbf1),
 };
@@ -130,6 +219,7 @@ const DARK: Colors = Colors {
     tooltip: color!(0x2b2d31),
     tooltip_ink: color!(0xf4f8fc),
     hover: color!(0x2b2e33),
+    panel_toggle_active: color!(0x40454c),
     accent_background: color!(0x20374e),
     accent_border: color!(0x385676),
 };
@@ -158,11 +248,11 @@ pub(crate) fn quiet(theme: &Theme, status: button::Status) -> button::Style {
     };
     button::Style {
         background,
-        text_color: if status == button::Status::Disabled {
+        text_color: interface_ink(if status == button::Status::Disabled {
             colors.secondary
         } else {
             colors.ink
-        },
+        }),
         border: iced::border::rounded(7),
         ..Default::default()
     }
@@ -172,6 +262,24 @@ pub(crate) fn selected(theme: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: Some(colors(theme).selected.into()),
         ..quiet(theme, status)
+    }
+}
+
+pub(crate) fn panel_open(theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        background: Some(colors(theme).panel_toggle_active.into()),
+        ..quiet(theme, status)
+    }
+}
+
+pub(crate) fn panel_closed(theme: &Theme, status: button::Status) -> button::Style {
+    match status {
+        button::Status::Pressed => panel_open(theme, status),
+        button::Status::Hovered => button::Style {
+            background: Some(colors(theme).rule.into()),
+            ..quiet(theme, status)
+        },
+        _ => quiet(theme, status),
     }
 }
 
@@ -185,7 +293,7 @@ pub(crate) fn accent(theme: &Theme, status: button::Status) -> button::Style {
         .width(1)
         .color(colors.accent_border);
     if status != button::Status::Disabled {
-        style.text_color = colors.accent;
+        style.text_color = interface_ink(colors.accent);
     }
     style
 }
@@ -198,7 +306,7 @@ pub(crate) fn danger(theme: &Theme, status: button::Status) -> button::Style {
         _ => 0.12,
     };
     style.background = Some(color.scale_alpha(opacity).into());
-    style.text_color = color;
+    style.text_color = interface_ink(color);
     style.border = iced::border::rounded(7)
         .width(1)
         .color(color.scale_alpha(0.5));
@@ -216,7 +324,7 @@ pub(crate) fn connection_input(theme: &Theme, status: text_input::Status) -> tex
         background: colors.window.into(),
         border: iced::border::rounded(5).width(1).color(edge),
         icon: colors.secondary,
-        placeholder: colors.secondary,
+        placeholder: interface_ink(colors.secondary),
         value: colors.ink,
         selection: colors.selected,
     }
@@ -227,8 +335,8 @@ pub(crate) fn group_menu(theme: &Theme) -> menu::Style {
     menu::Style {
         background: colors.panel.into(),
         border: iced::border::rounded(5).width(1).color(colors.rule),
-        text_color: colors.ink,
-        selected_text_color: colors.accent,
+        text_color: interface_ink(colors.ink),
+        selected_text_color: interface_ink(colors.accent),
         selected_background: colors.selected.into(),
         shadow: Default::default(),
     }

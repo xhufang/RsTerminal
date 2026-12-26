@@ -1,37 +1,42 @@
 use iced::mouse::Interaction;
-use iced::widget::{button, column, container, mouse_area, row, space, stack, text};
+use iced::widget::{button, column, container, mouse_area, responsive, row, space, stack, text};
 use iced::{Alignment, Element, Length, Padding, window};
 
-use super::{control, dot, horizontal_rule, vertical_rule};
-use crate::icons::Icon;
-use crate::model::{CommandHistoryAction, WindowState};
+use super::{SIDEBAR_RAIL_WIDTH, control, dot, horizontal_rule, vertical_rule};
+use crate::i18n::tr;
+use crate::icons::{Icon, project_logo};
+use crate::model::WindowState;
+use crate::model::settings;
 use crate::style::*;
 use crate::{Message, WindowAction};
 
-const EXIT_FULLSCREEN: (Icon, &str) = (Icon::ExitFullscreen, "Exit fullscreen");
+fn exit_fullscreen() -> (Icon, &'static str) {
+    (Icon::ExitFullscreen, tr("Exit fullscreen"))
+}
 
 pub(super) fn frame<'a>(
     body: Element<'a, Message>,
     session: Option<(&'static str, String, bool)>,
     transfers: Option<Element<'static, Message>>,
-    tunnels: Option<Element<'static, Message>>,
+    tunnels: Option<&'a crate::model::tunnels::Manager>,
     window_state: WindowState,
     appearance: Appearance,
     can_create: bool,
-    can_manage_history: bool,
 ) -> Element<'a, Message> {
     let colors = appearance.colors();
     let layout = column![
-        container(title_bar(
-            window_state,
-            appearance,
-            can_create,
-            can_manage_history,
-            tunnels
-        ))
-        .width(Length::Fill)
-        .style(move |_| surface(colors.title_bar)),
-        horizontal_rule(colors.rule),
+        container(responsive(move |size| {
+            let compact = size.width - SIDEBAR_RAIL_WIDTH < 700.0;
+            title_bar(
+                window_state,
+                appearance,
+                can_create,
+                tunnels.map(|manager| super::tunnels::toolbar_button(manager, colors, compact)),
+                compact,
+            )
+        }))
+        .height(40)
+        .width(Length::Fill),
         body,
         horizontal_rule(colors.rule),
         status_bar(session, transfers, window_state, colors),
@@ -39,7 +44,7 @@ pub(super) fn frame<'a>(
     let window = container(layout)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| surface(colors.window));
+        .style(move |_| surface(colors.title_bar));
     stack![window, resize_handles()].into()
 }
 
@@ -87,40 +92,54 @@ fn title_bar(
     window_state: WindowState,
     appearance: Appearance,
     can_create: bool,
-    can_manage_history: bool,
     tunnels: Option<Element<'static, Message>>,
+    compact: bool,
 ) -> Element<'static, Message> {
     const ACTION_ICON_SIZE: u32 = 17;
+    const TOOL_SIZE: u32 = 36;
 
     let colors = appearance.colors();
     let drag_space = mouse_area(space().width(Length::Fill).height(40))
         .on_press(Message::Window(WindowAction::Drag))
         .on_double_click(Message::Window(WindowAction::MaximizeOrRestore));
-    let new_action = |icon: Icon, label: &'static str, message| {
-        let color = if can_create {
-            colors.ink
-        } else {
-            colors.secondary
+    let new_action =
+        |icon: Icon, label: &'static str, message: Message| -> Element<'static, Message> {
+            let color = if can_create {
+                colors.ink
+            } else {
+                colors.secondary
+            };
+            if compact {
+                return control(
+                    icon,
+                    color,
+                    TOOL_SIZE,
+                    TOOL_SIZE,
+                    can_create.then_some(message),
+                    label,
+                    quiet,
+                );
+            }
+            button(
+                row![
+                    icon.draw(color)
+                        .width(ACTION_ICON_SIZE)
+                        .height(ACTION_ICON_SIZE),
+                    interface_text(label).color(interface_ink(color)),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 8])
+            .style(quiet)
+            .on_press_maybe(can_create.then_some(message))
+            .into()
         };
-        button(
-            row![
-                icon.draw(color)
-                    .width(ACTION_ICON_SIZE)
-                    .height(ACTION_ICON_SIZE),
-                interface_text(label).color(color),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 8])
-        .style(quiet)
-        .on_press_maybe(can_create.then_some(message))
-    };
     let mut left_actions = row![
-        new_action(Icon::FolderPlus, "New group", Message::OpenGroupEditor),
+        new_action(Icon::FolderPlus, tr("New Group"), Message::OpenGroupEditor),
         new_action(
             Icon::ServerPlus,
-            "New connection",
+            tr("New connection"),
             Message::OpenEditor(None),
         ),
     ]
@@ -130,9 +149,9 @@ fn title_bar(
     }
 
     let (size_icon, size_label) = match window_state {
-        WindowState::Windowed => (Icon::Maximize, "Maximize"),
-        WindowState::Maximized => (Icon::Restore, "Restore window"),
-        WindowState::Fullscreen => EXIT_FULLSCREEN,
+        WindowState::Windowed => (Icon::Maximize, tr("Maximize")),
+        WindowState::Maximized => (Icon::Restore, tr("Restore window")),
+        WindowState::Fullscreen => exit_fullscreen(),
     };
     let action = |icon, width, message, label| {
         control(
@@ -146,48 +165,45 @@ fn title_bar(
         )
     };
     let (theme_icon, theme_label) = match appearance {
-        Appearance::Light => (Icon::Moon, "Switch to dark theme"),
-        Appearance::Dark => (Icon::Sun, "Switch to light theme"),
+        Appearance::Light => (Icon::Moon, tr("Switch to dark theme")),
+        Appearance::Dark => (Icon::Sun, tr("Switch to light theme")),
     };
-    let history = control(
-        Icon::History,
-        if can_manage_history {
-            colors.tool
-        } else {
-            colors.secondary
-        },
-        42,
-        36,
-        can_manage_history.then_some(Message::CommandHistory(CommandHistoryAction::Open)),
-        "Manage command history",
-        quiet,
-    );
-    let title = row![left_actions, drag_space, history];
+    let logo = container(project_logo().width(18).height(18)).center_x(SIDEBAR_RAIL_WIDTH);
+    let title = row![logo, left_actions, drag_space];
     #[cfg(windows)]
     let title = title.push(control(
         Icon::Update,
         colors.tool,
-        42,
-        36,
+        TOOL_SIZE,
+        TOOL_SIZE,
         Message::CheckUpdate,
-        "Check for updates",
+        tr("Check for updates"),
         quiet,
     ));
     title
         .push(control(
             theme_icon,
             colors.tool,
-            42,
-            36,
+            TOOL_SIZE,
+            TOOL_SIZE,
             Message::ToggleAppearance,
             theme_label,
+            quiet,
+        ))
+        .push(control(
+            Icon::Settings,
+            colors.tool,
+            TOOL_SIZE,
+            TOOL_SIZE,
+            Message::Settings(settings::Action::Open),
+            tr("Settings"),
             quiet,
         ))
         .push(action(
             Icon::Minimize,
             46,
             WindowAction::Minimize,
-            "Minimize",
+            tr("Minimize"),
         ))
         .push(action(
             size_icon,
@@ -195,9 +211,13 @@ fn title_bar(
             WindowAction::MaximizeOrRestore,
             size_label,
         ))
-        .push(action(Icon::Close, 42, WindowAction::Close, "Close window"))
+        .push(action(
+            Icon::Close,
+            42,
+            WindowAction::Close,
+            tr("Close window"),
+        ))
         .push(space().width(4))
-        .padding(Padding::default().left(12))
         .align_y(Alignment::Center)
         .height(40)
         .into()
@@ -235,8 +255,10 @@ fn status_bar(
         bar = bar.push(separator()).push(transfers);
     }
     let (fullscreen_icon, fullscreen_label) = match window_state {
-        WindowState::Windowed | WindowState::Maximized => (Icon::Fullscreen, "Enter fullscreen"),
-        WindowState::Fullscreen => EXIT_FULLSCREEN,
+        WindowState::Windowed | WindowState::Maximized => {
+            (Icon::Fullscreen, tr("Enter fullscreen"))
+        }
+        WindowState::Fullscreen => exit_fullscreen(),
     };
     let fullscreen = control(
         fullscreen_icon,

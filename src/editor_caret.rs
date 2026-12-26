@@ -1,3 +1,5 @@
+mod viewport;
+
 use std::cell::{Cell, RefCell};
 
 use iced::advanced::{
@@ -15,10 +17,13 @@ use iced::{
 };
 
 use crate::Message;
+use crate::storage::RemoteEditorSettings;
 use crate::style::{
     Colors, LINE_NUMBER_FONT_SIZE, TERMINAL_FONT, TERMINAL_FONT_SIZE, WRAPPED_LINE_MARK,
 };
+use crate::terminal::caret::{Blink, Caret};
 use crate::terminal::{MONO_ADVANCE, ScrollPosition, TerminalMetrics};
+use viewport::{HorizontalScroll, ViewportEditor};
 
 pub(crate) type EditorContent = text_editor::Content<EditorRenderer>;
 
@@ -31,6 +36,7 @@ pub(crate) struct EditorHighlight {
 
 pub(crate) struct EditorDecorations<'a> {
     pub scroll: &'a EditorScroll,
+    pub settings: RemoteEditorSettings,
     pub line_count: usize,
     pub target_line: Option<usize>,
     pub matches: &'a [EditorHighlight],
@@ -41,9 +47,24 @@ pub(crate) struct EditorDecorations<'a> {
 impl EditorDecorations<'_> {
     const INSET: f32 = 8.0;
 
+    pub fn line_height(&self) -> text::LineHeight {
+        let base =
+            text::LineHeight::default().to_absolute(Pixels(f32::from(self.settings.font_size)));
+        text::LineHeight::Absolute(Pixels(
+            base.0 * f32::from(self.settings.line_spacing) / 100.0,
+        ))
+    }
+
+    fn number_size(&self) -> f32 {
+        (LINE_NUMBER_FONT_SIZE * f32::from(self.settings.font_size) / TERMINAL_FONT_SIZE).round()
+    }
+
     pub fn padding(&self) -> Padding {
+        if !self.settings.show_line_numbers {
+            return Padding::new(Self::INSET);
+        }
         let digits = self.line_count.max(10).ilog10() + 1;
-        let width = (digits as f32 * LINE_NUMBER_FONT_SIZE * MONO_ADVANCE).ceil() + 2.0;
+        let width = (digits as f32 * self.number_size() * MONO_ADVANCE).ceil() + 2.0;
         Padding::new(Self::INSET).left(width + 3.0 * Self::INSET)
     }
 
@@ -54,6 +75,9 @@ impl EditorDecorations<'_> {
         viewport: &Rectangle,
         renderer: &mut Renderer,
     ) {
+        if !self.settings.show_line_numbers {
+            return;
+        }
         let padding = self.padding();
         let gutter = Rectangle {
             x: bounds.x + Self::INSET,
@@ -99,7 +123,7 @@ impl EditorDecorations<'_> {
                         (line + 1).to_string()
                     },
                     bounds: Size::new(width, height),
-                    size: Pixels(LINE_NUMBER_FONT_SIZE),
+                    size: Pixels(self.number_size()),
                     line_height: text::LineHeight::Absolute(Pixels(height)),
                     font: TERMINAL_FONT,
                     align_x: text::Alignment::Right,
@@ -114,7 +138,9 @@ impl EditorDecorations<'_> {
         };
         let Some(editor) = editor else {
             // Iced omits fill_editor for an empty document.
-            let height = text::LineHeight::default().to_absolute(Pixels(TERMINAL_FONT_SIZE));
+            let height = self
+                .line_height()
+                .to_absolute(Pixels(f32::from(self.settings.font_size)));
             draw(0, false, 0.0, height.0);
             return;
         };
@@ -147,8 +173,8 @@ impl EditorDecorations<'_> {
         for run in editor.buffer().layout_runs() {
             if self.target_line == Some(run.line_i)
                 && let Some(bounds) = Rectangle::new(
-                    Point::new(position.x, position.y + run.line_top),
-                    Size::new(editor.bounds().width, run.line_height),
+                    Point::new(clip.x, position.y + run.line_top),
+                    Size::new(clip.width, run.line_height),
                 )
                 .intersection(&clip)
             {
@@ -395,12 +421,13 @@ pub(crate) fn with_continuation_prompt<'a>(
     editor: impl Into<Element<'a, Message, Theme, EditorRenderer>>,
     color: Color,
     metrics: TerminalMetrics,
+    caret: Caret,
 ) -> Element<'a, Message> {
     Element::new(SelectionCaret {
         editor: editor.into(),
         enabled: true,
         color,
-        continuation_prompt: Some(metrics),
+        continuation_prompt: Some((metrics, caret)),
         decorations: None,
     })
 }
@@ -409,12 +436,17 @@ struct SelectionCaret<'a> {
     editor: Element<'a, Message, Theme, EditorRenderer>,
     enabled: bool,
     color: Color,
-    continuation_prompt: Option<TerminalMetrics>,
+    continuation_prompt: Option<(TerminalMetrics, Caret)>,
     decorations: Option<EditorDecorations<'a>>,
 }
 
 #[derive(Default)]
-struct EditorFocus(bool);
+struct EditorFocus {
+    focused: bool,
+    blink: Blink,
+    shift: bool,
+    horizontal: RefCell<Option<HorizontalScroll>>,
+}
 
 impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
     fn tag(&self) -> widget::tree::Tag {
@@ -476,6 +508,33 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
     ) {
         let renderer = EditorRenderer::new(renderer, false);
         let redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_)));
+        let focus = tree.state.downcast_mut::<EditorFocus>();
+        if self.decorations.is_some() {
+            match event {
+                Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) => {
+                    focus.shift = modifiers.shift();
+                }
+                Event::Window(window::Event::Unfocused) => focus.shift = false,
+                Event::Mouse(mouse::Event::WheelScrolled { delta })
+                    if cursor.is_over(layout.bounds())
+                        && focus
+                            .horizontal
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|scroll| scroll.scroll(delta, focus.shift)) =>
+                {
+                    shell.capture_event();
+                    shell.request_redraw();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !redraw && let Some((_, caret)) = self.continuation_prompt {
+            focus
+                .blink
+                .update(event, focus.focused && caret.blink, shell);
+        }
         if redraw && self.decorations.is_some() && shell.input_method().is_enabled() {
             // The floating search input captures its clicks before the editor sees them.
             self.editor.as_widget_mut().operate(
@@ -512,7 +571,18 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
             &mut editor_shell,
             viewport,
         );
-        tree.state.downcast_mut::<EditorFocus>().0 = editor_shell.input_method().is_enabled();
+        focus.focused = editor_shell.input_method().is_enabled();
+        if let Some((_, caret)) = self.continuation_prompt {
+            // Replace TextEditor's built-in blink timer with the terminal timer.
+            if matches!(editor_shell.redraw_request(), window::RedrawRequest::At(_)) {
+                Shell::replace_redraw_request(&mut editor_shell, window::RedrawRequest::Wait);
+            }
+            focus.blink.update(
+                event,
+                focus.focused && caret.blink && layout.bounds().intersects(viewport),
+                shell,
+            );
+        }
         shell.merge(editor_shell, std::convert::identity);
     }
 
@@ -543,7 +613,8 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let show = self.enabled && tree.state.downcast_ref::<EditorFocus>().0;
+        let focus = tree.state.downcast_ref::<EditorFocus>();
+        let show = self.enabled && focus.focused;
         let mut paint = EditorRenderer::new(renderer, show);
         paint.continuation_prompt = self.continuation_prompt.is_some();
         self.editor.as_widget().draw(
@@ -555,10 +626,16 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
             cursor,
             viewport,
         );
+        *focus.horizontal.borrow_mut() = paint.horizontal;
         let mut drawn_editor = None;
         let mut current_match = None;
         for draw in paint.commands {
             match draw {
+                // A continuation uses the terminal caret below, including when blinking is off.
+                Draw::Quad(quad, Background::Color(color))
+                    if self.continuation_prompt.is_some()
+                        && quad.bounds.width <= 1.0
+                        && color == self.color => {}
                 Draw::Quad(quad, background) => renderer.fill_quad(quad, background),
                 Draw::Editor {
                     editor,
@@ -590,7 +667,7 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
                 renderer,
             );
         }
-        if let Some(metrics) = self.continuation_prompt {
+        if let Some((metrics, caret)) = self.continuation_prompt {
             let width = 2.0 * metrics.cell_width;
             let prompt_x = (layout.bounds().x - width).max(viewport.x);
             for y in paint.continuation_rows {
@@ -611,6 +688,20 @@ impl Widget<Message, Theme, Renderer> for SelectionCaret<'_> {
                     *viewport,
                 );
             }
+            // TextEditor skips fill_editor entirely for empty drafts.
+            let origin = paint
+                .caret
+                .map(|bounds| bounds.position())
+                .or_else(|| drawn_editor.is_none().then(|| layout.position()));
+            if show
+                && focus.blink.visible()
+                && let Some(origin) = origin
+            {
+                renderer.with_layer(*viewport, |renderer| {
+                    caret.draw(renderer, origin, metrics, metrics.cell_width);
+                });
+            }
+            return;
         }
         if let Some(bounds) = paint.caret.and_then(|caret| caret.intersection(viewport)) {
             renderer.with_layer(bounds, |renderer| {
@@ -645,6 +736,7 @@ pub(crate) struct EditorRenderer {
     commands: Vec<Draw>,
     show_caret: bool,
     caret: Option<Rectangle>,
+    horizontal: Option<HorizontalScroll>,
     continuation_prompt: bool,
     continuation_rows: Vec<f32>,
 }
@@ -657,6 +749,7 @@ impl EditorRenderer {
             commands: Vec::new(),
             show_caret,
             caret: None,
+            horizontal: None,
             continuation_prompt: false,
             continuation_rows: Vec::new(),
         }
@@ -691,6 +784,7 @@ impl renderer::Renderer for EditorRenderer {
     fn reset(&mut self, _new_bounds: Rectangle) {
         self.commands.clear();
         self.caret = None;
+        self.horizontal = None;
         self.continuation_rows.clear();
     }
 
@@ -707,7 +801,7 @@ impl renderer::Renderer for EditorRenderer {
 impl text::Renderer for EditorRenderer {
     type Font = Font;
     type Paragraph = Paragraph;
-    type Editor = Editor;
+    type Editor = ViewportEditor;
 
     const ICON_FONT: Font = <Renderer as text::Renderer>::ICON_FONT;
     const CHECKMARK_ICON: char = <Renderer as text::Renderer>::CHECKMARK_ICON;
@@ -743,11 +837,14 @@ impl text::Renderer for EditorRenderer {
 
     fn fill_editor(
         &mut self,
-        editor: &Editor,
-        position: Point,
+        editor: &ViewportEditor,
+        mut position: Point,
         color: Color,
         clip_bounds: Rectangle,
     ) {
+        self.horizontal = editor.horizontal.clone();
+        position.x -= editor.offset();
+        let editor = &editor.inner;
         if self.continuation_prompt {
             let mut previous = None;
             for run in editor.buffer().layout_runs() {
@@ -758,7 +855,17 @@ impl text::Renderer for EditorRenderer {
             }
         }
         if self.show_caret {
-            self.caret = selection_caret(editor).and_then(|caret| {
+            let caret = if self.continuation_prompt
+                && let text_editor::Selection::Caret(point) = editor.selection()
+            {
+                Some(Rectangle::new(
+                    point,
+                    Size::new(1.0, editor.buffer().metrics().line_height),
+                ))
+            } else {
+                selection_caret(editor)
+            };
+            self.caret = caret.and_then(|caret| {
                 (caret + Vector::new(position.x, position.y)).intersection(&clip_bounds)
             });
         }

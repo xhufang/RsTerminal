@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::Mutex;
@@ -8,8 +10,8 @@ use tokio::time::timeout;
 use super::download::DownloadWriter;
 use super::operations::{EXTENDED, EXTENDED_REPLY, OPEN};
 use super::{
-    CLOSE, DOWNLOAD_WINDOW, EOF, HANDLE, LIMITS_EXTENSION, MAX_PACKET, PACKET_TIMEOUT, Response,
-    STATUS, Sftp, TransferProgress, invalid,
+    CLOSE, DOWNLOAD_WINDOW, EOF, HANDLE, LIMITS_EXTENSION, MAX_PACKET, Response, STATUS, Sftp,
+    TransferProgress, invalid, network_timeout,
 };
 
 const READ: u8 = 5;
@@ -75,17 +77,17 @@ impl ReadStream {
         }
         self.next = offset
             .checked_add(u64::from(length))
-            .ok_or_else(|| invalid("Remote file is too large"))?;
+            .ok_or_else(|| invalid(tr("Remote file is too large")))?;
         Ok(Some(ReadRange { offset, length }))
     }
 
     fn record_data(&mut self, range: &ReadRange, length: u32) -> io::Result<()> {
         if length == 0 || length > range.length {
-            return Err(invalid("Invalid SFTP file data"));
+            return Err(invalid(tr("Invalid SFTP file data")));
         }
         let end = range.offset + u64::from(length);
         if self.eof.is_some_and(|eof| end > eof) {
-            return Err(invalid("SFTP sent file data past EOF"));
+            return Err(invalid(tr("SFTP sent file data past EOF")));
         }
         if self.size_hint == Some(range.offset) {
             self.size_hint = None;
@@ -130,7 +132,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 read_size = read_size.min(max_read);
             }
             if read_size == 0 {
-                return Err(invalid("Invalid SFTP read limit"));
+                return Err(invalid(tr("Invalid SFTP read limit")));
             }
             self.download_read_size = read_size as u32;
             if limits.0.len() >= 16 {
@@ -251,26 +253,26 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                         if stream.eof == Some(stream.written) && stream.ready.is_empty() {
                             Ok(stream.written)
                         } else {
-                            Err(invalid("Incomplete SFTP file download"))
+                            Err(invalid(tr("Incomplete SFTP file download")))
                         }
                     })
                     .collect();
             }
             if !batch.is_empty() {
                 self.synchronized = false;
-                timeout(PACKET_TIMEOUT, self.writer.write_all(&batch)).await??;
+                timeout(network_timeout(), self.writer.write_all(&batch)).await??;
                 batch.clear();
             }
             let packet = std::mem::take(&mut buffer);
-            let response = timeout(PACKET_TIMEOUT, self.receive_into(packet)).await??;
+            let response = timeout(network_timeout(), self.receive_into(packet)).await??;
             let (index, range) = pending
                 .remove(&response.id())
-                .ok_or_else(|| invalid("Unexpected SFTP response ID"))?;
+                .ok_or_else(|| invalid(tr("Unexpected SFTP response ID")))?;
             let stream = &mut streams[index];
             reserved -= range.length;
             if response.kind == STATUS && response.status()?.0 == EOF {
                 if stream.written > range.offset {
-                    return Err(invalid("SFTP sent file data past EOF"));
+                    return Err(invalid(tr("SFTP sent file data past EOF")));
                 }
                 stream.eof = Some(stream.eof.map_or(range.offset, |end| end.min(range.offset)));
                 buffer = response.packet;
@@ -306,7 +308,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 let data = response.expect(DATA)?.string()?;
                 let end = stream.written + data.len() as u64;
                 if stream.eof.is_some_and(|eof| end > eof) {
-                    return Err(invalid("SFTP sent file data past EOF"));
+                    return Err(invalid(tr("SFTP sent file data past EOF")));
                 }
                 match &mut destination {
                     ReadDestination::Download(file, progress) => {
@@ -318,15 +320,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                         if end > *limit as u64 {
                             // Drain the bounded read window so callers can close and clean up.
                             while !pending.is_empty() {
-                                let response = timeout(PACKET_TIMEOUT, self.receive()).await??;
+                                let response = timeout(network_timeout(), self.receive()).await??;
                                 if pending.remove(&response.id()).is_none() {
-                                    return Err(invalid("Unexpected SFTP response ID"));
+                                    return Err(invalid(tr("Unexpected SFTP response ID")));
                                 }
                             }
                             self.synchronized = true;
                             return Err(io::Error::new(
                                 io::ErrorKind::FileTooLarge,
-                                "The remote file exceeds the read limit. Use Download to save a copy.",
+                                tr(
+                                    "The remote file exceeds the read limit. Use Download to save a copy.",
+                                ),
                             ));
                         }
                         bytes.extend_from_slice(data);

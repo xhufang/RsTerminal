@@ -30,7 +30,6 @@ pub(crate) enum Input<'a> {
         selection: Option<CommandSelection>,
     },
     AcceptSuggestion(&'a Suggestion),
-    InsertHistory(&'a str),
     RestoreDirectory(&'a str),
     SubmitContinuation {
         origin: &'a ContinuationOrigin,
@@ -122,8 +121,7 @@ impl Terminal {
         let mut cmd_start = None;
         let mut release_report = None;
         let mut typed_text = None;
-        let filled_suggestion =
-            matches!(&input, Input::AcceptSuggestion(_) | Input::InsertHistory(_));
+        let filled_suggestion = matches!(&input, Input::AcceptSuggestion(_));
         let browsing_shell_history = input.browsing_history(&terminal);
         let (bytes, command) = match input {
             Input::Bytes(bytes) => (bytes, None),
@@ -286,21 +284,6 @@ impl Terminal {
                 bytes.push(b'\r');
                 submit_key = true;
                 (bytes, None)
-            }
-            Input::InsertHistory(text) => {
-                // Validate the destination under the same lock as the write. A dialog can
-                // stay open while the shell starts a program or enters a password prompt.
-                if self.paste_waiting.load(Ordering::Acquire)
-                    || terminal.live_command_input().is_none()
-                    || terminal.undo.pending()
-                    || terminal.paste_setup.is_some()
-                    || text.is_empty()
-                    || text.chars().any(char::is_control)
-                {
-                    return Err("Wait for an editable shell prompt or copy the command instead.");
-                }
-                undo_update = terminal.prepare_undo_edit(undo::Change::Paste(text));
-                (paste_bytes(text, mode), None)
             }
             Input::AcceptSuggestion(suggestion) => {
                 if self.paste_waiting.load(Ordering::Acquire)

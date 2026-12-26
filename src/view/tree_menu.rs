@@ -6,6 +6,7 @@ use iced::{
 };
 
 use crate::Message;
+use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::model::{
     Edge, FileAction, TabAction, TabMenu, TerminalMenu, TerminalMenuAction, TreeAction, TreeMenu,
@@ -142,6 +143,7 @@ pub(super) fn tab_menu(
 
 pub(super) fn terminal_menu(
     menu: &TerminalMenu,
+    settings: &crate::storage::SftpSettings,
     colors: &'static Colors,
 ) -> Element<'static, Message> {
     use TerminalMenuAction as Action;
@@ -173,7 +175,11 @@ pub(super) fn terminal_menu(
             ),
             (
                 Icon::Download,
-                "Download File…",
+                if settings.download_folder.is_some() {
+                    "Download File"
+                } else {
+                    "Download File…"
+                },
                 Action::DownloadLink,
                 !*directory_hint,
             ),
@@ -263,7 +269,7 @@ pub(super) fn context_menu(
             };
             let content = row![
                 item.icon.draw(icon_color).width(16).height(16),
-                interface_text(item.label).color(label_color),
+                interface_text(tr(item.label)).color(crate::style::interface_ink(label_color)),
             ]
             .spacing(8)
             .height(Length::Fill)

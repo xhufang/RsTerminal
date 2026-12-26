@@ -1,7 +1,10 @@
+use crate::i18n::{tr, tr_format};
+use crate::ssh::network_timeout;
+
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
@@ -27,6 +30,15 @@ pub(crate) use operations::{
 
 pub(crate) const ROOT: &[u8] = b"/";
 pub(crate) const DOWNLOAD_WINDOW: u32 = 16 * 1024 * 1024;
+
+pub(crate) fn directory_mode(value: &str) -> Option<u32> {
+    let value = value.trim();
+    if !(3..=4).contains(&value.len()) || !value.bytes().all(|digit| (b'0'..=b'7').contains(&digit))
+    {
+        return None;
+    }
+    u32::from_str_radix(value, 8).ok()
+}
 
 pub(crate) fn join(directory: &[u8], name: &[u8]) -> Vec<u8> {
     if directory.ends_with(b"/") {
@@ -106,10 +118,112 @@ pub(crate) struct Metadata {
     has_extended_attributes: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FileSort {
+    Name,
+    Modified,
+    Size,
+    Type,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ListingOptions {
+    pub show_hidden: bool,
+    pub folders_first: bool,
+    pub sort_by: FileSort,
+}
+
+impl Default for ListingOptions {
+    fn default() -> Self {
+        Self {
+            show_hidden: true,
+            folders_first: true,
+            sort_by: FileSort::Name,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Listing {
     pub path: Vec<u8>,
-    pub entries: Vec<Entry>,
+    // Only the row index changes when preferences change. Keep the complete
+    // directory and its lazily formatted labels without another SFTP request.
+    entries: Arc<Vec<Entry>>,
+    rows: Vec<usize>,
+    options: ListingOptions,
+}
+
+impl Listing {
+    fn new(
+        path: Vec<u8>,
+        entries: Arc<Vec<Entry>>,
+        options: ListingOptions,
+        reveal: Option<usize>,
+    ) -> Self {
+        let mut rows: Vec<_> = (0..entries.len())
+            .filter(|&index| {
+                options.show_hidden
+                    || reveal == Some(index)
+                    || !entries[index].name.starts_with(b".")
+            })
+            .collect();
+        rows.sort_unstable_by(|&a, &b| {
+            let (left, right) = (&entries[a], &entries[b]);
+            let folder = |entry: &Entry| options.folders_first && entry.kind == Kind::Directory;
+            folder(right)
+                .cmp(&folder(left))
+                .then_with(|| match options.sort_by {
+                    FileSort::Name => std::cmp::Ordering::Equal,
+                    FileSort::Modified => right.metadata.modified.cmp(&left.metadata.modified),
+                    FileSort::Size => right.metadata.size.cmp(&left.metadata.size),
+                    FileSort::Type => left.kind.cmp(&right.kind),
+                })
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        Self {
+            path,
+            entries,
+            rows,
+            options,
+        }
+    }
+
+    pub fn apply_options(self: &mut Arc<Self>, options: ListingOptions, reveal: Option<usize>) {
+        if self.options != options {
+            *self = Arc::new(Self::new(
+                self.path.clone(),
+                self.entries.clone(),
+                options,
+                reveal,
+            ));
+        }
+    }
+
+    pub fn row_for(&self, entry: usize) -> Option<usize> {
+        self.rows.iter().position(|&index| index == entry)
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn has_hidden_entries(&self) -> bool {
+        self.rows.len() < self.entries.len()
+    }
+
+    pub fn get(&self, row: usize) -> Option<&Entry> {
+        self.rows.get(row).map(|&index| &self.entries[index])
+    }
+}
+
+impl std::ops::Index<usize> for Listing {
+    type Output = Entry;
+
+    fn index(&self, row: usize) -> &Self::Output {
+        &self.entries[self.rows[row]]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +257,7 @@ pub(crate) enum RevealReason {
 pub(crate) enum BrowseResult {
     Directory {
         listing: Arc<Listing>,
+        // Raw entry index, stable even if settings change while a request is in flight.
         reveal: Option<(usize, RevealReason)>,
     },
     File {
@@ -171,7 +286,6 @@ const EOF: u32 = 1;
 const NO_SUCH_FILE: u32 = 2;
 const MAX_PACKET: usize = 256 * 1024;
 const ATTR_PERMISSIONS: u32 = 4;
-const PACKET_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_LISTING_READS: usize = 16;
 
 fn valid_entry_name(name: &[u8]) -> bool {
@@ -215,6 +329,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         path: &[u8],
         link: Option<LinkRequest>,
         restore: bool,
+        options: ListingOptions,
         mut cancelled: impl FnMut() -> bool,
     ) -> io::Result<Option<BrowseResult>> {
         if cancelled() {
@@ -244,7 +359,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                     path = join(&path, name);
                 }
                 Kind::Unknown => {
-                    return Err(invalid("Cannot determine the type of the ls operand"));
+                    return Err(invalid(tr("Cannot determine the type of the ls operand")));
                 }
                 _ => {}
             }
@@ -285,9 +400,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 LinkOperation::Reveal => (path != ROOT).then_some(RevealReason::Requested),
                 LinkOperation::Download => {
                     if Kind::from_mode(self.metadata(&path, false).await?.mode) != Kind::File {
-                        return Err(invalid(
+                        return Err(invalid(tr(
                             "Only regular files can be downloaded from a terminal link",
-                        ));
+                        )));
                     }
                     return Ok(Some(BrowseResult::Download(path)));
                 }
@@ -305,15 +420,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                             editor::LinkFile::Reveal(reason) => Some(reason),
                         },
                         _ => {
-                            return Err(invalid(
+                            return Err(invalid(tr(
                                 "Only directories and regular files can be opened",
-                            ));
+                            )));
                         }
                     }
                 }
             };
             if let Some(reason) = reason {
-                let directory = parent(&path).ok_or_else(|| invalid("Invalid remote file path"))?;
+                let directory =
+                    parent(&path).ok_or_else(|| invalid(tr("Invalid remote file path")))?;
                 let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
                 reveal_name = Some((name.to_vec(), reason));
                 path = directory.to_vec();
@@ -322,7 +438,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         let listing = self
             .read_directory_until(&path, MAX_LISTING_READS, &mut cancelled)
             .await;
-        let mut entries = match listing {
+        let entries = match listing {
             Err(error)
                 if restore
                     && link.is_none()
@@ -341,22 +457,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         if cancelled() {
             return Ok(None);
         }
-        entries.sort_unstable_by(|left, right| {
-            left.kind
-                .cmp(&right.kind)
-                .then_with(|| left.name.cmp(&right.name))
-        });
         let reveal = reveal_name
             .map(|(name, reason)| {
                 entries
                     .iter()
                     .position(|entry| entry.name == name)
                     .map(|index| (index, reason))
-                    .ok_or_else(|| invalid("The file is no longer in this directory"))
+                    .ok_or_else(|| invalid(tr("The file is no longer in this directory")))
             })
             .transpose()?;
         Ok(Some(BrowseResult::Directory {
-            listing: Arc::new(Listing { path, entries }),
+            listing: Arc::new(Listing::new(
+                path,
+                Arc::new(entries),
+                options,
+                reveal.map(|(index, _)| index),
+            )),
             reveal,
         }))
     }
@@ -372,11 +488,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         let response = self.request(REAL_PATH, path).await?;
         let mut names = response.expect(NAME)?;
         if names.number()? != 1 {
-            return Err(invalid("Server did not return a single SFTP path"));
+            return Err(invalid(tr("Server did not return a single SFTP path")));
         }
         let resolved = names.string()?;
         if !resolved.starts_with(ROOT) || resolved.contains(&0) {
-            return Err(invalid("Server did not return an absolute SFTP path"));
+            return Err(invalid(tr("Server did not return an absolute SFTP path")));
         }
         Ok(resolved.to_vec())
     }
@@ -442,16 +558,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 self.queue_request(&mut request, READ_DIR, handle, &[])?;
             }
             self.synchronized = false;
-            timeout(PACKET_TIMEOUT, self.writer.write_all(&request)).await??;
+            timeout(network_timeout(), self.writer.write_all(&request)).await??;
 
             // Drain the whole batch before reusing the stream, even after EOF or cancellation.
             // Consume replies in request order so a reordered EOF cannot hide an earlier page.
             let mut next_page = 0;
             for _ in 0..reads {
-                let response = timeout(PACKET_TIMEOUT, self.receive_into(packet)).await??;
+                let response = timeout(network_timeout(), self.receive_into(packet)).await??;
                 let index = response.id().wrapping_sub(first_id) as usize;
                 if !(next_page..reads).contains(&index) || replies[index].is_some() {
-                    return Err(invalid("Unexpected SFTP directory response ID"));
+                    return Err(invalid(tr("Unexpected SFTP directory response ID")));
                 }
                 replies[index] = Some(response);
                 packet = Vec::new();
@@ -488,7 +604,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             home: None,
             synchronized: true,
         };
-        let version = timeout(PACKET_TIMEOUT, async {
+        let version = timeout(network_timeout(), async {
             let mut init = Vec::with_capacity(9);
             Self::append_packet(&mut init, INIT, VERSION, None, &[])?;
             sftp.writer.write_all(&init).await?;
@@ -496,7 +612,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         })
         .await??;
         if version.kind != VERSION_REPLY || version.id() != VERSION {
-            return Err(invalid("Server does not support SFTP version 3"));
+            return Err(invalid(tr("Server does not support SFTP version 3")));
         }
         let mut extensions = version.expect(VERSION_REPLY)?;
         while let Ok(name) = extensions.string() {
@@ -523,7 +639,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             + value.map_or(0, |value| 4 + value.len())
             + payload.iter().map(|part| part.len()).sum::<usize>();
         if length > MAX_PACKET {
-            return Err(invalid("SFTP request exceeds the packet size limit"));
+            return Err(invalid(tr("SFTP request exceeds the packet size limit")));
         }
         packet.reserve(4 + length);
         packet.extend_from_slice(&(length as u32).to_be_bytes());
@@ -563,7 +679,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
     async fn read_packet(reader: &mut R, mut packet: Vec<u8>) -> io::Result<Response> {
         let length = reader.read_u32().await? as usize;
         if !(5..=MAX_PACKET).contains(&length) {
-            return Err(invalid("Invalid SFTP packet length"));
+            return Err(invalid(tr("Invalid SFTP packet length")));
         }
         packet.resize(length, 0);
         reader.read_exact(&mut packet).await?;
@@ -601,21 +717,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             return Ok(Vec::new());
         }
         self.synchronized = false;
-        timeout(PACKET_TIMEOUT, self.writer.write_all(&packets)).await??;
+        timeout(network_timeout(), self.writer.write_all(&packets)).await??;
         let mut replies: Vec<_> = std::iter::repeat_with(|| None).take(count).collect();
         for _ in 0..count {
-            let response = timeout(PACKET_TIMEOUT, self.receive()).await??;
+            let response = timeout(network_timeout(), self.receive()).await??;
             let index = response.id().wrapping_sub(first) as usize;
             let slot = replies
                 .get_mut(index)
                 .filter(|slot| slot.is_none())
-                .ok_or_else(|| invalid("Unexpected SFTP batch response ID"))?;
+                .ok_or_else(|| invalid(tr("Unexpected SFTP batch response ID")))?;
             *slot = Some(response);
         }
         self.synchronized = true;
         replies
             .into_iter()
-            .map(|reply| reply.ok_or_else(|| invalid("Missing SFTP batch response")))
+            .map(|reply| reply.ok_or_else(|| invalid(tr("Missing SFTP batch response"))))
             .collect()
     }
 
@@ -628,13 +744,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         let mut request = Vec::new();
         let id = self.queue_request(&mut request, kind, value, attributes)?;
         self.synchronized = false;
-        let response = timeout(PACKET_TIMEOUT, async {
+        let response = timeout(network_timeout(), async {
             self.writer.write_all(&request).await?;
             self.receive().await
         })
         .await??;
         if response.id() != id {
-            return Err(invalid("Unexpected SFTP response ID"));
+            return Err(invalid(tr("Unexpected SFTP response ID")));
         }
         self.synchronized = true;
         Ok(response)
@@ -680,12 +796,12 @@ impl Response {
         if self.kind == STATUS {
             self.check_status()?;
         }
-        Err(invalid("Unexpected SFTP response"))
+        Err(invalid(tr("Unexpected SFTP response")))
     }
 
     fn status(&self) -> io::Result<(u32, &[u8])> {
         if self.kind != STATUS {
-            return Err(invalid("Expected an SFTP status response"));
+            return Err(invalid(tr("Expected an SFTP status response")));
         }
         let mut payload = Payload(&self.packet[5..]);
         let code = payload.number()?;
@@ -702,16 +818,16 @@ impl Response {
                 || message == b"Failure"
                 || message.eq_ignore_ascii_case(b"Permission denied")
             {
-                "Permission denied".to_owned()
+                tr("Permission denied").to_owned()
             } else {
-                format!("Permission denied: {}", path_label(message))
+                tr_format!("Permission denied: {}", "权限不足：{}", path_label(message))
             };
             return Err(io::Error::new(ErrorKind::PermissionDenied, reason));
         }
         let (kind, reason) = match code {
-            NO_SUCH_FILE => (ErrorKind::NotFound, "No such file or directory"),
-            8 => (ErrorKind::Other, "Operation not supported"),
-            _ => (ErrorKind::Other, "SFTP operation failed"),
+            NO_SUCH_FILE => (ErrorKind::NotFound, tr("No such file or directory")),
+            8 => (ErrorKind::Other, tr("Operation not supported")),
+            _ => (ErrorKind::Other, tr("SFTP operation failed")),
         };
         if message.is_empty() || message == b"Failure" {
             return Err(io::Error::new(kind, reason));
@@ -727,7 +843,7 @@ impl<'a> Payload<'a> {
         let (bytes, remaining) = self
             .0
             .split_at_checked(length)
-            .ok_or_else(|| invalid("Incomplete SFTP response"))?;
+            .ok_or_else(|| invalid(tr("Incomplete SFTP response")))?;
         self.0 = remaining;
         Ok(bytes)
     }

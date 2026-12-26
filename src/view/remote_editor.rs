@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use iced::advanced::text::highlighter::{Format, Highlighter};
-use iced::keyboard::Modifiers;
+use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::{
     button, checkbox, column, container, opaque, row, sensor, space, stack, text, text_editor,
 };
@@ -10,11 +10,12 @@ use iced::{Alignment, Color, Element, Length, Size, border};
 
 use super::{SearchBar, VerticalScrollbar, control, editor, resize};
 use crate::editor_caret::{EditorDecorations, with_editor_scroll};
+use crate::i18n::{tr, tr_format};
 use crate::icons::Icon;
 use crate::model::transfers::{TransferAction, TransferManager};
 use crate::model::{EditorConfirmation, RemoteEditor, RemoteEditorAction};
 use crate::style::{
-    Colors, TERMINAL_FONT, TERMINAL_FONT_SIZE, UI_FONT, accent, interface_text, quiet, surface,
+    Colors, TERMINAL_FONT, UI_FONT, accent, interface_font_size, interface_text, quiet, surface,
 };
 use crate::{Message, REMOTE_EDITOR_SEARCH, REMOTE_EDITOR_SEARCH_POSITION, REMOTE_EDITOR_TEXT};
 
@@ -56,15 +57,15 @@ fn panel<'a>(
     let mut toolbar = row![
         action(
             if file.has_unconfirmed_save() {
-                "Check save"
+                tr("Check save")
             } else {
-                "Save"
+                tr("Save")
             },
             (available && connected && file.can_save())
                 .then_some(Message::RemoteEditor(RemoteEditorAction::Save))
         ),
         action(
-            "Download",
+            tr("Download"),
             (available && connected).then_some(Message::RemoteEditor(RemoteEditorAction::Download))
         ),
     ];
@@ -84,16 +85,16 @@ fn panel<'a>(
             26,
             available.then_some(Message::Transfer(TransferAction::Open)),
             if waiting {
-                "Resolve transfer conflicts"
+                tr("Resolve transfer conflicts")
             } else {
-                "Transfers"
+                tr("Transfers")
             },
             quiet,
         ));
     }
     if !connected && !file.reconnecting {
         toolbar = toolbar.push(action(
-            "Reconnect",
+            tr("Reconnect"),
             available.then_some(Message::RemoteEditor(RemoteEditorAction::Reconnect)),
         ));
     }
@@ -110,9 +111,9 @@ fn panel<'a>(
             26,
             available.then_some(Message::RemoteEditor(RemoteEditorAction::ToggleFullscreen)),
             if file.fullscreen {
-                "Restore editor size"
+                tr("Restore editor size")
             } else {
-                "Fullscreen editor"
+                tr("Fullscreen editor")
             },
             quiet,
         ))
@@ -122,7 +123,7 @@ fn panel<'a>(
             28,
             26,
             available.then_some(Message::RemoteEditor(RemoteEditorAction::Close)),
-            "Close (Esc)",
+            tr("Close (Esc)"),
             quiet,
         ))
         .align_y(Alignment::Center)
@@ -133,6 +134,7 @@ fn panel<'a>(
         let scroll = &document.scroll;
         let decorations = EditorDecorations {
             scroll,
+            settings: file.settings,
             line_count: document.content.line_count(),
             target_line: document.location.map(|location| location.line - 1),
             matches: search.map_or(&[][..], |search| search.matches.as_slice()),
@@ -144,7 +146,13 @@ fn panel<'a>(
             .id(REMOTE_EDITOR_TEXT)
             .height(Length::Fill)
             .font(TERMINAL_FONT)
-            .size(TERMINAL_FONT_SIZE)
+            .size(f32::from(file.settings.font_size))
+            .line_height(decorations.line_height())
+            .wrapping(if file.settings.wrap {
+                text::Wrapping::WordOrGlyph
+            } else {
+                text::Wrapping::None
+            })
             .padding(padding)
             .style(move |_, _| text_editor::Style {
                 background: colors.terminal.into(),
@@ -188,7 +196,7 @@ fn panel<'a>(
             let width = size.width - 2.0 * PANEL_PADDING - inset.x();
             let bar = SearchBar {
                 input: &search.input,
-                placeholder: "Find in file",
+                placeholder: tr("Find in file"),
                 query_id: REMOTE_EDITOR_SEARCH,
                 position_id: REMOTE_EDITOR_SEARCH_POSITION,
                 matches: search.matches.len(),
@@ -224,7 +232,7 @@ fn panel<'a>(
         layers.into()
     } else {
         let label = if file.loading() {
-            "Opening remote file…"
+            tr("Opening remote file…")
         } else {
             ""
         };
@@ -235,13 +243,13 @@ fn panel<'a>(
             .into()
     };
     let (status, status_color) = if file.checking_version() {
-        ("Checking remote file…", colors.secondary)
+        (tr("Checking remote file…"), colors.secondary)
     } else if file.saving() && file.has_unconfirmed_save() {
-        ("Checking previous save…", colors.secondary)
+        (tr("Checking previous save…"), colors.secondary)
     } else if file.saving() {
-        ("Saving to remote…", colors.secondary)
+        (tr("Saving to remote…"), colors.secondary)
     } else if file.reconnecting {
-        ("Reconnecting…", colors.secondary)
+        (tr("Reconnecting…"), colors.secondary)
     } else {
         (file.error.as_deref().unwrap_or_default(), colors.error)
     };
@@ -256,24 +264,32 @@ fn panel<'a>(
     if let Some(document) = &file.document {
         if let Some(location) = document.location {
             footer = footer.push(
-                interface_text(format!("Ln {}, Col {}", location.line, location.column))
-                    .color(colors.accent)
-                    .wrapping(text::Wrapping::None),
+                interface_text(tr_format!(
+                    "Ln {}, Col {}",
+                    "第 {} 行，第 {} 列",
+                    location.line,
+                    location.column
+                ))
+                .color(colors.accent)
+                .wrapping(text::Wrapping::None),
             );
         }
         let lock: Element<'_, Message> = if file.editable {
             row![
                 Icon::Unlock.draw(colors.tool),
-                interface_text("Editable").color(colors.secondary)
+                interface_text(tr("Editable")).color(colors.secondary)
             ]
             .spacing(5)
             .align_y(Alignment::Center)
             .into()
         } else {
             button(
-                row![Icon::Lock.draw(colors.tool), interface_text("Read-only")]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
+                row![
+                    Icon::Lock.draw(colors.tool),
+                    interface_text(tr("Read-only"))
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
             )
             .padding([4, 6])
             .style(quiet)
@@ -311,25 +327,25 @@ pub(super) fn confirmation(
 ) -> Element<'static, Message> {
     let (title, detail, accept) = match kind {
         EditorConfirmation::Unlock => (
-            "Enable editing?",
-            "You can edit the file, then save your changes to the server.",
-            "Enable editing",
+            tr("Enable editing?"),
+            tr("You can edit the file, then save your changes to the server."),
+            tr("Enable editing"),
         ),
         EditorConfirmation::Save { .. } => (
-            "Save to remote?",
-            "Apply your changes to the remote file.",
-            "Save",
+            tr("Save to remote?"),
+            tr("Apply your changes to the remote file."),
+            tr("Save"),
         ),
         EditorConfirmation::Close { .. } => (
-            "Unsaved changes",
-            "Save your changes to the remote file before closing?",
-            "Discard",
+            tr("Unsaved changes"),
+            tr("Save your changes to the remote file before closing?"),
+            tr("Discard"),
         ),
     };
     let closing_editor = matches!(kind, EditorConfirmation::Close { .. });
     let mut actions = row![
         space().width(Length::Fill),
-        button(interface_text("Cancel"))
+        button(interface_text(tr("Cancel")))
             .padding([7, 10])
             .style(quiet)
             .on_press(Message::RemoteEditor(RemoteEditorAction::Cancel)),
@@ -344,7 +360,7 @@ pub(super) fn confirmation(
     .spacing(8);
     if closing_editor {
         actions = actions.push(
-            button(interface_text("Save"))
+            button(interface_text(tr("Save")))
                 .padding([7, 10])
                 .style(accent)
                 .on_press_maybe(
@@ -356,9 +372,9 @@ pub(super) fn confirmation(
     if let EditorConfirmation::Save { backup } | EditorConfirmation::Close { backup } = kind {
         content = content.push(
             checkbox(backup)
-                .label("Back up original file")
+                .label(tr("Back up original file"))
                 .font(UI_FONT)
-                .text_size(TERMINAL_FONT_SIZE)
+                .text_size(interface_font_size())
                 .size(14)
                 .on_toggle(|backup| {
                     Message::RemoteEditor(RemoteEditorAction::BackupOriginal(backup))
@@ -381,6 +397,19 @@ fn key_binding(
     use text_editor::{Binding, Status};
     if !matches!(key.status, Status::Focused { .. }) {
         return None;
+    }
+    if editable
+        && key.key.as_ref() == Key::Named(Named::Tab)
+        && (key.modifiers - Modifiers::SHIFT).is_empty()
+    {
+        let edit = if key.modifiers.shift() {
+            text_editor::Edit::Unindent
+        } else {
+            text_editor::Edit::Indent
+        };
+        return Some(Binding::Custom(Message::RemoteEditor(
+            RemoteEditorAction::Text(text_editor::Action::Edit(edit)),
+        )));
     }
     if key.modifiers == Modifiers::CTRL && key.key.to_latin(key.physical_key) == Some('f') {
         return Some(Binding::Custom(Message::RemoteEditor(
